@@ -456,3 +456,18 @@ CSS;
     wp_enqueue_style('lyf-fix-style');
     wp_add_inline_style('lyf-fix-style', $css);
 }, 20);
+
+add_action('woocommerce_single_product_summary', function () {
+    $lang = function_exists('pll_current_language') ? pll_current_language('slug') : '';
+    if (!$lang) {
+        $locale = get_locale();
+        $lang = strpos($locale, 'ja') === 0 ? 'ja' : (strpos($locale, 'en') === 0 ? 'en' : 'ko');
+    }
+    $warnings = array(
+        'ko' => '안전 주의: 만 14세 이상 성인용 스트레스 해소 용품입니다. 식품이 아니므로 입에 넣지 마세요. 전자레인지나 온열 기구로 가열하지 말고, 난방 기구 가까이에 두지 마세요. 영유아의 손이 닿지 않는 곳에 보관하세요. 파손되거나 내용물이 새면 사용을 중단하세요.',
+        'ja' => '安全上の注意：14歳以上を対象としたストレス解消用品です。食品ではありませんので、口に入れないでください。電子レンジや加熱器具で温めず、暖房器具の近くに置かないでください。乳幼児の手の届かない場所に保管してください。破損したり内容物が漏れたりした場合は使用を中止してください。',
+        'en' => 'Safety: For ages 14 and up. This is a stress-relief item, not food. Do not put it in your mouth. Do not microwave or heat it, and keep it away from heaters. Keep out of reach of infants and young children. Stop using it if it is damaged or leaking.',
+    );
+    $text = isset($warnings[$lang]) ? $warnings[$lang] : $warnings['ko'];
+    echo '<p class="lyf-safety-warning">' . esc_html($text) . '</p>';
+}, 35);
