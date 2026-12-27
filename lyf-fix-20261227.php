@@ -186,7 +186,7 @@ if (!function_exists('lyf_fix_render_topbar')) {
         $bar = array(
             'ko' => sprintf('%s원 이상 무료배송 · 만 14세 이상 성인용', lyf_fix_format_amount($thresholds['KRW'])),
             'ja' => sprintf('%s円以上で送料無料 · 14歳以上対象', lyf_fix_format_amount($thresholds['JPY'])),
-            'en' => sprintf('Free shipping over $%s · Ages 14+', lyf_fix_format_amount($thresholds['USD'])),
+            'en' => sprintf('Free shipping on orders $%s+ · Ages 14+', lyf_fix_format_amount($thresholds['USD'])),
         );
         $nav_labels = array(
             'ko' => '언어 선택',
@@ -496,9 +496,6 @@ body {
 .lyf-policy-links{display:flex;flex-wrap:wrap;justify-content:center;gap:10px 26px;padding:16px 10px 4px;font-weight:750}
 .lyf-policy-links a{color:#6b4e00;text-decoration:underline;text-underline-offset:3px}
 .lyf-policy-links a:hover{color:#9a6200}
-.lyf-product-guide{max-width:900px;margin:34px auto;padding:24px;background:#fff8ec;border:1px solid rgba(91,62,0,.12);border-radius:22px;line-height:1.65}
-.lyf-product-guide table{width:100%;border-collapse:collapse;margin:14px 0}
-.lyf-product-guide th,.lyf-product-guide td{text-align:left;padding:9px 10px;border-bottom:1px solid rgba(91,62,0,.14)}
 CSS;
 
     wp_register_style('lyf-fix-style', false, array(), '0.3.0-20261227-visual');
@@ -586,13 +583,25 @@ if (!function_exists('lyf_fixed_price_config')) {
         return isset($all[$lang]) ? $all[$lang] : $all['ko'];
     }
 }
-add_filter('woocommerce_currency', function($currency){ $cfg=lyf_fixed_price_current_config(); return $cfg['currency']; }, 99);
+/* lyf-p1-20261227: global currency overrides are frontend-only (admin/cron/CLI keep store currency). */
+function lyf_fixed_price_is_frontend() {
+    if (function_exists('wp_doing_cron') && wp_doing_cron()) return false;
+    if (defined('WP_CLI') && WP_CLI) return false;
+    if (function_exists('is_admin') && is_admin()) {
+        if (!(function_exists('wp_doing_ajax') && wp_doing_ajax())) return false;
+        $action = isset($_REQUEST['action']) ? sanitize_text_field(wp_unslash($_REQUEST['action'])) : '';
+        return (bool) preg_match('/^(woocommerce_|wc_|lyf_)/', $action);
+    }
+    return true;
+}
+add_filter('woocommerce_currency', function($currency){ if (!lyf_fixed_price_is_frontend()) return $currency; $cfg=lyf_fixed_price_current_config(); return $cfg['currency']; }, 99);
 add_filter('woocommerce_currency_symbol', function($symbol,$currency){
+    if (!lyf_fixed_price_is_frontend()) return $symbol;
     foreach (lyf_fixed_price_config() as $cfg) if ($cfg['currency']===$currency) return $cfg['symbol'];
     return $symbol;
 }, 99, 2);
-add_filter('option_woocommerce_price_num_decimals', function($value){ $cfg=lyf_fixed_price_current_config(); return $cfg['decimals']; }, 99);
-add_filter('wc_get_price_decimals', function($value){ $cfg=lyf_fixed_price_current_config(); return $cfg['decimals']; }, 99);
+add_filter('option_woocommerce_price_num_decimals', function($value){ if (!lyf_fixed_price_is_frontend()) return $value; $cfg=lyf_fixed_price_current_config(); return $cfg['decimals']; }, 99);
+add_filter('wc_get_price_decimals', function($value){ if (!lyf_fixed_price_is_frontend()) return $value; $cfg=lyf_fixed_price_current_config(); return $cfg['decimals']; }, 99);
 foreach (array('woocommerce_product_get_price','woocommerce_product_get_regular_price','woocommerce_product_variation_get_price','woocommerce_product_variation_get_regular_price') as $hook) {
     add_filter($hook, function($price,$product){
         $found = lyf_fixed_price_for_product($product->get_id());
@@ -615,13 +624,38 @@ add_filter('woocommerce_add_to_cart_validation', function($passed,$product_id){
     foreach (WC()->cart->get_cart() as $item) {
         $old = lyf_fixed_price_for_product($item['product_id']);
         if ($old && $old[0] !== $new[0]) {
-            wc_add_notice('Please complete or clear your current cart before adding products in another language/currency.', 'error');
+            wc_add_notice((lyf_fix_current_lang()==='ja' ? '別の言語・通貨の商品を追加する前に、現在のカートのご注文を完了するか、カートを空にしてください。' : (lyf_fix_current_lang()==='en' ? 'Please complete or clear your current cart before adding products in another language/currency.' : '다른 언어/통화의 상품을 담기 전에 현재 장바구니를 먼저 결제하거나 비워 주세요.')), 'error');
             return false;
         }
     }
     return $passed;
 }, 99, 2);
+/* lyf-p1-20261227: block mixed-currency checkout (classic + Store API + order creation). */
+function lyf_fixed_price_item_currencies($items, $is_order = false) {
+    $currencies = array();
+    foreach ((array) $items as $item) {
+        $pid = $is_order ? $item->get_product_id() : (isset($item['product_id']) ? $item['product_id'] : 0);
+        $found = $pid ? lyf_fixed_price_for_product($pid) : null;
+        if ($found) $currencies[$found[1]['currency']] = true;
+    }
+    return array_keys($currencies);
+}
+function lyf_fixed_price_cart_is_mixed() {
+    if (!function_exists('WC') || !WC() || !WC()->cart) return false;
+    return count(lyf_fixed_price_item_currencies(WC()->cart->get_cart())) > 1;
+}
+add_action('woocommerce_checkout_process', function(){
+    if (lyf_fixed_price_cart_is_mixed()) wc_add_notice((lyf_fix_current_lang()==='ja' ? '言語・通貨が混在したカートはご注文いただけません。カートを空にして、1つの言語・通貨の商品のみを追加してください。' : (lyf_fix_current_lang()==='en' ? 'Mixed-currency carts cannot be checked out. Please clear your cart and add products in a single language/currency.' : '다른 언어/통화가 섞인 장바구니는 결제할 수 없습니다. 장바구니를 비우고 한 가지 언어/통화의 상품만 담아 주세요.')), 'error');
+}, 1);
+add_action('woocommerce_store_api_checkout_update_order_from_request', function($order, $request){
+    if (count(lyf_fixed_price_item_currencies($order->get_items(), true)) > 1 || lyf_fixed_price_cart_is_mixed()) {
+        $msg = (lyf_fix_current_lang()==='ja' ? '言語・通貨が混在したカートはご注文いただけません。カートを空にして、1つの言語・通貨の商品のみを追加してください。' : (lyf_fix_current_lang()==='en' ? 'Mixed-currency carts cannot be checked out. Please clear your cart and add products in a single language/currency.' : '다른 언어/통화가 섞인 장바구니는 결제할 수 없습니다. 장바구니를 비우고 한 가지 언어/통화의 상품만 담아 주세요.'));
+        if (class_exists('Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) throw new Automattic\WooCommerce\StoreApi\Exceptions\RouteException('lyf_mixed_currency_cart', $msg, 400);
+        throw new Exception($msg);
+    }
+}, 1, 2);
 add_action('woocommerce_checkout_create_order', function($order){
+    if (count(lyf_fixed_price_item_currencies($order->get_items(), true)) > 1) throw new Exception('Mixed-currency carts cannot be checked out.');
     foreach ($order->get_items() as $item) {
         $found = lyf_fixed_price_for_product($item->get_product_id());
         if ($found) { $order->set_currency($found[1]['currency']); break; }
@@ -629,24 +663,6 @@ add_action('woocommerce_checkout_create_order', function($order){
 }, 99);
 
 
-add_filter('woocommerce_package_rates', function($rates,$package){
-    $lang=null; $subtotal=0;
-    foreach (($package['contents']??array()) as $item) {
-        $found=lyf_fixed_price_for_product($item['product_id']);
-        if ($found) { $lang=$found[0]; $subtotal += (float)$found[2] * (int)$item['quantity']; }
-    }
-    if (!$lang) return $rates;
-    $thresholds=array('ko'=>30000,'ja'=>6000,'en'=>50);
-    $labels=array('ko'=>'무료배송','ja'=>'送料無料','en'=>'Free shipping');
-    if ($subtotal >= $thresholds[$lang]) {
-        foreach ($rates as $rate) {
-            if (method_exists($rate,'set_cost')) $rate->set_cost(0);
-            if (method_exists($rate,'set_taxes')) $rate->set_taxes(array());
-            if (method_exists($rate,'set_label')) $rate->set_label($labels[$lang]);
-        }
-    }
-    return $rates;
-}, 999, 2);
 
 /* lyf-guide-20261227 */
 add_filter('wp_nav_menu_args', function($args){
@@ -667,25 +683,6 @@ add_filter('gettext', function($translated,$text,$domain){
     );
     return isset($map[$lang][$text])?$map[$lang][$text]:$translated;
 },99,3);
-add_action('woocommerce_after_single_product_summary', function(){
-    global $product; if(!$product) return;
-    $found=function_exists('lyf_fixed_price_for_product')?lyf_fixed_price_for_product($product->get_id()):null;
-    $lang=$found?$found[0]:(function_exists('lyf_fix_current_lang')?lyf_fix_current_lang():'ko');
-    $set=array('ko'=>14,'ja'=>39,'en'=>40); $faq=array('ko'=>19,'ja'=>117,'en'=>118);
-    $t=array(
-      'ko'=>array('감촉·사용 장면','책상 위 짧은 휴식, 가볍게 쥐고 놓는 반복 동작에 어울립니다. 강한 힘을 주거나 날카로운 물건에 닿지 않게 해 주세요.','제품 정보','소재','실리콘','향','무향','사용 연령','만 14세 이상','크기','무게','보관·세척','물 묻힌 부드러운 천으로 닦고 완전히 말려 주세요. 직사광선과 강한 열을 피해 주세요.','자주 묻는 질문','여러 감촉을 비교하고 싶다면 다종 세트도 살펴보세요.'),
-      'ja'=>array('感触・使用シーン','デスクでの短い休息や、軽く握って離す動作に。強い力や鋭いものは避けてください。','製品情報','素材','シリコーン','香り','無香料','対象年齢','14歳以上','サイズ','重量','保管・お手入れ','水で湿らせた柔らかい布で拭き、完全に乾かしてください。直射日光と強い熱を避けてください。','よくある質問','感触を比べたい方はセットもご覧ください。'),
-      'en'=>array('Feel & scene','For short desk breaks and gentle squeeze-and-release. Avoid strong force and sharp objects.','Product details','Material','Silicone','Scent','Unscented','Age','14+','Size','Weight','Care','Wipe with a soft cloth dampened with water and dry fully. Keep away from direct sunlight and strong heat.','FAQ','Want to compare feels? See the multi-style set.'),
-    );
-    $x=isset($t[$lang])?$t[$lang]:$t['ko'];
-    echo '<section class="lyf-product-guide"><h2>'.esc_html($x[0]).'</h2><p>'.esc_html($x[1]).'</p>';
-    echo '<h2>'.esc_html($x[2]).'</h2><table>';
-    foreach(array(array($x[3],$x[4]),array($x[5],$x[6]),array($x[7],$x[8]),array($x[9],'—'),array($x[10],'—')) as $row) echo '<tr><th>'.esc_html($row[0]).'</th><td>'.esc_html($row[1]).'</td></tr>';
-    echo '</table><h2>'.esc_html($x[11]).'</h2><p>'.esc_html($x[12]).'</p>';
-    echo '<p><a href="'.esc_url(get_permalink($faq[$lang])).'">'.esc_html($x[13]).'</a>';
-    if($product->get_id()!==$set[$lang]) echo ' · <a href="'.esc_url(get_permalink($set[$lang])).'">'.esc_html($x[14]).'</a>';
-    echo '</p></section>';
-},15);
 
 /* Benchmark landing (approved): hero trust bar, empty cart, product long-form.  */
 if (!function_exists('lyf_benchmark_hero_trust_html')) {
@@ -693,7 +690,7 @@ function lyf_benchmark_hero_trust_html($lang) {
     $items = array(
         'ko' => array('실리콘 말랑이 · 쫀득한 촉감 · 슬로우 리턴 · 성인용 · 만 14세 이상', '주문 후 1–2 영업일 이내 출고 · 배송 5–12 영업일', '₩30,000 이상 무료배송'),
         'ja' => array('シリコン もちもち · 大人向け · 14歳以上', 'ご注文後1–2営業日以内に発送 · 配送5–12営業日', '¥6,000以上で送料無料'),
-        'en' => array('Silicone squishy · slow rebound · for adults · Ages 14+', 'Ships in 1–2 business days · Delivery 5–12 business days', 'Free shipping on orders over $50'),
+        'en' => array('Silicone squishy · slow rebound · for adults · Ages 14+', 'Ships in 1–2 business days · Delivery 5–12 business days', 'Free shipping on orders $50+'),
     );
     $list = $items[$lang] ?? $items['ko'];
     $html = '<ul class="lyf-hero-trust" aria-label="trust">';
@@ -703,7 +700,7 @@ function lyf_benchmark_hero_trust_html($lang) {
 }
 if (!function_exists('lyf_benchmark_empty_cart_html')) {
 function lyf_benchmark_empty_cart_html() {
-    $lang = function_exists('lyf_fix_get_lang') ? lyf_fix_get_lang() : 'ko';
+    $lang = function_exists('lyf_fix_current_lang') ? lyf_fix_current_lang() : 'ko';
     $t = array(
         'ko' => array('아직 비어 있어요', '말랑한 휴식을 담아보세요', '쇼핑하러 가기', '작은 노란 꽃'),
         'ja' => array('まだ空っぽです', 'やわらかな休息を入れてみましょう', 'ショッピングへ', '小さな黄色い花'),
@@ -717,7 +714,7 @@ function lyf_benchmark_empty_cart_html() {
 }
 add_action('woocommerce_cart_is_empty', function () { echo lyf_benchmark_empty_cart_html(); });
 add_filter('render_block', function ($content, $block) {
-    if (!empty($block['blockName']) && $block['blockName'] === 'woocommerce/empty-cart-block') {
+    if (!empty($block['blockName']) && $block['blockName'] === 'woocommerce/empty-cart-block' && function_exists('WC') && WC() && WC()->cart && WC()->cart->is_empty()) {
         return lyf_benchmark_empty_cart_html();
     }
     return $content;
@@ -725,7 +722,7 @@ add_filter('render_block', function ($content, $block) {
 add_action('woocommerce_after_single_product_summary', function () {
     global $product;
     if (!$product) return;
-    $lang = function_exists('lyf_fix_get_lang') ? lyf_fix_get_lang() : 'ko';
+    $lang = function_exists('lyf_fix_current_lang') ? lyf_fix_current_lang() : 'ko';
     $shop = function_exists('lyf_fix_shop_url') ? lyf_fix_shop_url($lang) : home_url('/shop/');
     $dim = method_exists($product, 'get_dimensions') ? $product->get_dimensions(false) : '';
     $weight = method_exists($product, 'get_weight') ? $product->get_weight() : '';
@@ -733,7 +730,7 @@ add_action('woocommerce_after_single_product_summary', function () {
     $t = array(
       'ko' => array('말랑한 휴식을 위한 안내','손끝의 감촉','쫀득한 촉감의 실리콘 말랑이로, 천천히 눌렀다 놓으면 슬로우 리턴으로 부드럽게 되돌아오는 감촉을 일상 속 짧은 휴식 시간에 즐겨보세요. 강한 힘으로 비틀거나 뾰족한 물건으로 누르지 마세요.','소재 안내','실리콘 소재 · 무향입니다. 특정 효능을 약속하는 제품이 아니며, 성인용 스퀴시로 만 14세 이상을 대상으로 합니다.','크기 · 무게','크기: %s / 무게: %s','추후 업데이트 예정','관리 방법','사용 후에는 미지근한 물로 가볍게 헹구고 그늘에서 완전히 말려주세요. 직사광선과 고온을 피하고, 날카로운 물건과 분리해 보관하세요.','자주 묻는 질문','Q. 누가 사용할 수 있나요?','A. 성인용 스퀴시로 만 14세 이상을 대상으로 합니다.','Q. 배송은 얼마나 걸리나요?','A. 주문 후 1–2 영업일 이내 출고되며, 배송에는 5–12 영업일이 걸립니다. ₩30,000 이상 주문 시 무료배송입니다.','Q. 향이 있나요?','A. 무향 제품입니다.','Q. 크기와 무게는 어디서 확인하나요?','A. 실측 데이터가 준비되면 이 페이지에 업데이트합니다.','함께 담기 좋은 조합','하나씩 고르거나 세트로 담아 책상 위와 가방 속, 선물용으로 나누어 즐겨보세요.','다른 제품 보러 가기'),
       'ja' => array('やわらかな休息のためのご案内','手ざわり','シリコン もちもちで、ゆっくり押して離すとやわらかく戻る感触を日常の短い休息時間にお楽しみください。強くねじったり、尖ったもので押したりしないでください。','素材について','シリコーン素材 · 無香料です。特定の効果を約束するものではなく、大人向けスクイーズとして14歳以上を対象としています。','サイズ · 重さ','サイズ: %s / 重さ: %s','今後更新予定','お手入れ','使用後はぬるま湯で軽くすすぎ、日陰で完全に乾かしてください。直射日光と高温を避け、鋭利なものと分けて保管してください。','よくある質問','Q. 対象年齢は？','A. 大人向けスクイーズで、14歳以上を対象としています。','Q. 配送にはどのくらいかかりますか？','A. ご注文後1–2営業日以内に発送し、配送には5–12営業日かかります。¥6,000以上のご注文で送料無料です。','Q. 香りはありますか？','A. 無香料です。','Q. サイズと重さはどこで確認できますか？','A. 実測データが用意でき次第、このページを更新します。','おすすめの組み合わせ','単品で選んだり、セットでデスクやバッグ、ギフト用に分けてお楽しみください。','他の商品を見る'),
-      'en' => array('A guide to soft rest','How it feels','Press slowly and let go to enjoy the silicone squishy slow rebound feel during a short break in your day. Do not twist forcefully or press with sharp objects.','Materials','Silicone · Unscented. This product does not promise any specific effect and is a squishy for adults, for ages 14+.','Size · Weight','Size: %s / Weight: %s','To be updated','Care','Rinse lightly with lukewarm water after use and dry fully in the shade. Keep away from direct sunlight, high heat and sharp objects.','FAQ','Q. Who is it for?','A. It is a squishy for adults, for ages 14+.','Q. How long does delivery take?','A. Orders ship in 1–2 business days and delivery takes 5–12 business days. Free shipping on orders over $50.','Q. Is it scented?','A. No, it is unscented.','Q. Where can I check the size and weight?','A. This page will be updated once measured data is available.','Pairs well with','Choose one, or pick a set to keep at your desk, in your bag, or as a gift.','Browse more products'),
+      'en' => array('A guide to soft rest','How it feels','Press slowly and let go to enjoy the silicone squishy slow rebound feel during a short break in your day. Do not twist forcefully or press with sharp objects.','Materials','Silicone · Unscented. This product does not promise any specific effect and is a squishy for adults, for ages 14+.','Size · Weight','Size: %s / Weight: %s','To be updated','Care','Rinse lightly with lukewarm water after use and dry fully in the shade. Keep away from direct sunlight, high heat and sharp objects.','FAQ','Q. Who is it for?','A. It is a squishy for adults, for ages 14+.','Q. How long does delivery take?','A. Orders ship in 1–2 business days and delivery takes 5–12 business days. Free shipping on orders $50+.','Q. Is it scented?','A. No, it is unscented.','Q. Where can I check the size and weight?','A. This page will be updated once measured data is available.','Pairs well with','Choose one, or pick a set to keep at your desk, in your bag, or as a gift.','Browse more products'),
     );
     $x = $t[$lang] ?? $t['ko'];
     if (!$material) $material = $x[4];

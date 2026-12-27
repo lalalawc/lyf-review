@@ -622,7 +622,7 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
                     lyf_t('pccc_format_err'),
                     400
                 );
-            }
+            } else { throw new Exception(lyf_t('pccc_format_err')); } /* lyf-p1-20261227: RouteException missing -> fail closed */
         } else {
             $order->update_meta_data('_billing_pccc', $pccc);
         }
@@ -633,7 +633,7 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
                 lyf_t('pccc_required_err'),
                 400
             );
-        }
+        } else { throw new Exception(lyf_t('pccc_required_err')); } /* lyf-p1-20261227: RouteException missing -> fail closed */
     }
 
     $auth = lyf_sanitize_customs_auth($order->get_meta('_billing_customs_auth'));
@@ -658,9 +658,9 @@ add_filter('woocommerce_available_payment_gateways', function ($gateways) {
 
     // 실제 게이트웨이 플러그인 설치 후 ID 확인·교체 (또는 lyf_country_gateway_map 필터로 주입)
     $allow = (array) apply_filters('lyf_country_gateway_map', array(
-        'KR' => array('useepay', 'dukpay', 'paypal'),
-        'JP' => array('komoju', 'paypal'),
-        'US' => array('paypal', 'stripe'),
+        'KR' => array('useepay', 'dukpay', 'ppcp-gateway', 'ppcp-card-button-gateway'),
+        'JP' => array('komoju', 'ppcp-gateway', 'ppcp-card-button-gateway'),
+        'US' => array('ppcp-gateway', 'ppcp-card-button-gateway', 'stripe'),
     ));
     if (!isset($allow[$country]) || !is_array($allow[$country])) {
         return array();
@@ -785,13 +785,25 @@ add_filter('woocommerce_package_rates', function ($rates, $package) {
         // free_shipping 은 미달 시 덮어쓰지 않고 원가(0) 유지
         if ($method_id === 'free_shipping') {
             if ($is_free) {
-                if (method_exists($rate, 'set_cost')) {
-                    $rate->set_cost(0.0);
-                }
-                if (method_exists($rate, 'set_taxes')) {
-                    $rate->set_taxes(array());
-                }
+                if (method_exists($rate, 'set_cost')) $rate->set_cost(0.0);
+                if (method_exists($rate, 'set_taxes')) $rate->set_taxes(array());
+                continue;
             }
+            /* lyf-p1-20261227: below threshold drop free-shipping rate unless a free-shipping coupon applies. */
+            $lyf_coupon_codes = array();
+            if (!empty($package['applied_coupons']) && is_array($package['applied_coupons'])) $lyf_coupon_codes = $package['applied_coupons'];
+            elseif (function_exists('WC') && WC() && WC()->cart) $lyf_coupon_codes = WC()->cart->get_applied_coupons();
+            $lyf_free_coupon = false;
+            foreach ((array) $lyf_coupon_codes as $lyf_code) {
+                $lyf_coupon = new WC_Coupon($lyf_code);
+                if ($lyf_coupon->get_free_shipping()) { $lyf_free_coupon = true; break; }
+            }
+            if ($lyf_free_coupon) {
+                if (method_exists($rate, 'set_cost')) $rate->set_cost(0.0);
+                if (method_exists($rate, 'set_taxes')) $rate->set_taxes(array());
+                continue;
+            }
+            unset($rates[$key]);
             continue;
         }
 
