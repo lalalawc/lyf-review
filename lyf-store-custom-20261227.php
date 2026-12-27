@@ -708,9 +708,48 @@ add_shortcode('lyf_free_shipping_bar', function () {
 
 /* ============================================================
  * 7) 일본/미국 배송비 조정 (진행바와 동일 할인 후 금액 기준)
- *    - local_pickup 등 제외, flat_rate / free_shipping 만 안전하게 조정
- *    - 과세 배송비의 경우 세금 재계산 (무조건 set_taxes([]) 금지)
+ *    - local_pickup 등 제외
+ *    - free_shipping 은 미달 시 덮어쓰지 않고 원가(0) 유지
+ *    - flat_rate 만 미달 시 ¥990 / $6.99 부과, 달성 시 0 및 무료배송 라벨 적용
+ *    - 배송비 세금: JPY 기본 포함(calc_inclusive_tax), USD 기본 별도(calc_shipping_tax)
+ *    - 세율은 $package['destination'](국가/주/우편번호/도시) 우선, 미조회 시 고객 주소 폴백
  * ============================================================ */
+if (!function_exists('lyf_shipping_flat_rate_is_tax_inclusive')) {
+    function lyf_shipping_flat_rate_is_tax_inclusive($currency, $package = null) {
+        $map = (array) apply_filters('lyf_shipping_flat_rate_tax_inclusive_map', array(
+            'JPY' => true,
+            'USD' => false,
+        ));
+        $default = isset($map[$currency]) ? (bool) $map[$currency] : false;
+        return (bool) apply_filters('lyf_shipping_flat_rate_is_tax_inclusive', $default, $currency, $package);
+    }
+}
+
+if (!function_exists('lyf_get_package_shipping_tax_rates')) {
+    function lyf_get_package_shipping_tax_rates($package = null) {
+        if (!class_exists('WC_Tax')) {
+            return array();
+        }
+        if (is_array($package) && isset($package['destination']) && is_array($package['destination'])) {
+            $dest = $package['destination'];
+            $country = isset($dest['country']) ? lyf_normalize_country($dest['country']) : '';
+            if ($country !== '' && method_exists('WC_Tax', 'find_shipping_rates')) {
+                $match_args = array(
+                    'country'  => $country,
+                    'state'    => isset($dest['state']) ? sanitize_text_field((string) $dest['state']) : '',
+                    'postcode' => isset($dest['postcode']) ? sanitize_text_field((string) $dest['postcode']) : '',
+                    'city'     => isset($dest['city']) ? sanitize_text_field((string) $dest['city']) : '',
+                );
+                $rates = WC_Tax::find_shipping_rates($match_args);
+                if (!empty($rates)) {
+                    return $rates;
+                }
+            }
+        }
+        return WC_Tax::get_shipping_tax_rates();
+    }
+}
+
 add_filter('woocommerce_package_rates', function ($rates, $package) {
     if (!is_array($rates) || empty($rates)) {
         return $rates;
@@ -743,24 +782,62 @@ add_filter('woocommerce_package_rates', function ($rates, $package) {
             continue;
         }
 
-        $old_taxes = method_exists($rate, 'get_taxes') ? (array) $rate->get_taxes() : array();
-        if (method_exists($rate, 'set_cost')) {
-            $rate->set_cost($target_cost);
+        // free_shipping 은 미달 시 덮어쓰지 않고 원가(0) 유지
+        if ($method_id === 'free_shipping') {
+            if ($is_free) {
+                if (method_exists($rate, 'set_cost')) {
+                    $rate->set_cost(0.0);
+                }
+                if (method_exists($rate, 'set_taxes')) {
+                    $rate->set_taxes(array());
+                }
+            }
+            continue;
         }
 
+        // flat_rate 이외 커스텀 메서드가 필터로 들어온 경우도 안전하게 건너뜀
+        if ($method_id !== 'flat_rate') {
+            continue;
+        }
+
+        $old_taxes = method_exists($rate, 'get_taxes') ? (array) $rate->get_taxes() : array();
+
         if ($is_free) {
+            if (method_exists($rate, 'set_cost')) {
+                $rate->set_cost(0.0);
+            }
             if (method_exists($rate, 'set_taxes')) {
                 $rate->set_taxes(array());
             }
-            if ($method_id === 'flat_rate' && method_exists($rate, 'set_label')) {
+            if (method_exists($rate, 'set_label')) {
                 $rate->set_label(lyf_t('free_shipping_label'));
             }
-        } elseif (!empty($old_taxes) && class_exists('WC_Tax') && wc_tax_enabled()) {
-            $tax_rates = WC_Tax::get_shipping_tax_rates();
-            $new_taxes = WC_Tax::calc_shipping_tax($target_cost, $tax_rates);
-            if (method_exists($rate, 'set_taxes')) {
-                $rate->set_taxes($new_taxes);
+            continue;
+        }
+
+        if (!empty($old_taxes) && class_exists('WC_Tax') && wc_tax_enabled()) {
+            $tax_rates = lyf_get_package_shipping_tax_rates($package);
+            $is_inclusive = lyf_shipping_flat_rate_is_tax_inclusive($currency, $package);
+            if ($is_inclusive) {
+                $new_taxes = WC_Tax::calc_inclusive_tax($target_cost, $tax_rates);
+                $net_cost = max(0.0, $target_cost - array_sum($new_taxes));
+                if (method_exists($rate, 'set_cost')) {
+                    $rate->set_cost($net_cost);
+                }
+                if (method_exists($rate, 'set_taxes')) {
+                    $rate->set_taxes($new_taxes);
+                }
+            } else {
+                $new_taxes = WC_Tax::calc_shipping_tax($target_cost, $tax_rates);
+                if (method_exists($rate, 'set_cost')) {
+                    $rate->set_cost($target_cost);
+                }
+                if (method_exists($rate, 'set_taxes')) {
+                    $rate->set_taxes($new_taxes);
+                }
             }
+        } elseif (method_exists($rate, 'set_cost')) {
+            $rate->set_cost($target_cost);
         }
     }
 

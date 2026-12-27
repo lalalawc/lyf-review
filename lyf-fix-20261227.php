@@ -8,7 +8,7 @@
  * Requires PHP: 7.4
  * Text Domain: lyf-fix
  *
- * Installation: copy to wp-content/plugins/lyf-fix/lyf-fix.php and activate.
+ * Installation: deploy as mu-plugin at wp-content/mu-plugins/lyf-fix.php (loaded automatically; no activation needed).
  * Optional overrides in wp-config.php or theme functions.php:
  * - define('LYF_HERO_ATTACHMENT_ID', 123);
  * - add_filter('lyf_fix_hero_hook', fn() => 'your_theme_after_header_hook');
@@ -232,7 +232,7 @@ if (!function_exists('lyf_fix_get_hero_html')) {
         $hero = array(
             'ko' => array(
                 'title' => '이야기 속 작은 노란꽃',
-                'desc'  => '식품급 실리콘 스퀴시 · 무향 · 만 14세 이상',
+                'desc'  => '실리콘 스퀴시 · 무향 · 만 14세 이상',
                 'cta'   => '제품 보기',
                 'alt'   => '이야기 속 작은 노란꽃 대표 스퀴시 제품',
             ),
@@ -292,7 +292,7 @@ add_action('init', function () {
 });
 
 add_shortcode('lyf_hero', function () {
-    return lyf_fix_get_hero_html(true);
+    return lyf_fix_get_hero_html(false);
 });
 
 add_action('wp_enqueue_scripts', function () {
@@ -419,17 +419,17 @@ body {
   font-weight: 800;
   font-size: 17px;
 }
-.woocommerce a.button:not(.disabled),
-.woocommerce button.button:not(:disabled),
-.woocommerce #respond input#submit:not(:disabled) {
+.woocommerce a.button:not(.disabled):not([aria-disabled="true"]),
+.woocommerce button.button:not(:disabled):not([aria-disabled="true"]),
+.woocommerce #respond input#submit:not(:disabled):not([aria-disabled="true"]) {
   background: var(--lyf-accent);
   color: var(--lyf-text);
   border-radius: 999px;
   font-weight: 700;
 }
-.woocommerce a.button:not(.disabled):hover,
-.woocommerce button.button:not(:disabled):hover,
-.woocommerce #respond input#submit:not(:disabled):hover {
+.woocommerce a.button:not(.disabled):not([aria-disabled="true"]):hover,
+.woocommerce button.button:not(:disabled):not([aria-disabled="true"]):hover,
+.woocommerce #respond input#submit:not(:disabled):not([aria-disabled="true"]):hover {
   background: var(--lyf-accent-hover);
   color: var(--lyf-text);
 }
