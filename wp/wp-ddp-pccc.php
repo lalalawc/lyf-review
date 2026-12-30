@@ -1,0 +1,52 @@
+<?php
+// WP: DDP 관세·부가세 포함 + PCCC 통관 안내突出 (idempotent)
+// 실행: cd /var/www/wp-test && wp db export ~/wp-backups/ddp-pccc/db.sql && wp eval-file wp-ddp-pccc.php
+// 注意: 必须在 grok-fix 的 wp-sync.php 之后跑 (那个会覆盖产品描述/PCCC页), 本脚本幂等可重跑
+$block = '<div id="ddp-pccc-highlight" style="background:#FFF7E8;border:1px solid #F0D9A8;border-radius:12px;padding:16px 18px;margin:0 0 20px;">'
+ . '<p style="font-size:15px;line-height:1.7;color:#2e2a24;margin:0 0 8px;"><strong>✓ DDP 배송 — 관세·부가세 포함</strong><br>표시 가격 기준으로 배송되며, 미화 150달러 이하 주문은 별도 관세 없이 받으실 수 있습니다. 150달러를 초과하는 주문은 전체 금액(CIF 기준)에 관세·부가세가 부과될 수 있으니 결제 전 주문 금액을 확인해 주세요.</p>'
+ . '<p style="font-size:14px;line-height:1.8;color:#5c5147;margin:0 0 8px;"><strong>개인통관고유부호(PCCC) 입력 필수</strong> — 한국 주소 주문은 결제 시 P로 시작하는 13자리 PCCC가 필요합니다. 없으시면 <a href="/pccc-guide/"><strong>무료 발급 안내(약 1분)</strong></a>를 먼저 확인해 주세요. 성명·전화번호·수령 우편번호가 PCCC 등록 정보와 일치해야 통관이 지연되지 않습니다.</p>'
+ . '<p style="font-size:13.5px;line-height:1.7;color:#5c5147;margin:0;">출고 1–2영업일 + 배송 5–12영업일 · ₩30,000 이상 무료배송</p></div>';
+
+function lyf_prepend($id, $block, $label) {
+  $p = get_post($id);
+  if (!$p) { echo "$label $id NOT FOUND\n"; return; }
+  if (strpos($p->post_content, 'ddp-pccc-highlight') !== false) { echo "$label $id skip (already)\n"; return; }
+  $r = wp_update_post(['ID' => $id, 'post_content' => $block . $p->post_content], true);
+  echo "$label $id " . (is_wp_error($r) ? $r->get_error_message() : 'ok') . "\n";
+}
+
+// Korean products 10-14, shipping page 15, FAQ page 19
+foreach ([10,11,12,13,14] as $id) lyf_prepend($id, $block, 'product');
+lyf_prepend(15, $block, 'shipping-page');
+lyf_prepend(19, $block, 'faq-page');
+
+// PCCC guide page: create if missing (parent wp-sync may not have run yet), else prepend
+$guide = $block
+ . '<h2>개인통관고유부호(PCCC) 안내</h2>'
+ . '<p>한국 주소로 배송받는 주문은 결제 시 개인통관고유부호(PCCC) 입력이 필수입니다. P로 시작하는 13자리 번호이며, 입력하지 않으면 결제가 진행되지 않습니다. 주민등록번호 대신 통관에만 사용하는 번호입니다.</p>'
+ . '<h3>발급 방법 (무료, 약 1분)</h3><ol>'
+ . '<li>한국 관세청 UNI-PASS(<a href="https://unipass.customs.go.kr" target="_blank" rel="noopener">unipass.customs.go.kr</a>) 또는 모바일 관세청 앱에 접속합니다.</li>'
+ . '<li>본인 인증(휴대폰·공동인증서 등) 후 개인통관고유부호 발급을 신청합니다.</li>'
+ . '<li>발급된 P로 시작하는 13자리 번호를 주문 시 정확히 입력해 주세요.</li></ol>'
+ . '<h3>꼭 확인해 주세요</h3><ul>'
+ . '<li>주문자 성명·전화번호·수령 우편번호가 PCCC 등록 정보와 일치해야 통관이 원활합니다. 정보가 다르면 통관이 지연될 수 있습니다.</li>'
+ . '<li>2027년부터 PCCC는 매년 생일 전후 30일 이내에 갱신이 필요합니다. 기간 내 갱신하지 않으면 만료 후 자동 해지될 수 있으니, 주문 전에 유효한지 확인해 주세요.</li>'
+ . '<li>갱신·정보 변경 후에는 관세청이 이메일로 보내는 일회성 인증번호 입력이 필요할 수 있습니다.</li>'
+ . '<li>PCCC는 통관 용도로만 사용되며, 마케팅에 사용하지 않습니다.</li></ul>'
+ . '<p>문의: support@littleyellowflower.com (평일 10:00–18:00 KST, 영업일 이내 답변)</p>';
+$exist = get_page_by_path('pccc-guide');
+if ($exist) {
+  lyf_prepend($exist->ID, $block, 'pccc-guide');
+  if ($exist->post_status !== 'publish') wp_update_post(['ID' => $exist->ID, 'post_status' => 'publish']);
+} else {
+  $id = wp_insert_post(['post_type' => 'page', 'post_title' => '개인통관고유부호(PCCC) 안내',
+    'post_name' => 'pccc-guide', 'post_content' => $guide, 'post_status' => 'publish'], true);
+  echo 'pccc-guide created ' . (is_wp_error($id) ? $id->get_error_message() : $id) . "\n";
+}
+
+// Sitewide store notice bar (WooCommerce)
+update_option('woocommerce_demo_store', 'yes');
+update_option('woocommerce_demo_store_notice',
+  '✓ DDP 관세·부가세 포함 · ₩30,000 이상 무료배송 · PCCC 입력 필수 — <a href="/pccc-guide/">무료 발급 안내 보기</a>');
+echo "store notice ok\n";
+echo "done\n";
