@@ -1,0 +1,47 @@
+import json,subprocess
+def mut(query,variables):
+    args={"query":query,"variables":variables}
+    r=subprocess.run(["/opt/hatch/bin/shopify","graphql_mutation","--arguments-json",json.dumps(args)],capture_output=True,text=True)
+    print(r.stdout[:2000]); print(r.stderr[:500])
+    return r.stdout
+
+pccc_body="""<h2>개인통관고유부호(PCCC) 안내</h2>
+<p>한국 주소로 배송받는 주문은 결제 시 개인통관고유부호(PCCC) 입력이 필수입니다. P로 시작하는 13자리 번호이며, 입력하지 않으면 결제가 진행되지 않습니다. 주민등록번호 대신 통관에만 사용하는 번호입니다.</p>
+<h3>발급 방법 (무료, 약 1분)</h3>
+<ol>
+<li>한국 관세청 UNI-PASS(<a href="https://unipass.customs.go.kr" target="_blank" rel="noopener">unipass.customs.go.kr</a>) 또는 모바일 관세청 앱에 접속합니다.</li>
+<li>본인 인증(휴대폰·공동인증서 등) 후 개인통관고유부호 발급을 신청합니다.</li>
+<li>발급된 P로 시작하는 13자리 번호를 주문 시 정확히 입력해 주세요.</li>
+</ol>
+<h3>꼭 확인해 주세요</h3>
+<ul>
+<li>주문자 성명·전화번호·수령 우편번호가 PCCC 등록 정보와 일치해야 통관이 원활합니다. 정보가 다르면 통관이 지연될 수 있습니다.</li>
+<li>2027년부터 PCCC는 매년 생일 전후 30일 이내에 갱신이 필요합니다. 기간 내 갱신하지 않으면 만료 후 자동 해지될 수 있으니, 주문 전에 유효한지 확인해 주세요.</li>
+<li>갱신·정보 변경 후에는 관세청이 이메일로 보내는 일회성 인증번호 입력이 필요할 수 있습니다. 인증 메일을 받으시면 안내에 따라 입력해 주세요.</li>
+<li>PCCC는 통관 용도로만 사용되며, 마케팅에 사용하지 않습니다.</li>
+</ul>
+<p>문의: support@littleyellowflower.com (평일 10:00–18:00 KST, 영업일 이내 답변)</p>"""
+
+tactile_body="""<h2>촉감 비교 가이드</h2>
+<p>같은 실리콘 소재라도 밀도와 표면이 달라 손맛이 다릅니다. 무향, 만 14세 이상 성인용 스트레스 해소 용품입니다.</p>
+<table>
+<thead><tr><th>제품</th><th>촉감</th><th>소리(ASMR)</th><th>크기·무게</th><th>이런 분께</th></tr></thead>
+<tbody>
+<tr><td>크림 클라우드 스퀴시</td><td>가장 부드러운 저반발. 손바닥 모양대로 자국이 남고 약 3초에 걸쳐 천천히 돌아옵니다.</td><td>낮고 둥근 "사각", 놓을 때 짧은 "보글"</td><td>지름 9cm × 높이 5.5cm, 약 180g</td><td>부드럽게 감싸 쥐는 느낌을 좋아하는 분</td></tr>
+<tr><td>미스트 블루 라운드 스퀴시</td><td>밀도를 높여 묵직하게 가라앉는 촉감. 손바닥 전체가 천천히 가라앉는 느낌이 오래 남습니다.</td><td>낮은 진동의 둔탁한 소리</td><td>지름 10cm × 높이 4cm, 약 220g</td><td>묵직한 무게감을 좋아하는 분</td></tr>
+<tr><td>허니 버블 사운드 스퀴시</td><td>표면 미세 버블 요철이 손끝을 또각또각 자극합니다.</td><td>가장 선명한 소리. 천천히 "보글보글", 빠르게 "톡톡"</td><td>지름 8.5cm × 높이 6cm, 약 200g</td><td>소리와 요철 자극을 좋아하는 분</td></tr>
+<tr><td>소프트 터치 미니 세트 (2개입)</td><td>한 손에 쏙 들어오는 작은 크기, 복원이 조금 더 빠릅니다.</td><td>작고 담백한 소리, 사무실에서도 부담 없음</td><td>개당 지름 6cm × 높이 3.5cm, 합계 약 150g</td><td>책상 위에 두고 가볍게 쥐고 싶은 분</td></tr>
+<tr><td>노란꽃 리추얼 세트 (3종)</td><td>크림·미스트·허니 세 가지 밀도를 번갈아 비교할 수 있습니다.</td><td>세 모델 소리 비교 가능</td><td>박스 22 × 16 × 8cm, 약 600g</td><td>선물 구성, 촉감을 골라 쓰고 싶은 분</td></tr>
+</tbody>
+</table>
+<h3>관리 방법</h3>
+<ul>
+<li>물세척은 하지 마세요. 오염 시 마른 천으로 가볍게 닦아 주세요.</li>
+<li>직사광선과 40°C 이상의 열을 피해 보관해 주세요. 가열하지 마세요.</li>
+<li>입에 넣지 마세요. 표면이 찢어져 내용물이 보이면 사용을 중단해 주세요.</li>
+</ul>
+<p>문의: support@littleyellowflower.com</p>"""
+
+q="""mutation($page: PageCreateInput!){ pageCreate(page:$page){ page{id title handle isPublished} userErrors{field message} } }"""
+for title,handle,body in [("개인통관고유부호(PCCC) 안내","pccc-guide",pccc_body),("촉감 비교 가이드","tactile-guide",tactile_body)]:
+    mut(q,{"page":{"title":title,"handle":handle,"body":body,"isPublished":True}})
