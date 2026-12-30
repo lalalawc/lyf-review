@@ -3,7 +3,7 @@
 // 실행: cd /var/www/wp-test && wp db export ~/wp-backups/ddp-pccc/db.sql && wp eval-file wp-ddp-pccc.php
 // 注意: 必须在 grok-fix 的 wp-sync.php 之后跑 (那个会覆盖产品描述/PCCC页), 本脚本幂等可重跑
 $block = '<div id="ddp-pccc-highlight" style="background:#FFF7E8;border:1px solid #F0D9A8;border-radius:12px;padding:16px 18px;margin:0 0 20px;">'
- . '<p style="font-size:15px;line-height:1.7;color:#2e2a24;margin:0 0 8px;"><strong>✓ DDP 배송 — 관세·부가세 포함</strong><br>표시 가격 기준으로 배송되며, 미화 150달러 이하 주문은 별도 관세 없이 받으실 수 있습니다. 150달러를 초과하는 주문은 전체 금액(CIF 기준)에 관세·부가세가 부과될 수 있으니 결제 전 주문 금액을 확인해 주세요.</p>'
+ . '<p style="font-size:15px;line-height:1.7;color:#2e2a24;margin:0 0 8px;"><strong>✓ DDP 배송 — 관세·부가세 포함</strong><br>표시 가격 기준으로 배송되며, 미화 150달러 이하 주문은 별도 관세 없이 받으실 수 있습니다. 150달러를 초과하는 주문은 전체 금액(CIF 기준)에 관세·부가세가 부과될 수 있으며, 이 초과분은 결제 가격에 포함되지 않아 수령인이 부담하실 수 있습니다. 결제 전 주문 금액을 확인해 주세요.</p>'
  . '<p style="font-size:14px;line-height:1.8;color:#5c5147;margin:0 0 8px;"><strong>개인통관고유부호(PCCC) 입력 필수</strong> — 한국 주소 주문은 결제 시 P로 시작하는 13자리 PCCC가 필요합니다. 없으시면 <a href="/pccc-guide/"><strong>무료 발급 안내(약 1분)</strong></a>를 먼저 확인해 주세요. 성명·전화번호·수령 우편번호가 PCCC 등록 정보와 일치해야 통관이 지연되지 않습니다.</p>'
  . '<p style="font-size:13.5px;line-height:1.7;color:#5c5147;margin:0;">출고 1–2영업일 + 배송 5–12영업일 · ₩30,000 이상 무료배송</p></div>';
 
@@ -11,6 +11,9 @@ function lyf_prepend($id, $block, $label) {
   $p = get_post($id);
   if (!$p) { echo "$label $id NOT FOUND\n"; return; }
   if (strpos($p->post_content, 'ddp-pccc-highlight') !== false) { echo "$label $id skip (already)\n"; return; }
+  // GPT审查修复: 标记被删但正文还在时不重复插入, 报人工核对
+  if (strpos($p->post_content, 'DDP 배송') !== false) { echo "$label $id WARN 疑似突出块残留(无标记), 跳过待人工核对\n"; return; }
+  update_post_meta($id, '_lyf_backup_'.time(), $p->post_content);
   $r = wp_update_post(['ID' => $id, 'post_content' => $block . $p->post_content], true);
   echo "$label $id " . (is_wp_error($r) ? $r->get_error_message() : 'ok') . "\n";
 }
@@ -44,9 +47,7 @@ if ($exist) {
   echo 'pccc-guide created ' . (is_wp_error($id) ? $id->get_error_message() : $id) . "\n";
 }
 
-// Sitewide store notice bar (WooCommerce)
-update_option('woocommerce_demo_store', 'yes');
-update_option('woocommerce_demo_store_notice',
-  '✓ DDP 관세·부가세 포함 · ₩30,000 이상 무료배송 · PCCC 입력 필수 — <a href="/pccc-guide/">무료 발급 안내 보기</a>');
-echo "store notice ok\n";
+// GPT审查修复(2026-12-30): 不再设 WooCommerce demo store 全站条(会出现在日/英页)。
+// 通知条由 mu-plugin lyf-notice.php 负责, 仅韩文页显示(2026-12-30 已上线验证)。
+echo "store notice: skipped (lyf-notice.php ko-only)\n";
 echo "done\n";
