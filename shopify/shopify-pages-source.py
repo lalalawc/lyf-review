@@ -1,9 +1,24 @@
-import json,subprocess
+import json,subprocess,sys
+# GPT审查修复(2026-12-30): 已存在则跳过(防重复建页)、errors/userErrors 检查、失败退出码1
+def call(tool,query,variables=None):
+    args={"query":query}
+    if variables: args["variables"]=variables
+    r=subprocess.run(["/opt/hatch/bin/shopify",tool,"--arguments-json",json.dumps(args)],capture_output=True,text=True)
+    try: return json.loads(r.stdout)
+    except Exception:
+        print('FAIL 非JSON输出', r.stdout[:500], r.stderr[:300]); return None
+def has_errors(res):
+    found=[]
+    def walk(o):
+        if isinstance(o,dict):
+            for k,v in o.items():
+                if k in ('errors','userErrors') and v: found.append(v)
+                else: walk(v)
+        elif isinstance(o,list):
+            for v in o: walk(v)
+    walk(res or {}); return found
 def mut(query,variables):
-    args={"query":query,"variables":variables}
-    r=subprocess.run(["/opt/hatch/bin/shopify","graphql_mutation","--arguments-json",json.dumps(args)],capture_output=True,text=True)
-    print(r.stdout[:2000]); print(r.stderr[:500])
-    return r.stdout
+    return call("graphql_mutation",query,variables)
 
 pccc_body="""<h2>개인통관고유부호(PCCC) 안내</h2>
 <p>한국 주소로 배송받는 주문은 결제 시 개인통관고유부호(PCCC) 입력이 필수입니다. P로 시작하는 13자리 번호이며, 입력하지 않으면 결제가 진행되지 않습니다. 주민등록번호 대신 통관에만 사용하는 번호입니다.</p>
@@ -43,5 +58,26 @@ tactile_body="""<h2>촉감 비교 가이드</h2>
 <p>문의: support@littleyellowflower.com</p>"""
 
 q="""mutation($page: PageCreateInput!){ pageCreate(page:$page){ page{id title handle isPublished} userErrors{field message} } }"""
+existing = call("graphql_query","{ pages(first:50){nodes{handle}} }")
+handles = set()
+def collect(o):
+    if isinstance(o,dict):
+        if 'handle' in o: handles.add(o['handle'])
+        for v in o.values(): collect(v)
+    elif isinstance(o,list):
+        for v in o: collect(v)
+collect(existing)
+if existing is None or has_errors(existing):
+    print('FAIL 查现有页面失败, 未建页'); sys.exit(1)
+fail=0
 for title,handle,body in [("개인통관고유부호(PCCC) 안내","pccc-guide",pccc_body),("촉감 비교 가이드","tactile-guide",tactile_body)]:
-    mut(q,{"page":{"title":title,"handle":handle,"body":body,"isPublished":True}})
+    if handle in handles:
+        print('SKIP exists',handle); continue
+    res = mut(q,{"page":{"title":title,"handle":handle,"body":body,"isPublished":True}})
+    errs = has_errors(res)
+    if res is None or errs:
+        print('FAIL',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
+    else:
+        print('OK created',handle)
+print('DONE fail=%d'%fail)
+sys.exit(1 if fail else 0)
