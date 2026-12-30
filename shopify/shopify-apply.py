@@ -1,5 +1,6 @@
 import json, subprocess, sys, time
 # GPT审查修复(2026-12-30): errors/userErrors 检查、逐条结果、改前备份、失败退出码1、--dry-run
+# GPT四审修复: products/pages cursor 分页全量拉取; only_first 参数位置无关
 # GPT二审修复: 只更新下面 5 款白名单商品, 白名单外一律跳过; 任一白名单商品查不到则中止不改
 
 BLOCK = """<div id="ddp-pccc-highlight" style="background:#FFF7E8;border:1px solid #F0D9A8;border-radius:12px;padding:16px 18px;margin:0 0 20px;">
@@ -43,22 +44,37 @@ ALLOWED_PRODUCT_HANDLES = (
 results = {'ok': [], 'skip': [], 'fail': []}
 dry = '--dry-run' in sys.argv
 
-d = run('graphql_query', {"query": "{ pages(first:50){nodes{id title handle body}} products(first:50){nodes{id title handle descriptionHtml}} }", "first": 50})
-def find(o):
+def find_conn(o, name):
     if isinstance(o, dict):
-        if 'pages' in o: return o
+        if name in o and isinstance(o[name], dict) and 'nodes' in o[name]: return o[name]
         for v in o.values():
-            r = find(v)
+            r = find_conn(v, name)
             if r: return r
-data = find(d)
-if not data or not check_errors(d, 'initial-query'):
-    print('FAIL 初始查询失败, 未改动任何内容'); sys.exit(1)
+def fetch_all(name, fields):
+    nodes, after = [], None
+    while True:
+        q = "query($after: String){ %s(first:50, after:$after){nodes{%s} pageInfo{hasNextPage endCursor}} }" % (name, fields)
+        d = run('graphql_query', {"query": q, "variables": {"after": after}})
+        if not check_errors(d, name+'-query'):
+            print('FAIL %s 分页查询失败, 未改动任何内容' % name); sys.exit(1)
+        conn = find_conn(d, name)
+        if conn is None:
+            print('FAIL %s 查询无数据, 未改动' % name); sys.exit(1)
+        nodes += conn['nodes']
+        pi = conn.get('pageInfo') or {}
+        if not pi.get('hasNextPage'): return nodes
+        after = pi.get('endCursor')
+        if not after:
+            print('FAIL %s hasNextPage 但无 endCursor' % name); sys.exit(1)
+data = {'pages': {'nodes': fetch_all('pages', 'id title handle body')},
+        'products': {'nodes': fetch_all('products', 'id title handle descriptionHtml')}}
+print('fetched pages=%d products=%d' % (len(data['pages']['nodes']), len(data['products']['nodes'])))
 # 改前备份全部原文, 部分失败可按此恢复
 with open('shopify-backup-%d.json' % int(time.time()), 'w') as f:
     json.dump(data, f, ensure_ascii=False)
 print('backup written')
 
-only_first = len(sys.argv) > 1 and sys.argv[1] == 'first'
+only_first = 'first' in sys.argv[1:]
 
 # products: 白名单过滤 + 执行前清单核对
 found = {p['handle'] for p in data['products']['nodes']}
