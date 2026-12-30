@@ -1,4 +1,5 @@
 import json,subprocess,sys
+# GPT四审修复: pages cursor 分页全量查 handle
 # GPT审查修复(2026-12-30): 已存在则跳过(防重复建页)、errors/userErrors 检查、失败退出码1
 def call(tool,query,variables=None):
     args={"query":query}
@@ -58,17 +59,30 @@ tactile_body="""<h2>촉감 비교 가이드</h2>
 <p>문의: support@littleyellowflower.com</p>"""
 
 q="""mutation($page: PageCreateInput!){ pageCreate(page:$page){ page{id title handle isPublished} userErrors{field message} } }"""
-existing = call("graphql_query","{ pages(first:50){nodes{handle}} }")
-handles = set()
-def collect(o):
-    if isinstance(o,dict):
-        if 'handle' in o: handles.add(o['handle'])
-        for v in o.values(): collect(v)
-    elif isinstance(o,list):
-        for v in o: collect(v)
-collect(existing)
-if existing is None or has_errors(existing):
-    print('FAIL 查现有页面失败, 未建页'); sys.exit(1)
+handles=set(); after=None
+while True:
+    q="query($after: String){ pages(first:50, after:$after){nodes{handle} pageInfo{hasNextPage endCursor}} }"
+    existing=call("graphql_query",q,{"after":after})
+    if existing is None or has_errors(existing):
+        print('FAIL 查现有页面失败, 未建页'); sys.exit(1)
+    conn=None
+    def find_conn(o):
+        global conn
+        if isinstance(o,dict):
+            if 'pages' in o and isinstance(o['pages'],dict) and 'nodes' in o['pages']: conn=o['pages']; return
+            for v in o.values(): find_conn(v)
+        elif isinstance(o,list):
+            for v in o: find_conn(v)
+    find_conn(existing)
+    if conn is None:
+        print('FAIL 查现有页面无数据, 未建页'); sys.exit(1)
+    handles.update(n['handle'] for n in conn['nodes'])
+    pi=conn.get('pageInfo') or {}
+    if not pi.get('hasNextPage'): break
+    after=pi.get('endCursor')
+    if not after:
+        print('FAIL hasNextPage 但无 endCursor'); sys.exit(1)
+print('fetched pages=%d'%len(handles))
 fail=0
 for title,handle,body in [("개인통관고유부호(PCCC) 안내","pccc-guide",pccc_body),("촉감 비교 가이드","tactile-guide",tactile_body)]:
     if handle in handles:
