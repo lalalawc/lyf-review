@@ -8,20 +8,20 @@ $force = getenv('LYF_FORCE') === '1';
 $fail = 0; $skip = 0; $done = 0;
 function lyf_guarded_update($id, $new, $label, $force, &$fail, &$skip, &$done) {
   $old = get_post($id);
-  if (!$old) { echo "$label $id NOT FOUND\n"; $fail++; return; }
-  if ($old->post_content === $new) { echo "$label $id skip (unchanged)\n"; $skip++; return; }
+  if (!$old) { echo "$label $id NOT FOUND\n"; $fail++; return false; }
+  if ($old->post_content === $new) { echo "$label $id skip (unchanged)\n"; $skip++; return true; }
   $last = get_post_meta($id, '_lyf_sync_hash', true);
   if (!$force && $last && md5($old->post_content) !== $last) {
-    echo "$label $id CONFLICT: 内容在上次同步后被人工改过, 已跳过 (确认覆盖: LYF_FORCE=1)\n"; $skip++; return;
+    echo "$label $id CONFLICT: 内容在上次同步后被人工改过, 已跳过 (确认覆盖: LYF_FORCE=1)\n"; $skip++; return false;
   }
   if (!$force && !$last && trim($old->post_content) !== '') {
-    echo "$label $id CONFLICT: 无同步记录且已有内容, 已跳过 (确认覆盖: LYF_FORCE=1)\n"; $skip++; return;
+    echo "$label $id CONFLICT: 无同步记录且已有内容, 已跳过 (确认覆盖: LYF_FORCE=1)\n"; $skip++; return false;
   }
   update_post_meta($id, '_lyf_backup_'.time(), $old->post_content);
   $r = wp_update_post(['ID'=>$id, 'post_content'=>$new], true);
-  if (is_wp_error($r)) { echo "$label $id FAIL ".$r->get_error_message()."\n"; $fail++; return; }
+  if (is_wp_error($r)) { echo "$label $id FAIL ".$r->get_error_message()."\n"; $fail++; return false; }
   update_post_meta($id, '_lyf_sync_hash', md5($new));
-  echo "$label $id ok (旧内容已备份 postmeta)\n"; $done++;
+  echo "$label $id ok (旧内容已备份 postmeta)\n"; $done++; return true;
 }
 // GPT二审修复: 执行前检查全部依赖文件, 缺任一/为空/JSON无效立即中止, 不做任何更新
 $deps = ['wp-ko-descriptions.json', 'pccc-guide.html', 'tactile-guide.html'];
@@ -42,8 +42,9 @@ $pages = [
 foreach ($pages as [$title,$slug,$body]) {
   if ($body === false) { echo "page $slug FAIL 缺源文件\n"; $fail++; continue; }
   $exist = get_page_by_path($slug);
-  if ($exist) { lyf_guarded_update($exist->ID, $body, "page $slug", $force, $fail, $skip, $done);
-    if (get_post_status($exist->ID) !== 'publish') wp_update_post(['ID'=>$exist->ID,'post_status'=>'publish']); }
+  if ($exist) { $ok = lyf_guarded_update($exist->ID, $body, "page $slug", $force, $fail, $skip, $done);
+    // GPT三审B: 冲突跳过时不改发布状态
+    if ($ok && get_post_status($exist->ID) !== 'publish') wp_update_post(['ID'=>$exist->ID,'post_status'=>'publish']); }
   else { $id = wp_insert_post(['post_type'=>'page','post_title'=>$title,'post_name'=>$slug,'post_content'=>$body,'post_status'=>'publish'], true);
     if (is_wp_error($id)) { echo "page $slug FAIL ".$id->get_error_message()."\n"; $fail++; }
     else { update_post_meta($id,'_lyf_sync_hash',md5($body)); echo "page $slug created $id\n"; $done++; } }
@@ -51,8 +52,13 @@ foreach ($pages as [$title,$slug,$body]) {
 foreach ([19=>'<p>자세한 안내는 <a href="/pccc-guide/">개인통관고유부호(PCCC) 안내</a>와 <a href="/tactile-guide/">촉감 비교 가이드</a>를 참고해 주세요.</p>',
           15=>'<p>PCCC 발급·갱신 방법은 <a href="/pccc-guide/">개인통관고유부호(PCCC) 안내</a>를 참고해 주세요.</p>'] as $id=>$add) {
   $p = get_post($id);
-  if ($p && strpos($p->post_content,'pccc-guide')===false) {
-    wp_update_post(['ID'=>$id,'post_content'=>$p->post_content.$add]); echo "link added to $id\n";
-  } else echo "link skip $id\n";
+  if (!$p) { echo "link $id NOT FOUND\n"; $fail++; }
+  elseif (strpos($p->post_content,'pccc-guide')!==false) { echo "link skip $id (already)\n"; $skip++; }
+  else {
+    // GPT三审B: FAQ/配送页追加链接走同一套备份+冲突保护,不绕过人工内容保护
+    // 追加型更新以当前内容为基线: 先记录当前哈希为同步基线再guarded,人工内容完整保留仅尾部追加
+    if (!get_post_meta($id,'_lyf_sync_hash',true)) update_post_meta($id,'_lyf_sync_hash',md5($p->post_content));
+    lyf_guarded_update($id, $p->post_content.$add, "link", $force, $fail, $skip, $done);
+  }
 }
 echo "done ok=$done skip=$skip fail=$fail".($fail?"  <-- 有失败,勿当成功":"")."\n";
