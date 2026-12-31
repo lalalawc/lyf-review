@@ -1,4 +1,4 @@
-import json,subprocess,sys,time,os
+import json,subprocess,sys,time,os,hashlib
 # GPT四审修复: pages cursor 分页全量查 handle
 # GPT审查修复(2026-12-30): 已存在则跳过(防重复建页)、errors/userErrors 检查、失败退出码1
 def call(tool,query,variables=None):
@@ -61,6 +61,17 @@ tactile_body="""<h2>촉감 비교 가이드</h2>
 mq="""mutation($page: PageCreateInput!){ pageCreate(page:$page){ page{id title handle isPublished} userErrors{field message} } }"""
 handles=set(); existing_pages={}; after=None
 UPDATE_EXISTING='--update-existing' in sys.argv
+CONFIRM_OVERWRITE='--confirm-overwrite-manual' in sys.argv
+BACKUP_DIR=os.path.abspath(os.environ.get('SHOPIFY_PAGE_BACKUP_DIR','shopify-page-backups'))
+def returned_page(res,handle):
+    found=[]
+    def walk(o):
+        if isinstance(o,dict):
+            if o.get('handle')==handle and o.get('id'): found.append(o)
+            for v in o.values(): walk(v)
+        elif isinstance(o,list):
+            for v in o: walk(v)
+    walk(res or {}); return found[0] if found else None
 while True:
     q="query($after: String){ pages(first:50, after:$after){nodes{id handle title body} pageInfo{hasNextPage endCursor}} }"
     existing=call("graphql_query",q,{"after":after})
@@ -93,22 +104,35 @@ for title,handle,body in [("개인통관고유부호(PCCC) 안내","pccc-guide",
         old=existing_pages.get(handle) or {}
         if old.get('body')==body:
             print('SKIP unchanged',handle); continue
-        bak='shopify-page-backup-%s-%d.json'%(handle,int(time.time()))
+        # Manual-content guard: differing body may contain hand edits.
+        # Require explicit confirmation; show diff summary first.
+        print('DIFF %s old_len=%d new_len=%d old_sha=%s new_sha=%s'%(handle,
+            len(old.get('body') or ''),len(body),
+            hashlib.sha256((old.get('body') or '').encode()).hexdigest()[:12],
+            hashlib.sha256(body.encode()).hexdigest()[:12]))
+        if not CONFIRM_OVERWRITE:
+            print('FAIL %s body differs; re-run with --update-existing --confirm-overwrite-manual after checking manual edits'%handle)
+            fail+=1; continue
+        os.makedirs(BACKUP_DIR,exist_ok=True)
+        bak=os.path.join(BACKUP_DIR,'shopify-page-backup-%s-%d.json'%(handle,int(time.time())))
         with open(bak,'w') as f: json.dump(old,f,ensure_ascii=False)
         print('BACKUP',bak)
+        print('RESTORE: pageUpdate id=%s with body/title from %s (JSON fields body/title/isPublished)'%(old.get('id'),bak))
         uq="mutation($id: ID!, $page: PageUpdateInput!){ pageUpdate(id:$id, page:$page){ page{id title handle isPublished} userErrors{field message} } }"
         res=mut(uq,{"id":old.get('id'),"page":{"title":title,"body":body,"isPublished":True}})
         errs=has_errors(res)
-        if res is None or errs or not old.get('id'):
-            print('FAIL update',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
+        page=returned_page(res,handle)
+        if res is None or errs or not old.get('id') or not page or page.get('id')!=old.get('id'):
+            print('FAIL update (no verified returned page)',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
         else:
-            print('OK updated',handle)
+            print('OK updated',handle,page.get('id'))
         continue
     res = mut(mq,{"page":{"title":title,"handle":handle,"body":body,"isPublished":True}})
     errs = has_errors(res)
-    if res is None or errs:
-        print('FAIL',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
+    page=returned_page(res,handle)
+    if res is None or errs or not page:
+        print('FAIL (no verified returned page)',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
     else:
-        print('OK created',handle)
+        print('OK created',handle,page.get('id'))
 print('DONE fail=%d'%fail)
 sys.exit(1 if fail else 0)
