@@ -3,19 +3,21 @@
 // 실행: cd /var/www/wp-test && wp db export ~/wp-backups/ddp-pccc/db.sql && wp eval-file wp-ddp-pccc.php
 // 注意: 必须在 grok-fix 的 wp-sync.php 之后跑 (那个会覆盖产品描述/PCCC页), 本脚本幂等可重跑
 $block = '<div id="ddp-pccc-highlight" style="background:#FFF7E8;border:1px solid #F0D9A8;border-radius:12px;padding:16px 18px;margin:0 0 20px;">'
- . '<p style="font-size:15px;line-height:1.7;color:#2e2a24;margin:0 0 8px;"><strong>배송·통관 안내</strong><br>표시 가격 기준으로 배송되며, 미화 150달러 이하 주문은 별도 관세 없이 받으실 수 있습니다. 150달러를 초과하는 주문은 전체 금액(CIF 기준)에 관세·부가세가 부과될 수 있으며, 이 초과분은 결제 가격에 포함되지 않아 수령인이 부담하실 수 있습니다. 결제 전 주문 금액을 확인해 주세요.</p>'
+ . '<p style="font-size:15px;line-height:1.7;color:#2e2a24;margin:0 0 8px;"><strong>배송·통관 안내</strong><br>표시 가격 기준으로 배송되며, 일반 자가사용 물품 기준 미화 150달러 이하 주문은 목록통관으로 별도 관세 없이 받으실 수 있습니다(품목·발송국에 따라 적용이 다를 수 있습니다). 150달러를 초과하는 주문은 전체 금액(CIF 기준)에 관세·부가세가 부과될 수 있으며, 이 초과분은 결제 가격에 포함되지 않아 수령인이 부담하실 수 있습니다. 결제 전 주문 금액을 확인해 주세요.</p>'
  . '<p style="font-size:14px;line-height:1.8;color:#5c5147;margin:0 0 8px;"><strong>개인통관고유부호(PCCC) 입력 필수</strong> — 한국 주소 주문은 결제 시 P로 시작하는 13자리 PCCC가 필요합니다. 없으시면 <a href="/pccc-guide/"><strong>무료 발급 안내(약 1분)</strong></a>를 먼저 확인해 주세요. 성명·전화번호·수령 우편번호가 PCCC 등록 정보와 일치해야 통관이 지연되지 않습니다.</p>'
  . '<p style="font-size:13.5px;line-height:1.7;color:#5c5147;margin:0;">출고 1–2영업일 + 배송 5–12영업일 · ₩30,000 이상 무료배송</p></div>';
 
+$lyf_fail = 0;
 function lyf_prepend($id, $block, $label) {
+  global $lyf_fail;
   $p = get_post($id);
-  if (!$p) { echo "$label $id NOT FOUND\n"; return; }
+  if (!$p) { echo "$label $id NOT FOUND\n"; $lyf_fail++; return; }
   if (strpos($p->post_content, 'ddp-pccc-highlight') !== false) { echo "$label $id skip (already)\n"; return; }
   // GPT审查修复: 标记被删但正文还在时不重复插入, 报人工核对
-  if (strpos($p->post_content, 'DDP 배송') !== false) { echo "$label $id WARN 疑似突出块残留(无标记), 跳过待人工核对\n"; return; }
+  if (strpos($p->post_content, 'DDP 배송') !== false) { echo "$label $id WARN 疑似突出块残留(无标记), 跳过待人工核对\n"; $lyf_fail++; return; }
   update_post_meta($id, '_lyf_backup_'.time(), $p->post_content);
   $r = wp_update_post(['ID' => $id, 'post_content' => $block . $p->post_content], true);
-  echo "$label $id " . (is_wp_error($r) ? $r->get_error_message() : 'ok') . "\n";
+  if (is_wp_error($r)) { echo "$label $id FAIL " . $r->get_error_message() . "\n"; $lyf_fail++; } else { echo "$label $id ok\n"; }
 }
 
 // Korean products 10-14, shipping page 15, FAQ page 19
@@ -33,7 +35,7 @@ $guide = $block
  . '<li>발급된 P로 시작하는 13자리 번호를 주문 시 정확히 입력해 주세요.</li></ol>'
  . '<h3>꼭 확인해 주세요</h3><ul>'
  . '<li>주문자 성명·전화번호·수령 우편번호가 PCCC 등록 정보와 일치해야 통관이 원활합니다. 정보가 다르면 통관이 지연될 수 있습니다.</li>'
- . '<li>2027년부터 PCCC는 매년 생일 전후 30일 이내에 갱신이 필요합니다. 기간 내 갱신하지 않으면 만료 후 자동 해지될 수 있으니, 주문 전에 유효한지 확인해 주세요.</li>'
+ . '<li>PCCC 유효기간은 발급 시점에 따라 다릅니다. 2026년 이후 신규 발급분은 발급일로부터 1년, 2026년 이전 발급분은 2027년 본인 생일이 최초 만료일입니다. 만료일 전후 갱신 기간 내에 갱신하지 않으면 자동 해지될 수 있으니, 주문 전에 본인 PCCC의 만료일을 확인해 주세요.</li>'
  . '<li>갱신·정보 변경 후에는 관세청이 이메일로 보내는 일회성 인증번호 입력이 필요할 수 있습니다.</li>'
  . '<li>PCCC는 통관 용도로만 사용되며, 마케팅에 사용하지 않습니다.</li></ul>'
  . '<p>문의: support@littleyellowflower.com (평일 10:00–18:00 KST, 영업일 이내 답변)</p>';
@@ -44,10 +46,12 @@ if ($exist) {
 } else {
   $id = wp_insert_post(['post_type' => 'page', 'post_title' => '개인통관고유부호(PCCC) 안내',
     'post_name' => 'pccc-guide', 'post_content' => $guide, 'post_status' => 'publish'], true);
-  echo 'pccc-guide created ' . (is_wp_error($id) ? $id->get_error_message() : $id) . "\n";
+  if (is_wp_error($id)) { echo 'pccc-guide FAIL ' . $id->get_error_message() . "\n"; $lyf_fail++; }
+  else { echo 'pccc-guide created ' . $id . "\n"; }
 }
 
 // GPT审查修复(2026-12-30): 不再设 WooCommerce demo store 全站条(会出现在日/英页)。
 // 通知条由 mu-plugin lyf-notice.php 负责, 仅韩文页显示(2026-12-30 已上线验证)。
 echo "store notice: skipped (lyf-notice.php ko-only)\n";
-echo "done\n";
+echo "done fail=$lyf_fail\n";
+if ($lyf_fail) exit(1);
