@@ -53,8 +53,10 @@ add_action('woocommerce_checkout_order_created', 'lyf_pccc_send_confirm', 20);
 add_action('woocommerce_store_api_checkout_order_processed', 'lyf_pccc_send_confirm', 20);
 add_action('woocommerce_thankyou', function ($id) { lyf_pccc_send_confirm(wc_get_order($id)); }, 20);
 add_action('init', function () {
-/* Short-lived exchange: email URL token -> server session cookie -> redirect
-   without token. POST confirm accepts ONLY the session cookie, never URL/POST token. */
+/* Short-lived exchange: email URL token -> user-clicked POST exchange ->
+   server session cookie -> redirect without token. GET never consumes the
+   email token (mail scanners/prefetchers cannot burn the link); POST confirm
+   accepts ONLY the session cookie, never URL/POST token. */
 $is_post = (($_SERVER["REQUEST_METHOD"] ?? "") === "POST");
 $src = $is_post ? $_POST : $_GET;
 if (!isset($src["lyf_pccc_confirm"]) && !isset($_COOKIE["lyf_pccc_sess"])) return;
@@ -65,17 +67,44 @@ $id = isset($src["order_id"]) ? absint($src["order_id"]) : 0;
 $order = $id ? wc_get_order($id) : false;
 $hash = $order ? (string) $order->get_meta("_pccc_confirm_token_hash") : "";
 $exp = $order ? (int) $order->get_meta("_pccc_confirm_expires") : 0;
-if (!$is_post && isset($_GET["token"])) {
-$token = sanitize_text_field(wp_unslash($_GET["token"]));
+if (isset($src["token"])) {
+$token = sanitize_text_field(wp_unslash($src["token"]));
 if (!$order || !$hash || !$token || !hash_equals($hash, hash("sha256", $token))) wp_die("Invalid link.", "PCCC", ["response" => 403]);
-if (!$exp || time() >= $exp) { $order->delete_meta_data("_pccc_confirm_token_hash"); $order->delete_meta_data("_pccc_confirm_expires"); $order->save(); wp_die("Link expired.", "PCCC", ["response" => 410]); }
+if (!$exp || time() >= $exp) wp_die("Link expired.", "PCCC", ["response" => 410]);
 if ($order->get_meta("pccc_confirmed") === "yes") wp_die("Already confirmed.", "PCCC", ["response" => 200]);
-/* Consume the original email token immediately on exchange: rotate the
-   stored hash to a fresh internal secret nobody holds, so the email link
-   can never be exchanged again. Session binds to the rotated hash. */
-$hash = hash('sha256', bin2hex(random_bytes(32)));
-$order->update_meta_data("_pccc_confirm_token_hash", $hash);
-$order->save();
+if (!$is_post) {
+/* GET is read-only: validate and show the confirmation page WITHOUT
+   consuming/rotating the token or creating a session, so mail security
+   scanners and link prefetchers cannot burn the buyer's link. Only the
+   buyer's own POST below exchanges the token. */
+$form = "<form method=post><input type=hidden name=lyf_pccc_confirm value=1>";
+$form .= "<input type=hidden name=lyf_pccc_exchange value=1>";
+$form .= "<input type=hidden name=order_id value=" . esc_attr($id) . ">";
+$form .= "<input type=hidden name=token value=" . esc_attr($token) . ">";
+$form .= "<p>Confirm your PCCC?</p><button type=submit>Confirm</button></form>";
+wp_die($form, "PCCC", ["response" => 200]);
+}
+if (!isset($_POST["lyf_pccc_exchange"])) wp_die("Invalid link.", "PCCC", ["response" => 403]);
+/* User-clicked POST exchange: consume the original email token with a
+   database conditional update -- rotate the stored hash to a fresh
+   internal secret nobody holds ONLY IF the stored value still equals the
+   old hash. Exactly one concurrent request can affect 1 row; the loser
+   affects 0 rows and is rejected, so the email link can never be
+   exchanged twice. Session binds to the rotated hash. */
+global $wpdb;
+$hpos = class_exists('\\Automattic\\WooCommerce\\Utilities\\OrderUtil')
+    && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+$meta_table = $hpos ? $wpdb->prefix . 'wc_orders_meta' : $wpdb->postmeta;
+$meta_id_col = $hpos ? 'order_id' : 'post_id';
+$new_hash = hash('sha256', bin2hex(random_bytes(32)));
+$rotated = $wpdb->update($meta_table,
+    ['meta_value' => $new_hash],
+    [$meta_id_col => $id, 'meta_key' => '_pccc_confirm_token_hash', 'meta_value' => $hash]);
+if ($rotated !== 1) wp_die("Already consumed.", "PCCC", ["response" => 409]);
+$hash = $new_hash;
+wp_cache_delete($id, 'post_meta');
+wp_cache_delete($id, 'orders');
+if (function_exists('clean_post_cache')) clean_post_cache($id);
 $sess = bin2hex(random_bytes(32));
 add_option('lyf_pccc_sess_' . hash('sha256', $sess), $id . '|' . $hash . '|' . (time() + 900), '', 'no');
 setcookie('lyf_pccc_sess', $sess, ['expires' => time() + 900, 'path' => '/', 'secure' => is_ssl(), 'httponly' => true, 'samesite' => 'Lax']);
