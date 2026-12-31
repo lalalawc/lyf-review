@@ -41,3 +41,11 @@ staging 测试站已备份删除，不再有 staging 同步问题。
 - 确认锁原子消费：add_option 抢锁，过期接管与释放均 $wpdb 条件删除匹配 owner 值，防误删新锁。
 - shopify-apply 备份逐条 ID/handle/正文校验；迁移统计分 PCCC迁移/OTP清理/恢复数。
 - 剩余仅代码外：库存、网关ID、DDP履约、系统Cron、分类404、线上核对、HPOS实测。
+
+## 2026-12-31 第17轮收尾（基准 919091f1）
+- 重复 meta 清理：每次 $wpdb->delete() 查返回值，失败/0 行即 error_log 记录并 500 停止，不创建 session。
+- $wpdb->get_results() 失败（false 或 last_error）同样记录并停止，不误判为正常兑换。
+- 锁竞态边界（明确记录，不虚报原子）：确认锁为应用层租约锁（add_option 抢锁+owner 条件删除+fencing 复核），
+  最后一次 owner 检查与 $order->save() 之间仍有时间窗口，锁过期被接管的极端交错不能靠源码证明绝不发生；
+  这不是数据库事务级严格原子消费。实际风险受 300 秒租约与单买家确认场景限制，正式站并发实测属代码外验收。
+- 未验证项如实标记：本机无 php，php -l 待 VM；HPOS 开/关、并发 POST、GET 预取均未实测，无 CI 记录。
