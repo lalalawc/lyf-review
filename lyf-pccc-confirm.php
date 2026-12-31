@@ -106,7 +106,49 @@ $rotated = $wpdb->update($meta_table,
    this request won the conditional update (a concurrent loser matches the
    old hash nowhere and affects 0); only 0/false is a rejection. */
 if (!$rotated) wp_die("Already consumed.", "PCCC", ["response" => 409]);
+$old_hash = $hash;
 $hash = $new_hash;
+/* Failure recovery after rotation: if any later step (duplicate cleanup,
+   cache/reread verification, session creation) fails, the email token is
+   already rotated and no session exists yet -- never leave the buyer with
+   a dead link and no session. First try conditional compensation: restore
+   the old hash ONLY where the stored value still equals the new hash, so
+   the original email link works again for a retry. If compensation itself
+   fails, regenerate a fresh token and resend the confirmation email
+   (clearing the sent-at guard), and tell the buyer to use the newest
+   link; if even that cannot send, say so plainly instead of claiming a
+   new email went out. */
+$lyf_fail_exchange = function ($reason) use ($wpdb, $meta_table, $meta_id_col, $id, $old_hash, $new_hash, $hpos) {
+    error_log('lyf-pccc-confirm: exchange failed after rotation for order ' . $id . ' (' . $reason . '): ' . $wpdb->last_error);
+    $restored = $wpdb->update($meta_table,
+        ['meta_value' => $old_hash],
+        [$meta_id_col => $id, 'meta_key' => '_pccc_confirm_token_hash', 'meta_value' => $new_hash]);
+    foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
+        wp_cache_delete($id, $cache_group);
+    }
+    if (!$hpos && function_exists('clean_post_cache')) clean_post_cache($id);
+    if (function_exists('wc_delete_shop_order_transients')) wc_delete_shop_order_transients($id);
+    if ($restored) {
+        wp_die("Temporary error. Please click the email link again.", "PCCC", ["response" => 500]);
+    }
+    error_log('lyf-pccc-confirm: compensation restore failed for order ' . $id . ', regenerating token and resending confirmation email: ' . $wpdb->last_error);
+    $recover = wc_get_order($id);
+    $resent = false;
+    if ($recover) {
+        $recover->delete_meta_data('_pccc_confirm_token_hash');
+        $recover->delete_meta_data('_pccc_confirm_email_sent_at');
+        if (!$recover->save()) {
+            error_log('lyf-pccc-confirm: recovery save failed for order ' . $id);
+        }
+        lyf_pccc_send_confirm($recover);
+        $resent = (bool) $recover->get_meta('_pccc_confirm_email_sent_at');
+    }
+    if ($resent) {
+        wp_die("Temporary error. A new confirmation email has been sent; please use the newest link.", "PCCC", ["response" => 500]);
+    }
+    error_log('lyf-pccc-confirm: recovery resend did not send for order ' . $id);
+    wp_die("Temporary error. Please contact the store to confirm your PCCC.", "PCCC", ["response" => 500]);
+};
 /* Collapse duplicates to the single rotated row: keep the first row holding
    the new hash, delete every other row for this key (extra rotated copies
    and any stray different-value rows that get_meta() might return first). */
@@ -116,19 +158,17 @@ $meta_rows = $wpdb->get_results($wpdb->prepare(
 /* DB error (false result or last_error) must not be mistaken for a clean
    exchange: stop before creating any session and log it. */
 if ($meta_rows === false || $wpdb->last_error) {
-    error_log('lyf-pccc-confirm: duplicate-meta lookup failed for order ' . $id . ': ' . $wpdb->last_error);
-    wp_die("Temporary error. Please try again later.", "PCCC", ["response" => 500]);
+    $lyf_fail_exchange('duplicate-meta lookup failed');
 }
 $keep_pk = 0;
 foreach ($meta_rows as $meta_row) {
     if (!$keep_pk && hash_equals($new_hash, (string) $meta_row->meta_value)) { $keep_pk = (int) $meta_row->pk; continue; }
     $deleted = $wpdb->delete($meta_table, [$meta_pk_col => (int) $meta_row->pk, 'meta_key' => '_pccc_confirm_token_hash']);
     if (!$deleted) {
-        error_log('lyf-pccc-confirm: duplicate-meta delete failed for order ' . $id . ' pk ' . (int) $meta_row->pk . ': ' . $wpdb->last_error);
-        wp_die("Temporary error. Please try again later.", "PCCC", ["response" => 500]);
+        $lyf_fail_exchange('duplicate-meta delete failed pk ' . (int) $meta_row->pk);
     }
 }
-if (!$keep_pk) wp_die("Already consumed.", "PCCC", ["response" => 409]);
+if (!$keep_pk) $lyf_fail_exchange('no rotated meta row found');
 /* Cache invalidation for both storage modes: HPOS order/meta caches live
    under orders/order_meta (not post_meta), CPT under post_meta. Clear all
    candidate groups, plus WooCommerce shop-order transients. */
@@ -142,16 +182,28 @@ if (function_exists('wc_delete_shop_order_transients')) wc_delete_shop_order_tra
    the WooCommerce data store (HPOS-aware) so DB and cache agree. Safe here:
    this request already won the conditional update and no session exists
    yet, so no confirm can interleave. */
+/* Reread must succeed and agree with the rotated hash before any session
+   is created; a false order, a failed repair save, or a still-mismatched
+   reread all go through compensation recovery above. */
 $fresh = wc_get_order($id);
-if ($fresh && (string) $fresh->get_meta('_pccc_confirm_token_hash') !== $new_hash) {
+if (!$fresh) $lyf_fail_exchange('order reread returned false');
+if ((string) $fresh->get_meta('_pccc_confirm_token_hash') !== $new_hash) {
     $fresh->update_meta_data('_pccc_confirm_token_hash', $new_hash);
-    $fresh->save();
+    if (!$fresh->save()) $lyf_fail_exchange('order repair save failed');
     foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
         wp_cache_delete($id, $cache_group);
     }
+    $verify = wc_get_order($id);
+    if (!$verify || (string) $verify->get_meta('_pccc_confirm_token_hash') !== $new_hash) {
+        $lyf_fail_exchange('order reread hash mismatch after repair');
+    }
 }
 $sess = bin2hex(random_bytes(32));
-add_option('lyf_pccc_sess_' . hash('sha256', $sess), $id . '|' . $hash . '|' . (time() + 900), '', 'no');
+/* Only set the cookie and redirect once the session record actually
+   exists; on failure, compensation restores the email link for retry. */
+if (!add_option('lyf_pccc_sess_' . hash('sha256', $sess), $id . '|' . $hash . '|' . (time() + 900), '', 'no')) {
+    $lyf_fail_exchange('session record creation failed');
+}
 setcookie('lyf_pccc_sess', $sess, ['expires' => time() + 900, 'path' => '/', 'secure' => is_ssl(), 'httponly' => true, 'samesite' => 'Lax']);
 wp_safe_redirect(add_query_arg(['lyf_pccc_confirm' => '1', 'order_id' => $id], home_url('/')));
 exit;
