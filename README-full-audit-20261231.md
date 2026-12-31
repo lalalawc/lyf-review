@@ -57,3 +57,10 @@ staging 测试站已备份删除，不再有 staging 同步问题。
 - Session 创建：add_option() 查返回值，失败不设 cookie、不跳转，走补偿恢复。
 - 保留：GET 只展示、POST 条件兑换、HPOS/传统分支、重复 meta 清理、缓存失效；未改 AES/OTP/迁移/Shopify/网关。
 - 未验证如实标记：本机无 php，php -l 待 VM；HPOS 开/关、重复 meta、DB 失败恢复、并发 POST、GET 预取、session 创建失败均未实测，无 CI 记录，属正式站验收。
+
+## 2026-12-31 第19轮两个 P1（基准 d73a6b5）
+- 补偿重发可靠保存：lyf_pccc_send_confirm 改为先保存 token hash+过期并清缓存回读验证一致、再 wp_mail；hash 保存失败或回读不一致不发邮件。邮件发出后保存 sent-at 查返回值，失败在新鲜订单对象上重试一次，再清缓存回读验证 sent-at 与 hash 均落库才返回 true。补偿闭包中恢复订单 save() 失败立即停止重发（不再继续发邮件）；重发成功与否以 send_confirm 返回值加数据库回读状态判定，不看内存对象 meta。买家不会再收到数据库没存 hash 的链接，也不会被虚报新邮件已发送。
+- 最终确认保存验证：最终 POST 查 $order->save() 返回值，保存后清缓存回读验证 pccc_confirmed 与 _pccc_confirmed 均为 yes 且 token hash 已清除，全部通过才删 session、清 cookie、返回成功。保存或回读验证失败保留 session 与 cookie（只释放自己的锁）返回 500 可重试，不再出现买家看到 Confirmed 而数据库没记录。持有效 session 重试已确认订单返回 Already confirmed（幂等，需 session 记录匹配订单，单凭订单号不泄露状态）。
+- 锁边界不变：仍为应用层租约锁，非数据库事务级严格原子，如实记录不虚报。
+- 未改 AES/OTP 清理逻辑/迁移统计/Shopify/网关；未部署正式站。
+- 未验证如实标记：本机无 php，php -l 待 VM；HPOS 开/关、DB 失败恢复、补偿重发、最终确认保存失败、并发 POST、GET 预取均未实测，无 CI 记录，属正式站验收。
