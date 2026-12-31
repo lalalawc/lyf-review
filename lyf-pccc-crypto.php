@@ -141,7 +141,7 @@ add_action('init', function () {
         wp_schedule_event(time() + 300, 'lyf_five_minutes', 'lyf_purge_expired_customs_auth');
     }
 });
-add_action('lyf_purge_expired_customs_auth', function () {
+function lyf_purge_expired_customs_auth_run() {
     if (!function_exists('wc_get_orders')) {
         update_option('lyf_otp_cleanup_alert', array('time' => time(), 'reason' => 'wc_get_orders_missing'), false);
         return;
@@ -192,11 +192,14 @@ add_action('lyf_purge_expired_customs_auth', function () {
         update_option('lyf_otp_cleanup_alert', array(
             'time' => time(), 'reason' => 'hit_cap', 'purged' => $purged,
         ), false);
-        if (!wp_next_scheduled('lyf_purge_expired_customs_auth')) {
-            wp_schedule_single_event(time() + 60, 'lyf_purge_expired_customs_auth');
+        // Independent continuation hook: not blocked by the periodic event.
+        if (!wp_next_scheduled('lyf_purge_expired_customs_auth_continue')) {
+            wp_schedule_single_event(time() + 60, 'lyf_purge_expired_customs_auth_continue');
         }
     }
-});
+}
+add_action('lyf_purge_expired_customs_auth', 'lyf_purge_expired_customs_auth_run');
+add_action('lyf_purge_expired_customs_auth_continue', 'lyf_purge_expired_customs_auth_run');
 
 /* ---------- admin display: mask only, never full PCCC/OTP ---------- */
 add_action('woocommerce_admin_order_data_after_billing_address', function ($order) {
@@ -221,44 +224,66 @@ add_action('woocommerce_admin_order_data_after_billing_address', function ($orde
 /* ---------- historical plaintext migration ----------
    Encrypt -> decrypt-verify round-trip -> only then delete plaintext.
    On any failure the original plaintext is left untouched and reported. */
-function lyf_migrate_plaintext_customs_meta($limit = 100) {
-    $result = array('scanned' => 0, 'migrated' => 0, 'failed' => 0, 'otp_purged' => 0);
+function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
+    // Cursor pagination by order ID: failed orders are recorded and skipped
+    // via next_cursor so they cannot block later orders forever.
+    $result = array('scanned' => 0, 'migrated' => 0, 'failed' => 0, 'otp_purged' => 0,
+                    'failed_ids' => array(), 'next_cursor' => (int) $after_id, 'done' => false);
     if (!function_exists('wc_get_orders') || lyf_pccc_key() === null) {
         $result['failed'] = -1; // no key: refuse to migrate
         return $result;
     }
-    $orders = wc_get_orders(array(
-        'type' => 'shop_order',
-        'limit' => max(1, (int) $limit),
-        'meta_query' => array(
-            'relation' => 'OR',
-            array('key' => '_billing_pccc', 'compare' => 'EXISTS'),
-            array('key' => '_billing_customs_auth', 'compare' => 'EXISTS'),
-        ),
-    ));
-    foreach ($orders as $order) {
-        if (!($order instanceof WC_Order)) {
-            continue;
-        }
-        $result['scanned']++;
-        $plain_pccc = (string) $order->get_meta('_billing_pccc');
-        if ($plain_pccc !== '') {
-            $enc = lyf_pccc_encrypt($plain_pccc);
-            if ($enc !== null && lyf_pccc_decrypt($enc) === $plain_pccc) {
-                $order->update_meta_data('_billing_pccc_enc', $enc);
-                $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($plain_pccc));
-                $order->delete_meta_data('_billing_pccc');
-                $result['migrated']++;
-            } else {
-                $result['failed']++; // plaintext preserved
+    $limit = max(1, (int) $limit);
+    $page = 1;
+    $collected = 0;
+    while ($collected < $limit) {
+        $orders = wc_get_orders(array(
+            'type' => 'shop_order',
+            'limit' => $limit,
+            'page' => $page,
+            'orderby' => 'ID',
+            'order' => 'ASC',
+            'meta_query' => array(
+                'relation' => 'OR',
+                array('key' => '_billing_pccc', 'compare' => 'EXISTS'),
+                array('key' => '_billing_customs_auth', 'compare' => 'EXISTS'),
+            ),
+        ));
+        if (empty($orders)) { $result['done'] = true; break; }
+        $page++;
+        foreach ($orders as $order) {
+            if (!($order instanceof WC_Order) || $order->get_id() <= (int) $after_id) {
+                continue;
             }
+            if ($collected >= $limit) break 2;
+            $collected++;
+            $result['scanned']++;
+            $result['next_cursor'] = $order->get_id();
+            $plain_pccc = (string) $order->get_meta('_billing_pccc');
+            if ($plain_pccc !== '') {
+                $enc = lyf_pccc_encrypt($plain_pccc);
+                if ($enc !== null && lyf_pccc_decrypt($enc) === $plain_pccc) {
+                    $order->update_meta_data('_billing_pccc_enc', $enc);
+                    $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($plain_pccc));
+                    $order->delete_meta_data('_billing_pccc');
+                    $result['migrated']++;
+                } else {
+                    $result['failed']++; // plaintext preserved
+                    $result['failed_ids'][] = $order->get_id();
+                }
+            }
+            if ((string) $order->get_meta('_billing_customs_auth') !== '') {
+                $order->delete_meta_data('_billing_customs_auth');
+                $result['otp_purged']++;
+            }
+            $order->save_meta_data();
         }
-        if ((string) $order->get_meta('_billing_customs_auth') !== '') {
-            // Historical OTPs are stale by definition: purge, do not migrate.
-            $order->delete_meta_data('_billing_customs_auth');
-            $result['otp_purged']++;
-        }
-        $order->save_meta_data();
+        if (count($orders) < $limit) { $result['done'] = true; break; }
     }
+    update_option('lyf_pccc_migration_progress', array(
+        'time' => time(), 'next_cursor' => $result['next_cursor'],
+        'migrated' => $result['migrated'], 'failed_ids' => $result['failed_ids'],
+        'done' => $result['done'],
+    ), false);
     return $result;
 }
