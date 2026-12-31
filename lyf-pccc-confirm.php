@@ -70,6 +70,12 @@ $token = sanitize_text_field(wp_unslash($_GET["token"]));
 if (!$order || !$hash || !$token || !hash_equals($hash, hash("sha256", $token))) wp_die("Invalid link.", "PCCC", ["response" => 403]);
 if (!$exp || time() >= $exp) { $order->delete_meta_data("_pccc_confirm_token_hash"); $order->delete_meta_data("_pccc_confirm_expires"); $order->save(); wp_die("Link expired.", "PCCC", ["response" => 410]); }
 if ($order->get_meta("pccc_confirmed") === "yes") wp_die("Already confirmed.", "PCCC", ["response" => 200]);
+/* Consume the original email token immediately on exchange: rotate the
+   stored hash to a fresh internal secret nobody holds, so the email link
+   can never be exchanged again. Session binds to the rotated hash. */
+$hash = hash('sha256', bin2hex(random_bytes(32)));
+$order->update_meta_data("_pccc_confirm_token_hash", $hash);
+$order->save();
 $sess = bin2hex(random_bytes(32));
 add_option('lyf_pccc_sess_' . hash('sha256', $sess), $id . '|' . $hash . '|' . (time() + 900), '', 'no');
 setcookie('lyf_pccc_sess', $sess, ['expires' => time() + 900, 'path' => '/', 'secure' => is_ssl(), 'httponly' => true, 'samesite' => 'Lax']);
@@ -126,8 +132,11 @@ $order->update_meta_data("_pccc_confirmed", "yes");
 $order->update_meta_data("_pccc_confirmed_at", current_time("mysql"));
 $order->delete_meta_data("_pccc_confirm_token_hash");
 $order->delete_meta_data("_pccc_confirm_expires");
-if (function_exists('lyf_purge_customs_auth')) lyf_purge_customs_auth($order);
+/* Final lock-ownership check BEFORE any meta persistence; OTP purge runs
+   after it with $save=false so confirm state + token deletion + OTP purge
+   all land in the single $order->save() below. */
 if (!$lyf_lock_owned()) wp_die("Already consumed.", "PCCC", ["response" => 409]);
+if (function_exists('lyf_purge_customs_auth')) lyf_purge_customs_auth($order, false);
 $order->save();
 $lyf_cond_delete($lock_key, $lock_val);
 delete_option($sess_key);
@@ -165,3 +174,22 @@ if ($v !== '' && !preg_match('/^P[0-9]{12}$/', $v)) return new WP_Error('lyf_pcc
 ]);
 });
 /* Store API PCCC handling: single entry point lives in lyf-store-custom (reads _wc_shipping/_wc_billing lyf/pccc, validates, encrypts). This plugin intentionally registers NO store_api checkout hook to avoid double-processing. */
+/* Expired exchange-session cleanup: sessions live 15 minutes in options;
+   sweep hourly so abandoned confirmations leave no stale records. */
+add_action('init', function () {
+if (!wp_next_scheduled('lyf_pccc_sess_cleanup')) {
+wp_schedule_event(time() + 3600, 'hourly', 'lyf_pccc_sess_cleanup');
+}
+});
+add_action('lyf_pccc_sess_cleanup', function () {
+global $wpdb;
+$rows = $wpdb->get_results($wpdb->prepare(
+"SELECT option_name, option_value FROM {$wpdb->options} WHERE option_name LIKE %s LIMIT 500",
+$wpdb->esc_like('lyf_pccc_sess_') . '%'));
+foreach ((array) $rows as $row) {
+$parts = explode('|', (string) $row->option_value);
+if (count($parts) !== 3 || time() >= (int) $parts[2]) {
+delete_option($row->option_name);
+}
+}
+});
