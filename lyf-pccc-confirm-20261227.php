@@ -1,4 +1,6 @@
 <?php
+/* DEPRECATED 2026-12-31: old GET-confirm + plaintext version. DO NOT DEPLOY. Kept for audit history only. */
+return;
 /* Plugin Name: LYF PCCC Email Confirm Description: PCCC confirmation email, token link and admin status. */
 if (!defined('ABSPATH')) exit;
 add_action('woocommerce_checkout_process', function () {
