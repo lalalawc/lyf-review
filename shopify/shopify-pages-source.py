@@ -1,4 +1,4 @@
-import json,subprocess,sys
+import json,subprocess,sys,time,os
 # GPT四审修复: pages cursor 分页全量查 handle
 # GPT审查修复(2026-12-30): 已存在则跳过(防重复建页)、errors/userErrors 检查、失败退出码1
 def call(tool,query,variables=None):
@@ -32,7 +32,7 @@ pccc_body="""<h2>개인통관고유부호(PCCC) 안내</h2>
 <h3>꼭 확인해 주세요</h3>
 <ul>
 <li>주문자 성명·전화번호·수령 우편번호가 PCCC 등록 정보와 일치해야 통관이 원활합니다. 정보가 다르면 통관이 지연될 수 있습니다.</li>
-<li>PCCC 유효기간은 발급 시점에 따라 다릅니다. 2026년 이후 신규 발급분은 발급일로부터 1년, 2026년 이전 발급분은 2027년 본인 생일이 최초 만료일입니다. 만료일 전후 갱신 기간 내에 갱신하지 않으면 자동 해지될 수 있으니, 주문 전에 본인 PCCC의 만료일을 확인해 주세요.</li>
+<li>PCCC 유효기간은 발급 시점에 따라 다릅니다. 2026년 이후 신규 발급분은 발급일로부터 1년, 2026년 이전 발급분은 2027년 본인 생일이 최초 만료일입니다. 정보 변경·재발급 시에는 그 시점부터 유효기간이 다시 계산됩니다. 만료일 전후 갱신 기간 내에 갱신하지 않으면 자동 해지될 수 있으니, 주문 전에 본인 PCCC의 만료일을 확인해 주세요.</li>
 <li>갱신·정보 변경 후에는 관세청이 이메일로 보내는 일회성 인증번호 입력이 필요할 수 있습니다. 인증 메일을 받으시면 안내에 따라 입력해 주세요.</li>
 <li>PCCC는 통관 용도로만 사용되며, 마케팅에 사용하지 않습니다.</li>
 </ul>
@@ -59,9 +59,10 @@ tactile_body="""<h2>촉감 비교 가이드</h2>
 <p>문의: support@littleyellowflower.com</p>"""
 
 mq="""mutation($page: PageCreateInput!){ pageCreate(page:$page){ page{id title handle isPublished} userErrors{field message} } }"""
-handles=set(); after=None
+handles=set(); existing_pages={}; after=None
+UPDATE_EXISTING='--update-existing' in sys.argv
 while True:
-    q="query($after: String){ pages(first:50, after:$after){nodes{handle} pageInfo{hasNextPage endCursor}} }"
+    q="query($after: String){ pages(first:50, after:$after){nodes{id handle title body} pageInfo{hasNextPage endCursor}} }"
     existing=call("graphql_query",q,{"after":after})
     if existing is None or has_errors(existing):
         print('FAIL 查现有页面失败, 未建页'); sys.exit(1)
@@ -77,6 +78,7 @@ while True:
     if conn is None:
         print('FAIL 查现有页面无数据, 未建页'); sys.exit(1)
     handles.update(n['handle'] for n in conn['nodes'])
+    existing_pages.update({n['handle']:n for n in conn['nodes']})
     pi=conn.get('pageInfo') or {}
     if not pi.get('hasNextPage'): break
     after=pi.get('endCursor')
@@ -86,7 +88,22 @@ print('fetched pages=%d'%len(handles))
 fail=0
 for title,handle,body in [("개인통관고유부호(PCCC) 안내","pccc-guide",pccc_body),("촉감 비교 가이드","tactile-guide",tactile_body)]:
     if handle in handles:
-        print('SKIP exists',handle); continue
+        if not UPDATE_EXISTING:
+            print('SKIP exists (use --update-existing to update)',handle); continue
+        old=existing_pages.get(handle) or {}
+        if old.get('body')==body:
+            print('SKIP unchanged',handle); continue
+        bak='shopify-page-backup-%s-%d.json'%(handle,int(time.time()))
+        with open(bak,'w') as f: json.dump(old,f,ensure_ascii=False)
+        print('BACKUP',bak)
+        uq="mutation($id: ID!, $page: PageUpdateInput!){ pageUpdate(id:$id, page:$page){ page{id title handle isPublished} userErrors{field message} } }"
+        res=mut(uq,{"id":old.get('id'),"page":{"title":title,"body":body,"isPublished":True}})
+        errs=has_errors(res)
+        if res is None or errs or not old.get('id'):
+            print('FAIL update',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
+        else:
+            print('OK updated',handle)
+        continue
     res = mut(mq,{"page":{"title":title,"handle":handle,"body":body,"isPublished":True}})
     errs = has_errors(res)
     if res is None or errs:
