@@ -18,6 +18,17 @@ if (!$order || !is_a($order, 'WC_Order')) return false;
 $pccc = function_exists('lyf_get_pccc_decrypted') ? strtoupper(trim((string) lyf_get_pccc_decrypted($order))) : '';
 if (!preg_match('/^P[0-9]{12}$/', $pccc)) return false;
 if ($order->get_meta('_pccc_confirm_email_sent_at')) return false;
+/* Sent-at persistence boundary: the hash is persisted BEFORE wp_mail, so
+   a live (unexpired) hash with no sent-at marker can mean the email was
+   already sent but the sent-at save failed. A repeat hook (checkout /
+   Store API / thankyou) must never regenerate the token then, or it
+   overwrites the hash and kills the link the buyer already received.
+   Only an absent or expired hash may generate a fresh token; the
+   compensation resend path deletes the hash first, so explicit
+   regeneration there still works. */
+$existing_hash = (string) $order->get_meta('_pccc_confirm_token_hash');
+$existing_exp = (int) $order->get_meta('_pccc_confirm_expires');
+if ($existing_hash !== '' && $existing_exp > time()) return false;
 $email = $order->get_billing_email(); if (!$email) return false;
 $token = wp_generate_password(48, false, false);
 $token_hash = hash('sha256', $token);
