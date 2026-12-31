@@ -84,7 +84,7 @@ if ($order->get_meta('pccc_confirmed') === 'yes') return false;
              while the hash is live. Recovery is hash expiry or the
              explicit compensation/admin resend that clears hash+state;
    failed  = mail provably never attempted (pre-mail save/reread
-             failure, or send claim lost before wp_mail) and the stored
+             failure while still holding the claim) and the stored
              hash is this attempt's own -> safe to regenerate/resend;
    sent    = wp_mail succeeded and state+sent-at persisted+verified.
    Legacy orders with a live hash but no state are treated as pending
@@ -109,7 +109,15 @@ if ($claim_owned && !$claim_owned()) return false;
    reread verification, but ONLY while the stored hash is still this
    attempt's hash -- never stamp state onto another attempt's token.
    Returns true only when the database verifiably holds the state. */
-$lyf_mark_state = function ($state, $for_hash) use ($order) {
+$lyf_mark_state = function ($state, $for_hash) use ($order, $claim_owned) {
+/* Fencing: a sender that lost the claim (stale takeover during a slow
+   save/mail) must not write ANY state -- the new owner governs the order
+   now. Skipping the stamp leaves pending/unknown, which keeps protecting
+   any possibly-live link; recovery is hash expiry or compensation. */
+if ($claim_owned && !$claim_owned()) {
+error_log('lyf-pccc-confirm: send claim lost, state ' . $state . ' not written for order ' . $order->get_id());
+return false;
+}
 foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
 wp_cache_delete($order->get_id(), $cache_group);
 }
@@ -137,7 +145,12 @@ if (!$order->get_meta('pccc_confirmed')) $order->update_meta_data('pccc_confirme
 if (!$order->get_meta('_pccc_confirmed')) $order->update_meta_data('_pccc_confirmed', 'no');
 /* Persist first, mail second: a failed save stops here with no email
    sent, and a cache-cleared reread must see the same hash before the
-   link leaves the server. */
+   link leaves the server. Fencing first: if the claim was lost since
+   the guard read, write nothing at all. */
+if ($claim_owned && !$claim_owned()) {
+error_log('lyf-pccc-confirm: send claim lost before token persist for order ' . $order->get_id() . ', nothing written');
+return false;
+}
 if (!$order->save()) {
 error_log('lyf-pccc-confirm: token hash save failed for order ' . $order->get_id() . ', confirmation email not sent');
 /* Mail was provably never attempted; if our hash did land despite the
@@ -188,12 +201,12 @@ $lines[] = $url;
 $lines[] = '';
 $lines[] = "\u{AC10}\u{C0AC}\u{D569}\u{B2C8}\u{B2E4}.";
 /* Fencing: if the send claim was lost (stale takeover) before mail,
-   this attempt must not mail. Its token was provably never attempted,
-   so marking failed (hash-guarded) lets the claim holder / a later
-   hook regenerate safely. */
+   this attempt must not mail and must not write state either -- the new
+   claim owner governs. State stays pending; the live-hash guard keeps
+   protecting the (never-mailed) hash until expiry or compensation,
+   rather than a non-owner stamping failed over the new owner's order. */
 if ($claim_owned && !$claim_owned()) {
-error_log('lyf-pccc-confirm: send claim lost before wp_mail for order ' . $order->get_id() . ', email not sent by this attempt');
-$lyf_mark_state('failed', $token_hash);
+error_log('lyf-pccc-confirm: send claim lost before wp_mail for order ' . $order->get_id() . ', email not sent by this attempt, no state written');
 return false;
 }
 $sent = wp_mail($email, $subject, implode("\n", $lines));
@@ -210,25 +223,44 @@ error_log('lyf-pccc-confirm: confirmation email wp_mail returned false for order
 $lyf_mark_state('unknown', $token_hash);
 return false;
 }
+/* Post-mail fencing: wp_mail can outlive the 300s claim lease (slow SMTP).
+   If the claim was taken over meanwhile, this sender no longer governs
+   the order and must write NOTHING -- saving through the stale $order
+   object could overwrite the new owner's token hash/state with this
+   attempt's values. The mail may already be delivered, so never stamp
+   failed either: state stays pending, the live-hash guard keeps
+   protecting the delivered link, and the new owner / compensation /
+   expiry governs recovery. Same rule on the wp_mail-false path above:
+   mark_state refuses to write without the claim, leaving pending. */
+if ($claim_owned && !$claim_owned()) {
+error_log('lyf-pccc-confirm: send claim lost during wp_mail for order ' . $order->get_id() . ', sent state not written, delivered link stays protected by pending');
+return false;
+}
 /* The emailed link's hash is already persisted above; now persist the
-   sent-at marker with the same save-check + reread verification. If the
-   first save fails, retry once on a fresh order object so the marker
-   lands and a later hook cannot regenerate the token and invalidate
-   the link the buyer just received. */
-$order->update_meta_data('_pccc_confirm_email_state', 'sent');
-$order->update_meta_data('_pccc_confirm_email_sent_at', current_time('mysql'));
-$order->add_order_note('PCCC confirmation email sent to buyer.');
-if (!$order->save()) {
-error_log('lyf-pccc-confirm: sent-at save failed for order ' . $order->get_id() . ', retrying on fresh order');
+   sent-at marker with save-check + reread verification, writing through
+   a cache-cleared FRESH order object (never the pre-mail $order, whose
+   meta may be stale) and only while the claim is still ours AND the
+   stored hash still equals this attempt's hash. The retry repeats both
+   checks and checks its save result. Residual boundary: claim check and
+   save are not one DB transaction, so a takeover landing exactly
+   between the final check and save cannot be excluded by source alone;
+   the reread verification below then judges the persisted state. */
+$lyf_write_sent = function () use ($order, $token_hash, $claim_owned) {
+if ($claim_owned && !$claim_owned()) return false;
 foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
 wp_cache_delete($order->get_id(), $cache_group);
 }
-$retry = wc_get_order($order->get_id());
-if ($retry && hash_equals($token_hash, (string) $retry->get_meta('_pccc_confirm_token_hash'))) {
-$retry->update_meta_data('_pccc_confirm_email_state', 'sent');
-$retry->update_meta_data('_pccc_confirm_email_sent_at', current_time('mysql'));
-$retry->save();
-}
+$target = wc_get_order($order->get_id());
+if (!$target || !hash_equals($token_hash, (string) $target->get_meta('_pccc_confirm_token_hash'))) return false;
+if ($claim_owned && !$claim_owned()) return false;
+$target->update_meta_data('_pccc_confirm_email_state', 'sent');
+$target->update_meta_data('_pccc_confirm_email_sent_at', current_time('mysql'));
+$target->add_order_note('PCCC confirmation email sent to buyer.');
+return (bool) $target->save();
+};
+if (!$lyf_write_sent()) {
+error_log('lyf-pccc-confirm: sent-at write failed or fenced for order ' . $order->get_id() . ', retrying once with same fencing');
+$lyf_write_sent();
 }
 foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
 wp_cache_delete($order->get_id(), $cache_group);
