@@ -27,12 +27,12 @@ function lyf_guarded_update($id, $new, $label, $force, &$fail, &$skip, &$done) {
 $deps = ['wp-ko-descriptions.json', 'pccc-guide.html', 'tactile-guide.html'];
 foreach ($deps as $dep) {
   $f = __DIR__.'/'.$dep;
-  if (!is_readable($f) || filesize($f) === 0) { echo "FAIL 依赖文件缺失或为空: $dep, 已中止未更新\n"; return; }
+  if (!is_readable($f) || filesize($f) === 0) { echo "FAIL 依赖文件缺失或为空: $dep, 已中止未更新\n"; exit(1); }
 }
 $desc = json_decode(file_get_contents(__DIR__.'/wp-ko-descriptions.json'), true);
-if (!is_array($desc) || !$desc) { echo "FAIL wp-ko-descriptions.json 不是有效 JSON, 已中止未更新\n"; return; }
+if (!is_array($desc) || !$desc) { echo "FAIL wp-ko-descriptions.json 不是有效 JSON, 已中止未更新\n"; exit(1); }
 foreach (array_keys($desc) as $id) {
-  if (!in_array((int)$id, [10,11,12,13,14], true)) { echo "FAIL 描述含白名单外产品 ID $id, 已中止未更新\n"; return; }
+  if (!in_array((int)$id, [10,11,12,13,14], true)) { echo "FAIL 描述含白名单外产品 ID $id, 已中止未更新\n"; exit(1); }
 }
 foreach ($desc as $id => $html) lyf_guarded_update((int)$id, $html, 'product', $force, $fail, $skip, $done);
 $pages = [
@@ -62,3 +62,4 @@ foreach ([19=>'<p>자세한 안내는 <a href="/pccc-guide/">개인통관고유�
   }
 }
 echo "done ok=$done skip=$skip fail=$fail".($fail?"  <-- 有失败,勿当成功":"")."\n";
+if ($fail) exit(1);
