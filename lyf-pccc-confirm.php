@@ -2,8 +2,18 @@
 /* Plugin Name: LYF PCCC Email Confirm Description: PCCC confirmation email, token link and admin status. */
 if (!defined('ABSPATH')) exit;
 add_action('woocommerce_checkout_process', function () {
-$bc = isset($_POST['billing_country']) ? sanitize_text_field(wp_unslash($_POST['billing_country'])) : '';
-$sc = isset($_POST['shipping_country']) ? sanitize_text_field(wp_unslash($_POST['shipping_country'])) : $bc;
+/* P1-6 (2026-12-31 v2): same country judgment as lyf-store-custom --
+   shipping_country only counts when ship_to_different_address is set;
+   otherwise the (possibly default/stale) shipping field must not
+   mis-block a non-KR order or mask a KR billing address. */
+if (function_exists('lyf_get_posted_shipping_country')) {
+$sc = lyf_get_posted_shipping_country();
+} else {
+$bc = isset($_POST['billing_country']) ? strtoupper(trim(sanitize_text_field(wp_unslash($_POST['billing_country'])))) : '';
+$ship_diff = !empty($_POST['ship_to_different_address']);
+$sc = ($ship_diff && !empty($_POST['shipping_country']))
+? strtoupper(trim(sanitize_text_field(wp_unslash($_POST['shipping_country'])))) : $bc;
+}
 if ($sc !== 'KR') return;
 $p = isset($_POST['billing_pccc']) ? strtoupper(trim(sanitize_text_field(wp_unslash($_POST['billing_pccc'])))) : '';
 if (!preg_match('/^P[0-9]{12}$/', $p)) wc_add_notice("PCCC: P + 12 digits. \u{AC1C}\u{C778}\u{D1B5}\u{AD00}\u{ACE0}\u{C720}\u{BD80}\u{D638}", 'error');
@@ -560,12 +570,14 @@ return 'PCCC not confirmed';
 add_filter('manage_woocommerce_page_wc-orders_columns', function ($cols) { $cols['pccc_confirmed'] = 'PCCC'; return $cols; });
 add_filter('manage_edit-shop_order_columns', function ($cols) { $cols['pccc_confirmed'] = 'PCCC'; return $cols; });
 add_action('manage_woocommerce_page_wc-orders_custom_column', function ($col, $order) {
-if ($col === 'pccc_confirmed') echo esc_html(lyf_pccc_status_text($order));
+if ($col === 'pccc_confirmed' && current_user_can('manage_woocommerce')) echo esc_html(lyf_pccc_status_text($order));
 }, 10, 2);
 add_action('manage_shop_order_posts_custom_column', function ($col, $id) {
-if ($col === 'pccc_confirmed') echo esc_html(lyf_pccc_status_text(wc_get_order($id)));
+if ($col === 'pccc_confirmed' && current_user_can('manage_woocommerce')) echo esc_html(lyf_pccc_status_text(wc_get_order($id)));
 }, 10, 2);
 add_action('woocommerce_admin_order_data_after_billing_address', function ($order) {
+/* P2: permission check, matching crypto/store-custom admin display. */
+if (!current_user_can('manage_woocommerce')) return;
 echo '<p><strong>PCCC status:</strong> ' . esc_html(lyf_pccc_status_text($order)) . '</p>';
 });
 add_action('woocommerce_init', function () {
@@ -582,7 +594,7 @@ if ($v !== '' && !preg_match('/^P[0-9]{12}$/', $v)) return new WP_Error('lyf_pcc
 },
 ]);
 });
-/* Store API PCCC handling: single entry point lives in lyf-store-custom (reads _wc_shipping/_wc_billing lyf/pccc, validates, encrypts). This plugin intentionally registers NO store_api checkout hook to avoid double-processing. */
+/* Store API PCCC handling: single entry point lives in lyf-store-custom (reads _wc_shipping/_wc_billing lyf/pccc, validates, encrypts, then deletes the plaintext _wc_* meta from order+customer in a finally block, P0-1 v2). This plugin intentionally registers NO store_api checkout hook to avoid double-processing. */
 /* Expired exchange-session cleanup: sessions live 15 minutes in options;
    sweep hourly so abandoned confirmations leave no stale records. */
 add_action('init', function () {
