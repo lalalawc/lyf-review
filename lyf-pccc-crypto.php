@@ -145,21 +145,47 @@ add_action('lyf_purge_expired_customs_auth', function () {
     if (!function_exists('wc_get_orders')) {
         return;
     }
-    $orders = wc_get_orders(array(
-        'type' => 'shop_order',
-        'limit' => 200,
-        'meta_query' => array(array(
-            'key' => '_billing_customs_auth_expires',
-            'value' => time(),
-            'compare' => '<=',
-            'type' => 'NUMERIC',
-        )),
-    ));
-    foreach ($orders as $order) {
-        if ($order instanceof WC_Order) {
-            lyf_purge_customs_auth($order);
+    // Paginated sweep: purged orders drop out of the query, so loop batches
+    // until none remain or the safety cap is hit; record the run.
+    $batch_size = 200;
+    $max_batches = 50; // up to 10,000 orders per run
+    $purged = 0;
+    $batches = 0;
+    $hit_cap = false;
+    while ($batches < $max_batches) {
+        $orders = wc_get_orders(array(
+            'type' => 'shop_order',
+            'limit' => $batch_size,
+            'meta_query' => array(array(
+                'key' => '_billing_customs_auth_expires',
+                'value' => time(),
+                'compare' => '<=',
+                'type' => 'NUMERIC',
+            )),
+        ));
+        if (empty($orders)) {
+            break;
+        }
+        $batches++;
+        foreach ($orders as $order) {
+            if ($order instanceof WC_Order) {
+                lyf_purge_customs_auth($order);
+                $purged++;
+            }
+        }
+        if (count($orders) < $batch_size) {
+            break;
+        }
+        if ($batches >= $max_batches) {
+            $hit_cap = true;
         }
     }
+    update_option('lyf_otp_cleanup_last', array(
+        'time' => time(),
+        'purged' => $purged,
+        'batches' => $batches,
+        'hit_cap' => $hit_cap,
+    ), false);
 });
 
 /* ---------- admin display: mask only, never full PCCC/OTP ---------- */
