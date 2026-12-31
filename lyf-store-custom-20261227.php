@@ -750,9 +750,9 @@ add_filter('woocommerce_available_payment_gateways', function ($gateways) {
 
     // 실제 게이트웨이 플러그인 설치 후 ID 확인·교체 (또는 lyf_country_gateway_map 필터로 주입)
     $allow = (array) apply_filters('lyf_country_gateway_map', array(
-        'KR' => array('useepay', 'dukpay', 'paypal'),
-        'JP' => array('komoju', 'paypal'),
-        'US' => array('paypal', 'stripe'),
+        'KR' => array('useepay', 'dukpay', 'paypal', 'ppcp-gateway', 'card-button'),
+        'JP' => array('komoju', 'paypal', 'ppcp-gateway', 'card-button'),
+        'US' => array('paypal', 'ppcp-gateway', 'card-button', 'stripe'),
     ));
     if (!isset($allow[$country]) || !is_array($allow[$country])) {
         return array();
