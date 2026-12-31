@@ -53,45 +53,73 @@ add_action('woocommerce_checkout_order_created', 'lyf_pccc_send_confirm', 20);
 add_action('woocommerce_store_api_checkout_order_processed', 'lyf_pccc_send_confirm', 20);
 add_action('woocommerce_thankyou', function ($id) { lyf_pccc_send_confirm(wc_get_order($id)); }, 20);
 add_action('init', function () {
+/* Short-lived exchange: email URL token -> server session cookie -> redirect
+   without token. POST confirm accepts ONLY the session cookie, never URL/POST token. */
 $is_post = (($_SERVER["REQUEST_METHOD"] ?? "") === "POST");
 $src = $is_post ? $_POST : $_GET;
+if (!isset($src["lyf_pccc_confirm"]) && !isset($_COOKIE["lyf_pccc_sess"])) return;
 if (!isset($src["lyf_pccc_confirm"])) return;
 if (function_exists('nocache_headers')) nocache_headers();
 if (!headers_sent()) header('Referrer-Policy: no-referrer');
 $id = isset($src["order_id"]) ? absint($src["order_id"]) : 0;
-$token = isset($src["token"]) ? sanitize_text_field(wp_unslash($src["token"])) : "";
 $order = $id ? wc_get_order($id) : false;
 $hash = $order ? (string) $order->get_meta("_pccc_confirm_token_hash") : "";
 $exp = $order ? (int) $order->get_meta("_pccc_confirm_expires") : 0;
+if (!$is_post && isset($_GET["token"])) {
+$token = sanitize_text_field(wp_unslash($_GET["token"]));
 if (!$order || !$hash || !$token || !hash_equals($hash, hash("sha256", $token))) wp_die("Invalid link.", "PCCC", ["response" => 403]);
 if (!$exp || time() >= $exp) { $order->delete_meta_data("_pccc_confirm_token_hash"); $order->delete_meta_data("_pccc_confirm_expires"); $order->save(); wp_die("Link expired.", "PCCC", ["response" => 410]); }
 if ($order->get_meta("pccc_confirmed") === "yes") wp_die("Already confirmed.", "PCCC", ["response" => 200]);
+$sess = bin2hex(random_bytes(32));
+add_option('lyf_pccc_sess_' . hash('sha256', $sess), $id . '|' . $hash . '|' . (time() + 900), '', 'no');
+setcookie('lyf_pccc_sess', $sess, ['expires' => time() + 900, 'path' => '/', 'secure' => is_ssl(), 'httponly' => true, 'samesite' => 'Lax']);
+wp_safe_redirect(add_query_arg(['lyf_pccc_confirm' => '1', 'order_id' => $id], home_url('/')));
+exit;
+}
+/* Session validation (GET form + POST confirm). */
+$sess = isset($_COOKIE["lyf_pccc_sess"]) ? sanitize_text_field(wp_unslash($_COOKIE["lyf_pccc_sess"])) : "";
+$sess_key = $sess ? 'lyf_pccc_sess_' . hash('sha256', $sess) : '';
+$sess_val = $sess_key ? (string) get_option($sess_key, '') : '';
+$sp = explode('|', $sess_val);
+if (!$order || count($sp) !== 3 || (int) $sp[0] !== $id || !$hash
+    || !hash_equals($hash, $sp[1]) || time() >= (int) $sp[2]) {
+if ($sess_key) delete_option($sess_key);
+wp_die("Invalid or expired session. Please use the email link again.", "PCCC", ["response" => 403]);
+}
+if (!$exp || time() >= $exp) { delete_option($sess_key); $order->delete_meta_data("_pccc_confirm_token_hash"); $order->delete_meta_data("_pccc_confirm_expires"); $order->save(); wp_die("Link expired.", "PCCC", ["response" => 410]); }
+if ($order->get_meta("pccc_confirmed") === "yes") { delete_option($sess_key); wp_die("Already confirmed.", "PCCC", ["response" => 200]); }
 if (!$is_post) { $form = "<form method=post><input type=hidden name=lyf_pccc_confirm value=1>";
 $form .= "<input type=hidden name=order_id value=" . esc_attr($id) . ">";
-$form .= "<input type=hidden name=token value=" . esc_attr($token) . ">";
 $form .= "<p>Confirm your PCCC?</p><button type=submit>Confirm</button></form>";
 wp_die($form, "PCCC", ["response" => 200]); }
-/* Atomic consume with owner fencing: lock value = owner|timestamp.
-   Release/submit only while still owner; stale takeover fences old owner out. */
+/* Atomic consume: add_option is the atomic acquire; stale takeover and
+   release use $wpdb conditional DELETE matching the exact owner value,
+   so a new owner's lock can never be deleted by an old request. */
+global $wpdb;
 $lock_key = 'lyf_pccc_confirm_lock_' . $id;
-$lock_owner = function_exists('wp_generate_password') ? wp_generate_password(32, false, false) : bin2hex(random_bytes(16));
+$lock_owner = bin2hex(random_bytes(16));
 $lock_val = $lock_owner . '|' . time();
-$lyf_lock_owned = function () use ($lock_key, $lock_owner) {
-$cur = (string) get_option($lock_key, '');
-return $cur !== '' && hash_equals(explode('|', $cur)[0], $lock_owner);
+$lyf_cond_delete = function ($key, $val) use ($wpdb) {
+$n = $wpdb->delete($wpdb->options, ['option_name' => $key, 'option_value' => $val]);
+if ($n) wp_cache_delete($key, 'options');
+return $n === 1;
+};
+$lyf_lock_owned = function () use ($lock_key, $lock_val) {
+wp_cache_delete($lock_key, 'options');
+return hash_equals((string) get_option($lock_key, ''), $lock_val);
 };
 if (!add_option($lock_key, $lock_val, '', 'no')) {
+wp_cache_delete($lock_key, 'options');
 $cur = (string) get_option($lock_key, '');
 $parts = explode('|', $cur);
-$lock_ts = isset($parts[1]) ? (int) $parts[1] : (int) $cur;
-if ($lock_ts && time() - $lock_ts > 300) { delete_option($lock_key); }
-if (!add_option($lock_key, $lock_val, '', 'no')) wp_die("Already consumed.", "PCCC", ["response" => 409]);
+$lock_ts = isset($parts[1]) ? (int) $parts[1] : 0;
+if (!($lock_ts && time() - $lock_ts > 300 && $lyf_cond_delete($lock_key, $cur)
+      && add_option($lock_key, $lock_val, '', 'no')))
+wp_die("Already consumed.", "PCCC", ["response" => 409]);
 }
-/* Re-read under lock: another request may have consumed the token meanwhile. */
 $order = wc_get_order($id);
-$hash = $order ? (string) $order->get_meta("_pccc_confirm_token_hash") : "";
-if (!$order || !$hash || !hash_equals($hash, hash("sha256", $token))) { if ($lyf_lock_owned()) delete_option($lock_key); wp_die("Already consumed.", "PCCC", ["response" => 409]); }
-/* Fencing check immediately before commit: if lock was taken over, abort. */
+$hash2 = $order ? (string) $order->get_meta("_pccc_confirm_token_hash") : "";
+if (!$order || !$hash2 || !hash_equals($hash2, $sp[1])) { $lyf_cond_delete($lock_key, $lock_val); delete_option($sess_key); wp_die("Already consumed.", "PCCC", ["response" => 409]); }
 if (!$lyf_lock_owned()) wp_die("Already consumed.", "PCCC", ["response" => 409]);
 $order->update_meta_data("pccc_confirmed", "yes");
 $order->update_meta_data("_pccc_confirmed", "yes");
@@ -101,7 +129,9 @@ $order->delete_meta_data("_pccc_confirm_expires");
 if (function_exists('lyf_purge_customs_auth')) lyf_purge_customs_auth($order);
 if (!$lyf_lock_owned()) wp_die("Already consumed.", "PCCC", ["response" => 409]);
 $order->save();
-if ($lyf_lock_owned()) delete_option($lock_key);
+$lyf_cond_delete($lock_key, $lock_val);
+delete_option($sess_key);
+setcookie('lyf_pccc_sess', '', ['expires' => time() - 3600, 'path' => '/', 'secure' => is_ssl(), 'httponly' => true, 'samesite' => 'Lax']);
 wp_die("Thank you. Confirmed.", "PCCC", ["response" => 200]);
 });
 function lyf_pccc_status_text($order) {
