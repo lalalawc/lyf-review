@@ -90,3 +90,12 @@ staging 测试站已备份删除，不再有 staging 同步问题。
 - 确认链复核无新改动：GET 不消费、POST 条件兑换、重复 meta 清理查返回值、补偿恢复、session 创建检查、最终确认保存+回读验证、确认锁 owner 条件删除均保留；确认锁与发送 claim 均为应用层租约锁，非数据库事务级严格原子，如实记录不虚报。claim 租约 300s 内正常发送远用不完，极端超时接管后旧发送者 wp_mail 前 fencing 拦截、释放条件删除不误删。
 - 未改 AES/OTP/迁移/Shopify/网关；未部署正式站。
 - 未验证如实标记：本机无 php，php -l 待 VM；并发 Hook claim、wp_mail false 结果未知、状态标记持久化失败、claim 过期接管、HPOS 开/关、并发 POST、GET 预取均未实测，无 CI 记录，属正式站验收。剩余仍是代码外阻断（库存、网关 ID、DDP 履约、系统 Cron、分类 404、HPOS 实测等）。
+
+## 2026-12-31 第23轮发信后 claim fencing（基准 8a20cd37）
+- 推送前整条发送+确认链失败分支全过（tan 定：每次全部过一遍，相邻分支一次修完）。
+- 问题：发送 claim 只有 wp_mail 前 fencing；wp_mail 超过 300s 租约被接管后，旧发送者仍用发信前 $order 对象写 sent/sent-at，可能覆盖新 owner 的 token hash/state；重试保存未查返回值。
+- 修复：wp_mail 返回后立即查 claim owner，丢失则不写任何状态（不标 failed，邮件可能已送达，pending+存活 hash 守卫继续保护链接，恢复靠新 owner/补偿/过期）；sent 写入改走清缓存新鲜对象，写前双查 claim 归属+存储 hash 与本次一致，保存查返回值，重试同查同验；wp_mail false 路径同样受保护（mark_state 无 claim 不写，停留 pending）。
+- 全链相邻修复：mark_state 统一加 claim fencing（无 claim 不写任何状态，含发信前 claim 丢失不再盖 failed）；token 落库前加 claim 复核，丢失则什么都不写；failed 语义收窄为持 claim 时的发信前确定未送达。
+- 确认链复核无新改动：GET 不消费、POST 条件兑换、补偿恢复、session 检查、最终确认保存+回读验证、确认锁均保留。残余边界如实记录：claim 检查与 save 非同一 DB 事务，接管恰落在最终检查与 save 之间源码层不能完全排除，回读验证判定落库状态；发送 claim 与确认锁均为应用层租约锁，非事务级严格原子，不虚报。
+- 未改 AES/OTP/迁移/Shopify/网关；未部署正式站。
+- 未验证如实标记：本机无 php，php -l 待 VM；claim 过期接管、wp_mail 超时、并发 Hook、HPOS 开/关、并发 POST、GET 预取均未实测，无 CI 记录，属正式站验收。剩余仍是代码外阻断（库存、网关 ID、DDP 履约、系统 Cron、分类 404、HPOS 实测等）。
