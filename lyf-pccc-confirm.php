@@ -10,7 +10,7 @@ if (!preg_match('/^P[0-9]{12}$/', $p)) wc_add_notice("PCCC: P + 12 digits. \u{AC
 });
 function lyf_pccc_send_confirm($order) {
 if (!$order || !is_a($order, 'WC_Order')) return;
-$pccc = strtoupper(trim((string) $order->get_meta('_billing_pccc')));
+$pccc = function_exists('lyf_get_pccc_decrypted') ? strtoupper(trim((string) lyf_get_pccc_decrypted($order))) : '';
 if (!preg_match('/^P[0-9]{12}$/', $pccc)) return;
 if ($order->get_meta('_pccc_confirm_email_sent_at')) return;
 $email = $order->get_billing_email(); if (!$email) return;
@@ -55,13 +55,15 @@ add_action('init', function () {
 $is_post = (($_SERVER["REQUEST_METHOD"] ?? "") === "POST");
 $src = $is_post ? $_POST : $_GET;
 if (!isset($src["lyf_pccc_confirm"])) return;
+if (function_exists('nocache_headers')) nocache_headers();
+if (!headers_sent()) header('Referrer-Policy: no-referrer');
 $id = isset($src["order_id"]) ? absint($src["order_id"]) : 0;
 $token = isset($src["token"]) ? sanitize_text_field(wp_unslash($src["token"])) : "";
 $order = $id ? wc_get_order($id) : false;
 $hash = $order ? (string) $order->get_meta("_pccc_confirm_token_hash") : "";
 $exp = $order ? (int) $order->get_meta("_pccc_confirm_expires") : 0;
 if (!$order || !$hash || !$token || !hash_equals($hash, hash("sha256", $token))) wp_die("Invalid link.", "PCCC", ["response" => 403]);
-if ($exp && time() > $exp) { $order->delete_meta_data("_pccc_confirm_token_hash"); $order->delete_meta_data("_pccc_confirm_expires"); $order->save(); wp_die("Link expired.", "PCCC", ["response" => 410]); }
+if (!$exp || time() >= $exp) { $order->delete_meta_data("_pccc_confirm_token_hash"); $order->delete_meta_data("_pccc_confirm_expires"); $order->save(); wp_die("Link expired.", "PCCC", ["response" => 410]); }
 if ($order->get_meta("pccc_confirmed") === "yes") wp_die("Already confirmed.", "PCCC", ["response" => 200]);
 if (!$is_post) { $form = "<form method=post><input type=hidden name=lyf_pccc_confirm value=1>";
 $form .= "<input type=hidden name=order_id value=" . esc_attr($id) . ">";
@@ -73,11 +75,12 @@ $order->update_meta_data("_pccc_confirmed", "yes");
 $order->update_meta_data("_pccc_confirmed_at", current_time("mysql"));
 $order->delete_meta_data("_pccc_confirm_token_hash");
 $order->delete_meta_data("_pccc_confirm_expires");
+if (function_exists('lyf_purge_customs_auth')) lyf_purge_customs_auth($order);
 $order->save();
 wp_die("Thank you. Confirmed.", "PCCC", ["response" => 200]);
 });
 function lyf_pccc_status_text($order) {
-if (!$order || !$order->get_meta('_billing_pccc')) return '-';
+if (!$order || (!$order->get_meta('_billing_pccc_mask') && !$order->get_meta('_billing_pccc_enc'))) return '-';
 if ($order->get_meta('pccc_confirmed') === 'yes') return 'PCCC confirmed ' . $order->get_meta('_pccc_confirmed_at');
 return 'PCCC not confirmed';
 }
@@ -109,7 +112,7 @@ if ($v !== '' && !preg_match('/^P[0-9]{12}$/', $v)) return new WP_Error('lyf_pcc
 add_action('woocommerce_store_api_checkout_update_order_from_request', function ($order, $request) {
 $p = strtoupper(trim((string) $order->get_meta('_wc_shipping/lyf/pccc')));
 if (!$p) $p = strtoupper(trim((string) $order->get_meta('_wc_billing/lyf/pccc')));
-if ($p) $order->update_meta_data('_billing_pccc', $p);
+if ($p) { if (function_exists('lyf_store_pccc_encrypted')) { lyf_store_pccc_encrypted($order, $p); } else { $order->delete_meta_data('_billing_pccc'); $order->delete_meta_data('_billing_pccc_enc'); $order->update_meta_data('_billing_pccc_mask', substr($p, 0, 2) . '*********' . substr($p, -2)); $order->update_meta_data('_lyf_pccc_key_missing', 'yes'); } }
 $ship = $order->get_shipping_country(); $kr = ($ship !== '' ? $ship : $order->get_billing_country()) === 'KR';
 if ($kr && !preg_match('/^P[0-9]{12}$/', $p)) {
 $cls = 'Automattic\\WooCommerce\\StoreApi\\Exceptions\\RouteException';
