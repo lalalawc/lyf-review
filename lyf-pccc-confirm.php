@@ -7,6 +7,7 @@ $sc = isset($_POST['shipping_country']) ? sanitize_text_field(wp_unslash($_POST[
 if ($sc !== 'KR') return;
 $p = isset($_POST['billing_pccc']) ? strtoupper(trim(sanitize_text_field(wp_unslash($_POST['billing_pccc'])))) : '';
 if (!preg_match('/^P[0-9]{12}$/', $p)) wc_add_notice("PCCC: P + 12 digits. \u{AC1C}\u{C778}\u{D1B5}\u{AD00}\u{ACE0}\u{C720}\u{BD80}\u{D638}", 'error');
+elseif (!function_exists('lyf_pccc_key') || lyf_pccc_key() === null) wc_add_notice('PCCC secure storage unavailable. Please try again later.', 'error');
 });
 function lyf_pccc_send_confirm($order) {
 if (!$order || !is_a($order, 'WC_Order')) return;
@@ -70,6 +71,17 @@ $form .= "<input type=hidden name=order_id value=" . esc_attr($id) . ">";
 $form .= "<input type=hidden name=token value=" . esc_attr($token) . ">";
 $form .= "<p>Confirm your PCCC?</p><button type=submit>Confirm</button></form>";
 wp_die($form, "PCCC", ["response" => 200]); }
+/* Atomic consume: add_option is insert-if-absent, only one concurrent POST wins. */
+$lock_key = 'lyf_pccc_confirm_lock_' . $id;
+if (!add_option($lock_key, time(), '', 'no')) {
+$lock_ts = (int) get_option($lock_key, 0);
+if ($lock_ts && time() - $lock_ts > 300) { delete_option($lock_key); }
+if (!add_option($lock_key, time(), '', 'no')) wp_die("Already consumed.", "PCCC", ["response" => 409]);
+}
+/* Re-read under lock: another request may have consumed the token meanwhile. */
+$order = wc_get_order($id);
+$hash = $order ? (string) $order->get_meta("_pccc_confirm_token_hash") : "";
+if (!$order || !$hash || !hash_equals($hash, hash("sha256", $token))) { delete_option($lock_key); wp_die("Already consumed.", "PCCC", ["response" => 409]); }
 $order->update_meta_data("pccc_confirmed", "yes");
 $order->update_meta_data("_pccc_confirmed", "yes");
 $order->update_meta_data("_pccc_confirmed_at", current_time("mysql"));
@@ -77,6 +89,7 @@ $order->delete_meta_data("_pccc_confirm_token_hash");
 $order->delete_meta_data("_pccc_confirm_expires");
 if (function_exists('lyf_purge_customs_auth')) lyf_purge_customs_auth($order);
 $order->save();
+delete_option($lock_key);
 wp_die("Thank you. Confirmed.", "PCCC", ["response" => 200]);
 });
 function lyf_pccc_status_text($order) {
@@ -109,14 +122,4 @@ if ($v !== '' && !preg_match('/^P[0-9]{12}$/', $v)) return new WP_Error('lyf_pcc
 },
 ]);
 });
-add_action('woocommerce_store_api_checkout_update_order_from_request', function ($order, $request) {
-$p = strtoupper(trim((string) $order->get_meta('_wc_shipping/lyf/pccc')));
-if (!$p) $p = strtoupper(trim((string) $order->get_meta('_wc_billing/lyf/pccc')));
-if ($p) { if (function_exists('lyf_store_pccc_encrypted')) { lyf_store_pccc_encrypted($order, $p); } else { $order->delete_meta_data('_billing_pccc'); $order->delete_meta_data('_billing_pccc_enc'); $order->update_meta_data('_billing_pccc_mask', substr($p, 0, 2) . '*********' . substr($p, -2)); $order->update_meta_data('_lyf_pccc_key_missing', 'yes'); } }
-$ship = $order->get_shipping_country(); $kr = ($ship !== '' ? $ship : $order->get_billing_country()) === 'KR';
-if ($kr && !preg_match('/^P[0-9]{12}$/', $p)) {
-$cls = 'Automattic\\WooCommerce\\StoreApi\\Exceptions\\RouteException';
-if (class_exists($cls)) throw new $cls('lyf_pccc_required', 'PCCC: P + 12 digits.', 400);
-throw new Exception('PCCC: P + 12 digits.');
-}
-}, 20, 2);
+/* Store API PCCC handling: single entry point lives in lyf-store-custom (reads _wc_shipping/_wc_billing lyf/pccc, validates, encrypts). This plugin intentionally registers NO store_api checkout hook to avoid double-processing. */
