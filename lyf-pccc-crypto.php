@@ -224,34 +224,52 @@ add_action('woocommerce_admin_order_data_after_billing_address', function ($orde
 /* ---------- historical plaintext migration ----------
    Encrypt -> decrypt-verify round-trip -> only then delete plaintext.
    On any failure the original plaintext is left untouched and reported. */
-function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
-    // Stable ID-cursor pagination: fetch ALL matching order IDs ascending,
-    // keep only ID > after_id, process the first $limit. No offset/page
-    // pagination, so deleting plaintext meta mid-run cannot skip orders.
-    $result = array('scanned' => 0, 'migrated' => 0, 'failed' => 0, 'otp_purged' => 0,
-                    'failed_ids' => array(), 'next_cursor' => (int) $after_id, 'done' => false);
-    if (!function_exists('wc_get_orders') || lyf_pccc_key() === null) {
-        $result['failed'] = -1; // no key: refuse to migrate
-        return $result;
-    }
-    $limit = max(1, (int) $limit);
+function lyf_plaintext_residual_exists() {
+    // Bounded residual scan: existence only, never load all IDs.
     $ids = wc_get_orders(array(
-        'type' => 'shop_order', 'limit' => -1, 'return' => 'ids',
+        'type' => 'shop_order', 'limit' => 1, 'return' => 'ids',
         'orderby' => 'ID', 'order' => 'ASC',
         'meta_query' => array('relation' => 'OR',
             array('key' => '_billing_pccc', 'compare' => 'EXISTS'),
             array('key' => '_billing_customs_auth', 'compare' => 'EXISTS')),
     ));
-    $ids = array_values(array_filter(array_map('intval', (array) $ids),
-        function ($id) use ($after_id) { return $id > (int) $after_id; }));
-    sort($ids, SORT_NUMERIC);
-    $batch = array_slice($ids, 0, $limit);
-    $result['done'] = count($ids) <= $limit;
+    return !empty($ids);
+}
+function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
+    // Bounded stable scan: processed orders lose plaintext meta and leave
+    // the result set, so always take the first $limit ascending IDs.
+    // On ANY failure stop immediately WITHOUT advancing next_cursor past
+    // the failed order: it stays at the head of the next scan / retry list
+    // and can never be skipped by the cursor.
+    $result = array('scanned' => 0, 'migrated' => 0, 'failed' => 0, 'otp_purged' => 0,
+                    'failed_ids' => array(), 'next_cursor' => (int) $after_id,
+                    'done' => false, 'residual_plaintext' => null);
+    if (!function_exists('wc_get_orders') || lyf_pccc_key() === null) {
+        $result['failed'] = -1; // no key: refuse to migrate
+        return $result;
+    }
+    $limit = max(1, min(500, (int) $limit));
+    $batch = wc_get_orders(array(
+        'type' => 'shop_order', 'limit' => $limit, 'return' => 'ids',
+        'orderby' => 'ID', 'order' => 'ASC',
+        'meta_query' => array('relation' => 'OR',
+            array('key' => '_billing_pccc', 'compare' => 'EXISTS'),
+            array('key' => '_billing_customs_auth', 'compare' => 'EXISTS')),
+    ));
+    $batch = array_map('intval', (array) $batch);
+    sort($batch, SORT_NUMERIC);
     foreach ($batch as $oid) {
+        if ($oid <= (int) $after_id && (int) $after_id > 0) {
+            // Caller cursor already past a still-plaintext order: it was
+            // failed before. Do not skip it; report blocked, cursor frozen.
+            $result['failed']++; $result['failed_ids'][] = $oid;
+            break;
+        }
         $order = wc_get_order($oid);
-        if (!($order instanceof WC_Order)) { $result['failed']++; $result['failed_ids'][] = $oid; continue; }
+        if (!($order instanceof WC_Order)) {
+            $result['failed']++; $result['failed_ids'][] = $oid; break;
+        }
         $result['scanned']++;
-        $result['next_cursor'] = $oid;
         $plain_pccc = (string) $order->get_meta('_billing_pccc');
         if ($plain_pccc !== '') {
             $enc = lyf_pccc_encrypt($plain_pccc);
@@ -260,45 +278,79 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
                 $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($plain_pccc));
                 $order->delete_meta_data('_billing_pccc');
                 $result['migrated']++;
-            } else { $result['failed']++; $result['failed_ids'][] = $oid; }
+            } else {
+                $result['failed']++; $result['failed_ids'][] = $oid;
+                $order->save_meta_data(); break;
+            }
         }
         if ((string) $order->get_meta('_billing_customs_auth') !== '') {
             $order->delete_meta_data('_billing_customs_auth');
             $result['otp_purged']++;
         }
         $order->save_meta_data();
+        $result['next_cursor'] = $oid; // advance only after full success
     }
+    $result['residual_plaintext'] = lyf_plaintext_residual_exists();
+    // done ONLY when: no failure this run, no recorded failures, and the
+    // bounded residual scan finds no plaintext meta anywhere.
     $prev = get_option('lyf_pccc_migration_progress', array());
     $failed_all = array_values(array_unique(array_merge(
         isset($prev['failed_ids']) ? (array) $prev['failed_ids'] : array(), $result['failed_ids'])));
+    $result['done'] = ($result['failed'] === 0 && empty($failed_all)
+        && $result['residual_plaintext'] === false);
     update_option('lyf_pccc_migration_progress', array(
         'time' => time(), 'next_cursor' => $result['next_cursor'],
         'migrated' => $result['migrated'], 'failed_ids' => $failed_all,
+        'residual_plaintext' => $result['residual_plaintext'],
         'done' => $result['done']), false);
     return $result;
 }
 /* Retry only previously failed orders by ID (after fixing key/cause).
-   Returns per-order outcome; clears succeeded IDs from the failed list. */
+   Unreadable orders stay in still_failed and are NEVER cleared; an ID is
+   cleared only after verifying no plaintext PCCC/OTP remains on it. */
 function lyf_migrate_retry_failed() {
     $prev = get_option('lyf_pccc_migration_progress', array());
     $failed = isset($prev['failed_ids']) ? array_map('intval', (array) $prev['failed_ids']) : array();
-    $out = array('retried' => 0, 'recovered' => 0, 'still_failed' => array());
-    if (!$failed || lyf_pccc_key() === null) return $out;
+    $out = array('retried' => 0, 'recovered' => 0, 'still_failed' => array(),
+                 'residual_plaintext' => null, 'done' => false);
+    if (!$failed) {
+        $out['residual_plaintext'] = function_exists('wc_get_orders')
+            ? lyf_plaintext_residual_exists() : null;
+        $out['done'] = ($out['residual_plaintext'] === false);
+        return $out;
+    }
+    if (lyf_pccc_key() === null) { $out['still_failed'] = $failed; return $out; }
     foreach ($failed as $oid) {
         $order = wc_get_order($oid);
-        if (!($order instanceof WC_Order)) continue;
+        if (!($order instanceof WC_Order)) { $out['still_failed'][] = $oid; continue; }
         $out['retried']++;
         $plain = (string) $order->get_meta('_billing_pccc');
-        if ($plain === '') { $out['recovered']++; continue; }
-        $enc = lyf_pccc_encrypt($plain);
-        if ($enc !== null && lyf_pccc_decrypt($enc) === $plain) {
-            $order->update_meta_data('_billing_pccc_enc', $enc);
-            $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($plain));
-            $order->delete_meta_data('_billing_pccc');
-            $order->save_meta_data(); $out['recovered']++;
+        $ok = true;
+        if ($plain !== '') {
+            $enc = lyf_pccc_encrypt($plain);
+            if ($enc !== null && lyf_pccc_decrypt($enc) === $plain) {
+                $order->update_meta_data('_billing_pccc_enc', $enc);
+                $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($plain));
+                $order->delete_meta_data('_billing_pccc');
+            } else { $ok = false; }
+        }
+        if ($ok && (string) $order->get_meta('_billing_customs_auth') !== '') {
+            $order->delete_meta_data('_billing_customs_auth');
+        }
+        $order->save_meta_data();
+        // Clear only after re-reading: no plaintext of either kind remains.
+        $check = wc_get_order($oid);
+        if ($ok && $check instanceof WC_Order
+            && (string) $check->get_meta('_billing_pccc') === ''
+            && (string) $check->get_meta('_billing_customs_auth') === '') {
+            $out['recovered']++;
         } else { $out['still_failed'][] = $oid; }
     }
+    $out['residual_plaintext'] = lyf_plaintext_residual_exists();
+    $out['done'] = (empty($out['still_failed']) && $out['residual_plaintext'] === false);
     $prev['failed_ids'] = $out['still_failed']; $prev['time'] = time();
+    $prev['residual_plaintext'] = $out['residual_plaintext'];
+    $prev['done'] = $out['done'];
     update_option('lyf_pccc_migration_progress', $prev, false);
     return $out;
 }
