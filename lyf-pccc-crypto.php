@@ -112,12 +112,15 @@ function lyf_store_customs_auth_encrypted($order, $auth) {
     return true;
 }
 
-/** Immediate purge: call after successful customs confirmation / consumption. */
-function lyf_purge_customs_auth($order) {
+/** Immediate purge: call after successful customs confirmation / consumption.
+   $save=false defers persistence to the caller's single $order->save()
+   (confirm flow: purge only AFTER final lock-ownership check, so no meta
+   is written before that check). */
+function lyf_purge_customs_auth($order, $save = true) {
     $order->delete_meta_data('_billing_customs_auth');
     $order->delete_meta_data('_billing_customs_auth_enc');
     $order->delete_meta_data('_billing_customs_auth_expires');
-    $order->save_meta_data();
+    if ($save) $order->save_meta_data();
 }
 
 /* Purge OTP the moment PCCC confirmation succeeds (existing confirm flow
@@ -250,6 +253,7 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
         $prev0 = get_option('lyf_pccc_migration_progress', array());
         $result['migrated_total'] = isset($prev0['migrated']) ? (int) $prev0['migrated'] : 0;
         $result['otp_purged_total'] = isset($prev0['otp_purged']) ? (int) $prev0['otp_purged'] : 0;
+        $result['recovered_total'] = isset($prev0['recovered']) ? (int) $prev0['recovered'] : 0;
         return $result;
     }
     $limit = max(1, min(500, (int) $limit));
@@ -308,10 +312,14 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
         + $result['migrated'];
     $result['otp_purged_total'] = (isset($prev['otp_purged']) ? (int) $prev['otp_purged'] : 0)
         + $result['otp_purged'];
+    // Preserve recovered cumulative written by lyf_migrate_retry_failed();
+    // a normal migration run must never drop it from progress.
+    $result['recovered_total'] = isset($prev['recovered']) ? (int) $prev['recovered'] : 0;
     update_option('lyf_pccc_migration_progress', array(
         'time' => time(), 'next_cursor' => $result['next_cursor'],
         'migrated' => $result['migrated_total'],
         'otp_purged' => $result['otp_purged_total'],
+        'recovered' => $result['recovered_total'],
         'failed_ids' => $failed_all,
         'residual_plaintext' => $result['residual_plaintext'],
         'done' => $result['done']), false);
