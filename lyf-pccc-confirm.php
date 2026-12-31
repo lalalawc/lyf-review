@@ -88,23 +88,58 @@ if (!isset($_POST["lyf_pccc_exchange"])) wp_die("Invalid link.", "PCCC", ["respo
 /* User-clicked POST exchange: consume the original email token with a
    database conditional update -- rotate the stored hash to a fresh
    internal secret nobody holds ONLY IF the stored value still equals the
-   old hash. Exactly one concurrent request can affect 1 row; the loser
+   old hash. Exactly one concurrent request can rotate the old hash; the loser
    affects 0 rows and is rejected, so the email link can never be
    exchanged twice. Session binds to the rotated hash. */
 global $wpdb;
-$hpos = class_exists('\\Automattic\\WooCommerce\\Utilities\\OrderUtil')
+$hpos = class_exists('\Automattic\WooCommerce\Utilities\OrderUtil')
     && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
 $meta_table = $hpos ? $wpdb->prefix . 'wc_orders_meta' : $wpdb->postmeta;
 $meta_id_col = $hpos ? 'order_id' : 'post_id';
+$meta_pk_col = $hpos ? 'id' : 'meta_id';
 $new_hash = hash('sha256', bin2hex(random_bytes(32)));
 $rotated = $wpdb->update($meta_table,
     ['meta_value' => $new_hash],
     [$meta_id_col => $id, 'meta_key' => '_pccc_confirm_token_hash', 'meta_value' => $hash]);
-if ($rotated !== 1) wp_die("Already consumed.", "PCCC", ["response" => 409]);
+/* Duplicate meta rows: WP meta tables do not enforce one row per key, so a
+   successful rotation may affect more than 1 row. Any affected row means
+   this request won the conditional update (a concurrent loser matches the
+   old hash nowhere and affects 0); only 0/false is a rejection. */
+if (!$rotated) wp_die("Already consumed.", "PCCC", ["response" => 409]);
 $hash = $new_hash;
-wp_cache_delete($id, 'post_meta');
-wp_cache_delete($id, 'orders');
-if (function_exists('clean_post_cache')) clean_post_cache($id);
+/* Collapse duplicates to the single rotated row: keep the first row holding
+   the new hash, delete every other row for this key (extra rotated copies
+   and any stray different-value rows that get_meta() might return first). */
+$meta_rows = $wpdb->get_results($wpdb->prepare(
+    "SELECT {$meta_pk_col} AS pk, meta_value FROM {$meta_table} WHERE {$meta_id_col} = %d AND meta_key = %s ORDER BY {$meta_pk_col} ASC",
+    $id, '_pccc_confirm_token_hash'));
+$keep_pk = 0;
+foreach ((array) $meta_rows as $meta_row) {
+    if (!$keep_pk && hash_equals($new_hash, (string) $meta_row->meta_value)) { $keep_pk = (int) $meta_row->pk; continue; }
+    $wpdb->delete($meta_table, [$meta_pk_col => (int) $meta_row->pk, 'meta_key' => '_pccc_confirm_token_hash']);
+}
+if (!$keep_pk) wp_die("Already consumed.", "PCCC", ["response" => 409]);
+/* Cache invalidation for both storage modes: HPOS order/meta caches live
+   under orders/order_meta (not post_meta), CPT under post_meta. Clear all
+   candidate groups, plus WooCommerce shop-order transients. */
+foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
+    wp_cache_delete($id, $cache_group);
+}
+if (!$hpos && function_exists('clean_post_cache')) clean_post_cache($id);
+if (function_exists('wc_delete_shop_order_transients')) wc_delete_shop_order_transients($id);
+/* Verify a fresh order read sees the rotated hash; if a persistent object
+   cache still serves the old value, write the same new hash back through
+   the WooCommerce data store (HPOS-aware) so DB and cache agree. Safe here:
+   this request already won the conditional update and no session exists
+   yet, so no confirm can interleave. */
+$fresh = wc_get_order($id);
+if ($fresh && (string) $fresh->get_meta('_pccc_confirm_token_hash') !== $new_hash) {
+    $fresh->update_meta_data('_pccc_confirm_token_hash', $new_hash);
+    $fresh->save();
+    foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
+        wp_cache_delete($id, $cache_group);
+    }
+}
 $sess = bin2hex(random_bytes(32));
 add_option('lyf_pccc_sess_' . hash('sha256', $sess), $id . '|' . $hash . '|' . (time() + 900), '', 'no');
 setcookie('lyf_pccc_sess', $sess, ['expires' => time() + 900, 'path' => '/', 'secure' => is_ssl(), 'httponly' => true, 'samesite' => 'Lax']);
