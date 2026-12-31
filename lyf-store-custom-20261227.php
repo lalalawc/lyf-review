@@ -397,7 +397,15 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
         : (isset($_POST['billing_pccc']) ? wp_unslash($_POST['billing_pccc']) : ''); // phpcs:ignore WordPress.Security.NonceVerification.Missing
     $pccc = lyf_sanitize_pccc($raw_pccc);
     if ($pccc !== '' && lyf_is_valid_pccc($pccc)) {
-        $order->update_meta_data('_billing_pccc', $pccc);
+        if (function_exists('lyf_store_pccc_encrypted')) {
+            lyf_store_pccc_encrypted($order, $pccc);
+        } else {
+            // Crypto module absent: mask only, never plaintext.
+            $order->delete_meta_data('_billing_pccc');
+            $order->delete_meta_data('_billing_pccc_enc');
+            $order->update_meta_data('_billing_pccc_mask', substr($pccc, 0, 2) . '*********' . substr($pccc, -2));
+            $order->update_meta_data('_lyf_pccc_key_missing', 'yes');
+        }
     } else {
         $order->delete_meta_data('_billing_pccc');
     }
@@ -407,7 +415,13 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
         : (isset($_POST['billing_customs_auth']) ? wp_unslash($_POST['billing_customs_auth']) : ''); // phpcs:ignore WordPress.Security.NonceVerification.Missing
     $auth = lyf_sanitize_customs_auth($raw_auth);
     if ($auth !== '') {
-        $order->update_meta_data('_billing_customs_auth', $auth);
+        if (function_exists('lyf_store_customs_auth_encrypted')) {
+            lyf_store_customs_auth_encrypted($order, $auth);
+        } else {
+            $order->delete_meta_data('_billing_customs_auth');
+            $order->delete_meta_data('_billing_customs_auth_enc');
+            $order->delete_meta_data('_billing_customs_auth_expires');
+        }
     } else {
         $order->delete_meta_data('_billing_customs_auth');
     }
@@ -444,13 +458,17 @@ add_action('woocommerce_admin_order_data_after_billing_address', function ($orde
     if (!($order instanceof WC_Order) || !current_user_can('manage_woocommerce')) {
         return;
     }
-    $pccc = $order->get_meta('_billing_pccc');
-    $auth = $order->get_meta('_billing_customs_auth');
-    if ($pccc !== '') {
-        echo '<p><strong>PCCC:</strong> ' . esc_html($pccc) . '</p>';
+    $mask = (string) $order->get_meta('_billing_pccc_mask');
+    if ($mask === '' && (string) $order->get_meta('_billing_pccc_enc') !== '') {
+        $mask = 'P************';
     }
-    if ($auth !== '') {
-        echo '<p><strong>' . esc_html(lyf_t('auth_admin_label')) . '</strong> ' . esc_html($auth) . '</p>';
+    if ($mask !== '') {
+        echo '<p><strong>PCCC:</strong> ' . esc_html($mask) . '</p>';
+    }
+    if ((string) $order->get_meta('_billing_customs_auth_enc') !== '') {
+        $exp = (int) $order->get_meta('_billing_customs_auth_expires');
+        echo '<p><strong>' . esc_html(lyf_t('auth_admin_label')) . '</strong> '
+            . esc_html($exp ? gmdate('Y-m-d H:i:s', $exp) . ' UTC' : '') . '</p>';
     }
 });
 
@@ -466,11 +484,11 @@ add_filter('woocommerce_email_order_meta_fields', function ($fields, $sent_to_ad
     if ($target_country !== 'KR') {
         return $fields;
     }
-    $pccc = lyf_sanitize_pccc($order->get_meta('_billing_pccc'));
-    if ($pccc !== '' && lyf_is_valid_pccc($pccc)) {
+    $mask = (string) $order->get_meta('_billing_pccc_mask');
+    if ($mask !== '') {
         $fields['pccc'] = array(
             'label' => lyf_t('pccc_email_label'),
-            'value' => substr($pccc, 0, 2) . '*********' . substr($pccc, -2),
+            'value' => $mask,
         );
     }
     return $fields;
@@ -522,7 +540,11 @@ add_action('lyf_cleanup_expired_customs_meta', function () {
 
     $rules = array(
         '_billing_customs_auth' => max(1, (int) LYF_CUSTOMS_AUTH_RETENTION_DAYS),
+        '_billing_customs_auth_enc' => max(1, (int) LYF_CUSTOMS_AUTH_RETENTION_DAYS),
+        '_billing_customs_auth_expires' => max(1, (int) LYF_CUSTOMS_AUTH_RETENTION_DAYS),
         '_billing_pccc'         => max(1, (int) LYF_PCCC_RETENTION_DAYS),
+        '_billing_pccc_enc'     => max(1, (int) LYF_PCCC_RETENTION_DAYS),
+        '_billing_pccc_mask'    => max(1, (int) LYF_PCCC_RETENTION_DAYS),
     );
     $modified_statuses = (array) apply_filters(
         'lyf_customs_cleanup_statuses',
@@ -624,7 +646,14 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
                 );
             }
         } else {
-            $order->update_meta_data('_billing_pccc', $pccc);
+            if (function_exists('lyf_store_pccc_encrypted')) {
+                lyf_store_pccc_encrypted($order, $pccc);
+            } else {
+                $order->delete_meta_data('_billing_pccc');
+                $order->delete_meta_data('_billing_pccc_enc');
+                $order->update_meta_data('_billing_pccc_mask', substr($pccc, 0, 2) . '*********' . substr($pccc, -2));
+                $order->update_meta_data('_lyf_pccc_key_missing', 'yes');
+            }
         }
     } elseif (LYF_BLOCK_CHECKOUT_REQUIRE_PCCC_META) {
         if (class_exists('\Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
@@ -638,7 +667,13 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
 
     $auth = lyf_sanitize_customs_auth($order->get_meta('_billing_customs_auth'));
     if ($auth !== '') {
-        $order->update_meta_data('_billing_customs_auth', $auth);
+        if (function_exists('lyf_store_customs_auth_encrypted')) {
+            lyf_store_customs_auth_encrypted($order, $auth);
+        } else {
+            $order->delete_meta_data('_billing_customs_auth');
+            $order->delete_meta_data('_billing_customs_auth_enc');
+            $order->delete_meta_data('_billing_customs_auth_expires');
+        }
     } else {
         $order->delete_meta_data('_billing_customs_auth');
     }
