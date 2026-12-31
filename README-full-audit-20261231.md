@@ -35,3 +35,9 @@ staging 测试站已备份删除，不再有 staging 同步问题。
 7. Token URL 暴露与锁原子性：后续加固（短期兑换/DB 原子消费）。
 
 未部署正式站。部署前 VM php -l + 真实测试订单验数据库无明文。
+
+## 2026-12-31 第13轮
+- Token 短期兑换：邮件 token GET 兑换 15 分钟 HttpOnly 会话 cookie 后重定向去 token，POST 只认会话。
+- 确认锁原子消费：add_option 抢锁，过期接管与释放均 $wpdb 条件删除匹配 owner 值，防误删新锁。
+- shopify-apply 备份逐条 ID/handle/正文校验；迁移统计分 PCCC迁移/OTP清理/恢复数。
+- 剩余仅代码外：库存、网关ID、DDP履约、系统Cron、分类404、线上核对、HPOS实测。
