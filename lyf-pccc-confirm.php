@@ -18,6 +18,18 @@ if (!$order || !is_a($order, 'WC_Order')) return false;
 $pccc = function_exists('lyf_get_pccc_decrypted') ? strtoupper(trim((string) lyf_get_pccc_decrypted($order))) : '';
 if (!preg_match('/^P[0-9]{12}$/', $pccc)) return false;
 if ($order->get_meta('_pccc_confirm_email_sent_at')) return false;
+/* Email send-state machine (_pccc_confirm_email_state), distinguishing:
+   pending = hash saved, mail not confirmed sent (send outcome unknown:
+             crash during wp_mail, or sent but sent-at/state persistence
+             failed) -> NEVER regenerate, the buyer may hold a live link;
+   failed  = wp_mail returned false, or pre-mail reread failed, so the
+             link was provably never delivered -> safe to regenerate and
+             resend on a later hook;
+   sent    = wp_mail succeeded and state+sent-at persisted+verified.
+   Legacy orders with a live hash but no state are treated as pending
+   (unknown), preserving the round-20 guard. */
+$email_state = (string) $order->get_meta('_pccc_confirm_email_state');
+if ($email_state === 'sent') return false;
 /* Sent-at persistence boundary: the hash is persisted BEFORE wp_mail, so
    a live (unexpired) hash with no sent-at marker can mean the email was
    already sent but the sent-at save failed. A repeat hook (checkout /
@@ -28,12 +40,13 @@ if ($order->get_meta('_pccc_confirm_email_sent_at')) return false;
    regeneration there still works. */
 $existing_hash = (string) $order->get_meta('_pccc_confirm_token_hash');
 $existing_exp = (int) $order->get_meta('_pccc_confirm_expires');
-if ($existing_hash !== '' && $existing_exp > time()) return false;
+if ($existing_hash !== '' && $existing_exp > time() && $email_state !== 'failed') return false;
 $email = $order->get_billing_email(); if (!$email) return false;
 $token = wp_generate_password(48, false, false);
 $token_hash = hash('sha256', $token);
 $order->update_meta_data('_pccc_confirm_token_hash', $token_hash);
 $order->update_meta_data("_pccc_confirm_expires", time() + 7 * DAY_IN_SECONDS);
+$order->update_meta_data('_pccc_confirm_email_state', 'pending');
 if (!$order->get_meta('pccc_confirmed')) $order->update_meta_data('pccc_confirmed', 'no');
 if (!$order->get_meta('_pccc_confirmed')) $order->update_meta_data('_pccc_confirmed', 'no');
 /* Persist first, mail second: a failed save stops here with no email
@@ -50,6 +63,12 @@ if (function_exists('wc_delete_shop_order_transients')) wc_delete_shop_order_tra
 $persisted = wc_get_order($order->get_id());
 if (!$persisted || !hash_equals($token_hash, (string) $persisted->get_meta('_pccc_confirm_token_hash'))) {
 error_log('lyf-pccc-confirm: token hash reread mismatch for order ' . $order->get_id() . ', confirmation email not sent');
+/* Mail was provably never attempted: mark failed (on the fresh object,
+   without touching the hash) so a later hook may safely regenerate and
+   resend instead of being blocked forever by the live-hash guard. If
+   even this mark cannot persist, state stays pending/unknown and the
+   guard keeps protecting a possibly-live link. */
+if ($persisted) { $persisted->update_meta_data('_pccc_confirm_email_state', 'failed'); $persisted->save(); }
 return false;
 }
 $url = add_query_arg(['lyf_pccc_confirm' => '1', 'order_id' => $order->get_id(), 'token' => $token], home_url('/'));
@@ -77,6 +96,19 @@ $lines[] = "\u{AC10}\u{C0AC}\u{D569}\u{B2C8}\u{B2E4}.";
 $sent = wp_mail($email, $subject, implode("\n", $lines));
 if (!$sent) {
 error_log('lyf-pccc-confirm: confirmation email wp_mail failed for order ' . $order->get_id());
+/* wp_mail false = link provably not delivered: persist state=failed so a
+   later hook regenerates a fresh token and resends, instead of the
+   live-hash guard blocking retry forever. Retry the mark once on a
+   fresh object; if it still cannot persist, state remains pending and
+   regeneration stays blocked (conservative: never kill a live link). */
+$order->update_meta_data('_pccc_confirm_email_state', 'failed');
+if (!$order->save()) {
+foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
+wp_cache_delete($order->get_id(), $cache_group);
+}
+$mark = wc_get_order($order->get_id());
+if ($mark) { $mark->update_meta_data('_pccc_confirm_email_state', 'failed'); $mark->save(); }
+}
 return false;
 }
 /* The emailed link's hash is already persisted above; now persist the
@@ -84,6 +116,7 @@ return false;
    first save fails, retry once on a fresh order object so the marker
    lands and a later hook cannot regenerate the token and invalidate
    the link the buyer just received. */
+$order->update_meta_data('_pccc_confirm_email_state', 'sent');
 $order->update_meta_data('_pccc_confirm_email_sent_at', current_time('mysql'));
 $order->add_order_note('PCCC confirmation email sent to buyer.');
 if (!$order->save()) {
@@ -93,6 +126,7 @@ wp_cache_delete($order->get_id(), $cache_group);
 }
 $retry = wc_get_order($order->get_id());
 if ($retry) {
+$retry->update_meta_data('_pccc_confirm_email_state', 'sent');
 $retry->update_meta_data('_pccc_confirm_email_sent_at', current_time('mysql'));
 $retry->save();
 }
@@ -104,6 +138,7 @@ if (function_exists('wc_delete_shop_order_transients')) wc_delete_shop_order_tra
 $verify = wc_get_order($order->get_id());
 if (!$verify
 || !$verify->get_meta('_pccc_confirm_email_sent_at')
+|| (string) $verify->get_meta('_pccc_confirm_email_state') !== 'sent'
 || !hash_equals($token_hash, (string) $verify->get_meta('_pccc_confirm_token_hash'))) {
 error_log('lyf-pccc-confirm: sent-at reread verification failed for order ' . $order->get_id());
 return false;
@@ -198,6 +233,7 @@ $lyf_fail_exchange = function ($reason) use ($wpdb, $meta_table, $meta_id_col, $
     if ($recover) {
         $recover->delete_meta_data('_pccc_confirm_token_hash');
         $recover->delete_meta_data('_pccc_confirm_email_sent_at');
+        $recover->delete_meta_data('_pccc_confirm_email_state');
         /* Recovery save failure stops the resend entirely: never email a
            link whose token state the database has not reliably recorded. */
         if (!$recover->save()) {
