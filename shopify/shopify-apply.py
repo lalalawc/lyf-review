@@ -75,8 +75,14 @@ with open(bak, 'w') as f:
     json.dump(data, f, ensure_ascii=False)
 try:
     with open(bak) as f: bak_data=json.load(f)
-    assert len(bak_data['pages']['nodes'])==len(data['pages']['nodes'])
-    assert len(bak_data['products']['nodes'])==len(data['products']['nodes'])
+    for kind, body_key in (('pages','body'), ('products','descriptionHtml')):
+        orig = {n['id']: n for n in data[kind]['nodes']}
+        backed = {n['id']: n for n in bak_data[kind]['nodes']}
+        assert set(orig) == set(backed), kind+' id set mismatch'
+        for nid, n in orig.items():
+            b = backed[nid]
+            assert b.get('handle') == n.get('handle'), kind+' handle mismatch '+str(nid)
+            assert (b.get(body_key) or '') == (n.get(body_key) or ''), kind+' body mismatch '+str(n.get('handle'))
 except Exception as e:
     print('FAIL backup verify, 未改动任何内容', e); sys.exit(1)
 print('backup verified', bak)
