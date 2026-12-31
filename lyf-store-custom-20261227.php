@@ -400,14 +400,19 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
         : (isset($_POST['billing_pccc']) ? wp_unslash($_POST['billing_pccc']) : ''); // phpcs:ignore WordPress.Security.NonceVerification.Missing
     $pccc = lyf_sanitize_pccc($raw_pccc);
     if ($pccc !== '' && lyf_is_valid_pccc($pccc)) {
-        if (function_exists('lyf_store_pccc_encrypted')) {
-            lyf_store_pccc_encrypted($order, $pccc);
-        } else {
-            // Crypto module absent: mask only, never plaintext.
+        // Encryption failure must reject the KR order: no mask-only fallback.
+        $stored = false;
+        try {
+            $stored = function_exists('lyf_store_pccc_encrypted')
+                && lyf_store_pccc_encrypted($order, $pccc) === true;
+        } catch (Throwable $e) {
+            $stored = false;
+        }
+        if (!$stored) {
             $order->delete_meta_data('_billing_pccc');
             $order->delete_meta_data('_billing_pccc_enc');
-            $order->update_meta_data('_billing_pccc_mask', substr($pccc, 0, 2) . '*********' . substr($pccc, -2));
-            $order->update_meta_data('_lyf_pccc_key_missing', 'yes');
+            $order->delete_meta_data('_billing_pccc_mask');
+            throw new Exception('PCCC secure storage unavailable. Please try again later.');
         }
     } else {
         $order->delete_meta_data('_billing_pccc');
@@ -418,12 +423,18 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
         : (isset($_POST['billing_customs_auth']) ? wp_unslash($_POST['billing_customs_auth']) : ''); // phpcs:ignore WordPress.Security.NonceVerification.Missing
     $auth = lyf_sanitize_customs_auth($raw_auth);
     if ($auth !== '') {
-        if (function_exists('lyf_store_customs_auth_encrypted')) {
-            lyf_store_customs_auth_encrypted($order, $auth);
-        } else {
+        $stored = false;
+        try {
+            $stored = function_exists('lyf_store_customs_auth_encrypted')
+                && lyf_store_customs_auth_encrypted($order, $auth) === true;
+        } catch (Throwable $e) {
+            $stored = false;
+        }
+        if (!$stored) {
             $order->delete_meta_data('_billing_customs_auth');
             $order->delete_meta_data('_billing_customs_auth_enc');
             $order->delete_meta_data('_billing_customs_auth_expires');
+            throw new Exception('Customs auth secure storage unavailable. Please try again later.');
         }
     } else {
         $order->delete_meta_data('_billing_customs_auth');
@@ -668,7 +679,25 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
             }
             throw new Exception('PCCC secure storage unavailable.');
         } else {
-            lyf_store_pccc_encrypted($order, $pccc);
+            $stored = false;
+            try {
+                $stored = lyf_store_pccc_encrypted($order, $pccc) === true;
+            } catch (Throwable $e) {
+                $stored = false;
+            }
+            if (!$stored) {
+                $order->delete_meta_data('_billing_pccc');
+                $order->delete_meta_data('_billing_pccc_enc');
+                $order->delete_meta_data('_billing_pccc_mask');
+                if (class_exists('\Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
+                    throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException(
+                        'lyf_pccc_encryption_failed',
+                        'PCCC secure storage unavailable. Please try again later.',
+                        503
+                    );
+                }
+                throw new Exception('PCCC secure storage unavailable.');
+            }
         }
     } elseif (LYF_BLOCK_CHECKOUT_REQUIRE_PCCC_META) {
         if (class_exists('\Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
@@ -682,12 +711,25 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
 
     $auth = lyf_sanitize_customs_auth($order->get_meta('_billing_customs_auth'));
     if ($auth !== '') {
-        if (function_exists('lyf_store_customs_auth_encrypted')) {
-            lyf_store_customs_auth_encrypted($order, $auth);
-        } else {
+        $stored = false;
+        try {
+            $stored = function_exists('lyf_store_customs_auth_encrypted')
+                && lyf_store_customs_auth_encrypted($order, $auth) === true;
+        } catch (Throwable $e) {
+            $stored = false;
+        }
+        if (!$stored) {
             $order->delete_meta_data('_billing_customs_auth');
             $order->delete_meta_data('_billing_customs_auth_enc');
             $order->delete_meta_data('_billing_customs_auth_expires');
+            if (class_exists('\Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
+                throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException(
+                    'lyf_customs_auth_encryption_failed',
+                    'Customs auth secure storage unavailable. Please try again later.',
+                    503
+                );
+            }
+            throw new Exception('Customs auth secure storage unavailable.');
         }
     } else {
         $order->delete_meta_data('_billing_customs_auth');
