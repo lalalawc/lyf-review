@@ -113,10 +113,20 @@ $hash = $new_hash;
 $meta_rows = $wpdb->get_results($wpdb->prepare(
     "SELECT {$meta_pk_col} AS pk, meta_value FROM {$meta_table} WHERE {$meta_id_col} = %d AND meta_key = %s ORDER BY {$meta_pk_col} ASC",
     $id, '_pccc_confirm_token_hash'));
+/* DB error (false result or last_error) must not be mistaken for a clean
+   exchange: stop before creating any session and log it. */
+if ($meta_rows === false || $wpdb->last_error) {
+    error_log('lyf-pccc-confirm: duplicate-meta lookup failed for order ' . $id . ': ' . $wpdb->last_error);
+    wp_die("Temporary error. Please try again later.", "PCCC", ["response" => 500]);
+}
 $keep_pk = 0;
-foreach ((array) $meta_rows as $meta_row) {
+foreach ($meta_rows as $meta_row) {
     if (!$keep_pk && hash_equals($new_hash, (string) $meta_row->meta_value)) { $keep_pk = (int) $meta_row->pk; continue; }
-    $wpdb->delete($meta_table, [$meta_pk_col => (int) $meta_row->pk, 'meta_key' => '_pccc_confirm_token_hash']);
+    $deleted = $wpdb->delete($meta_table, [$meta_pk_col => (int) $meta_row->pk, 'meta_key' => '_pccc_confirm_token_hash']);
+    if (!$deleted) {
+        error_log('lyf-pccc-confirm: duplicate-meta delete failed for order ' . $id . ' pk ' . (int) $meta_row->pk . ': ' . $wpdb->last_error);
+        wp_die("Temporary error. Please try again later.", "PCCC", ["response" => 500]);
+    }
 }
 if (!$keep_pk) wp_die("Already consumed.", "PCCC", ["response" => 409]);
 /* Cache invalidation for both storage modes: HPOS order/meta caches live
