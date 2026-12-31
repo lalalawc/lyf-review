@@ -10,16 +10,37 @@ if (!preg_match('/^P[0-9]{12}$/', $p)) wc_add_notice("PCCC: P + 12 digits. \u{AC
 elseif (!function_exists('lyf_pccc_key') || lyf_pccc_key() === null) wc_add_notice('PCCC secure storage unavailable. Please try again later.', 'error');
 });
 function lyf_pccc_send_confirm($order) {
-if (!$order || !is_a($order, 'WC_Order')) return;
+/* Returns true only when the email was sent AND the token hash + sent-at
+   marker are verified persisted in the database; false otherwise. The
+   token hash is saved and reread-verified BEFORE wp_mail, so a buyer can
+   never receive a link whose hash the database does not hold. */
+if (!$order || !is_a($order, 'WC_Order')) return false;
 $pccc = function_exists('lyf_get_pccc_decrypted') ? strtoupper(trim((string) lyf_get_pccc_decrypted($order))) : '';
-if (!preg_match('/^P[0-9]{12}$/', $pccc)) return;
-if ($order->get_meta('_pccc_confirm_email_sent_at')) return;
-$email = $order->get_billing_email(); if (!$email) return;
+if (!preg_match('/^P[0-9]{12}$/', $pccc)) return false;
+if ($order->get_meta('_pccc_confirm_email_sent_at')) return false;
+$email = $order->get_billing_email(); if (!$email) return false;
 $token = wp_generate_password(48, false, false);
-$order->update_meta_data('_pccc_confirm_token_hash', hash('sha256', $token));
+$token_hash = hash('sha256', $token);
+$order->update_meta_data('_pccc_confirm_token_hash', $token_hash);
 $order->update_meta_data("_pccc_confirm_expires", time() + 7 * DAY_IN_SECONDS);
 if (!$order->get_meta('pccc_confirmed')) $order->update_meta_data('pccc_confirmed', 'no');
 if (!$order->get_meta('_pccc_confirmed')) $order->update_meta_data('_pccc_confirmed', 'no');
+/* Persist first, mail second: a failed save stops here with no email
+   sent, and a cache-cleared reread must see the same hash before the
+   link leaves the server. */
+if (!$order->save()) {
+error_log('lyf-pccc-confirm: token hash save failed for order ' . $order->get_id() . ', confirmation email not sent');
+return false;
+}
+foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
+wp_cache_delete($order->get_id(), $cache_group);
+}
+if (function_exists('wc_delete_shop_order_transients')) wc_delete_shop_order_transients($order->get_id());
+$persisted = wc_get_order($order->get_id());
+if (!$persisted || !hash_equals($token_hash, (string) $persisted->get_meta('_pccc_confirm_token_hash'))) {
+error_log('lyf-pccc-confirm: token hash reread mismatch for order ' . $order->get_id() . ', confirmation email not sent');
+return false;
+}
 $url = add_query_arg(['lyf_pccc_confirm' => '1', 'order_id' => $order->get_id(), 'token' => $token], home_url('/'));
 $masked = substr($pccc, 0, 4) . '*********' . substr($pccc, -2);
 $name = trim($order->get_shipping_first_name() . ' ' . $order->get_shipping_last_name());
@@ -43,11 +64,40 @@ $lines[] = $url;
 $lines[] = '';
 $lines[] = "\u{AC10}\u{C0AC}\u{D569}\u{B2C8}\u{B2E4}.";
 $sent = wp_mail($email, $subject, implode("\n", $lines));
-if ($sent) {
+if (!$sent) {
+error_log('lyf-pccc-confirm: confirmation email wp_mail failed for order ' . $order->get_id());
+return false;
+}
+/* The emailed link's hash is already persisted above; now persist the
+   sent-at marker with the same save-check + reread verification. If the
+   first save fails, retry once on a fresh order object so the marker
+   lands and a later hook cannot regenerate the token and invalidate
+   the link the buyer just received. */
 $order->update_meta_data('_pccc_confirm_email_sent_at', current_time('mysql'));
 $order->add_order_note('PCCC confirmation email sent to buyer.');
+if (!$order->save()) {
+error_log('lyf-pccc-confirm: sent-at save failed for order ' . $order->get_id() . ', retrying on fresh order');
+foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
+wp_cache_delete($order->get_id(), $cache_group);
 }
-$order->save();
+$retry = wc_get_order($order->get_id());
+if ($retry) {
+$retry->update_meta_data('_pccc_confirm_email_sent_at', current_time('mysql'));
+$retry->save();
+}
+}
+foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
+wp_cache_delete($order->get_id(), $cache_group);
+}
+if (function_exists('wc_delete_shop_order_transients')) wc_delete_shop_order_transients($order->get_id());
+$verify = wc_get_order($order->get_id());
+if (!$verify
+|| !$verify->get_meta('_pccc_confirm_email_sent_at')
+|| !hash_equals($token_hash, (string) $verify->get_meta('_pccc_confirm_token_hash'))) {
+error_log('lyf-pccc-confirm: sent-at reread verification failed for order ' . $order->get_id());
+return false;
+}
+return true;
 }
 add_action('woocommerce_checkout_order_created', 'lyf_pccc_send_confirm', 20);
 add_action('woocommerce_store_api_checkout_order_processed', 'lyf_pccc_send_confirm', 20);
@@ -137,11 +187,29 @@ $lyf_fail_exchange = function ($reason) use ($wpdb, $meta_table, $meta_id_col, $
     if ($recover) {
         $recover->delete_meta_data('_pccc_confirm_token_hash');
         $recover->delete_meta_data('_pccc_confirm_email_sent_at');
+        /* Recovery save failure stops the resend entirely: never email a
+           link whose token state the database has not reliably recorded. */
         if (!$recover->save()) {
-            error_log('lyf-pccc-confirm: recovery save failed for order ' . $id);
+            error_log('lyf-pccc-confirm: recovery save failed for order ' . $id . ', resend aborted');
+        } else {
+            /* lyf_pccc_send_confirm saves+verifies the new hash before
+               mailing and returns true only with sent-at persisted; the
+               extra cache-cleared reread here judges success from the
+               database state, not the in-memory object. */
+            $send_ok = lyf_pccc_send_confirm($recover);
+            foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
+                wp_cache_delete($id, $cache_group);
+            }
+            if (!$hpos && function_exists('clean_post_cache')) clean_post_cache($id);
+            if (function_exists('wc_delete_shop_order_transients')) wc_delete_shop_order_transients($id);
+            $check = wc_get_order($id);
+            $resent = $send_ok && $check
+                && (bool) $check->get_meta('_pccc_confirm_email_sent_at')
+                && (string) $check->get_meta('_pccc_confirm_token_hash') !== '';
+            if (!$resent) {
+                error_log('lyf-pccc-confirm: recovery resend not verified persisted for order ' . $id);
+            }
         }
-        lyf_pccc_send_confirm($recover);
-        $resent = (bool) $recover->get_meta('_pccc_confirm_email_sent_at');
     }
     if ($resent) {
         wp_die("Temporary error. A new confirmation email has been sent; please use the newest link.", "PCCC", ["response" => 500]);
@@ -213,6 +281,17 @@ $sess = isset($_COOKIE["lyf_pccc_sess"]) ? sanitize_text_field(wp_unslash($_COOK
 $sess_key = $sess ? 'lyf_pccc_sess_' . hash('sha256', $sess) : '';
 $sess_val = $sess_key ? (string) get_option($sess_key, '') : '';
 $sp = explode('|', $sess_val);
+/* Idempotent retry: a session holder whose confirm already persisted
+   (token hash deleted by the successful save) gets "Already confirmed"
+   instead of an invalid-session error, so a save that succeeded but
+   whose verification read was stale can be retried safely. Requires the
+   live session record for this order; order id alone reveals nothing. */
+if ($order && count($sp) === 3 && (int) $sp[0] === $id && time() < (int) $sp[2]
+    && $order->get_meta("pccc_confirmed") === "yes"
+    && $order->get_meta("_pccc_confirmed") === "yes") {
+delete_option($sess_key);
+wp_die("Already confirmed.", "PCCC", ["response" => 200]);
+}
 if (!$order || count($sp) !== 3 || (int) $sp[0] !== $id || !$hash
     || !hash_equals($hash, $sp[1]) || time() >= (int) $sp[2]) {
 if ($sess_key) delete_option($sess_key);
@@ -263,7 +342,29 @@ $order->delete_meta_data("_pccc_confirm_expires");
    all land in the single $order->save() below. */
 if (!$lyf_lock_owned()) wp_die("Already consumed.", "PCCC", ["response" => 409]);
 if (function_exists('lyf_purge_customs_auth')) lyf_purge_customs_auth($order, false);
-$order->save();
+/* Never report success on an unpersisted confirm: check the save, then
+   cache-cleared reread must show both confirmed flags yes and the token
+   cleared. On any failure the session and cookie are KEPT (only our own
+   lock is released) so the buyer can retry instead of seeing
+   "Confirmed" for a confirm the database never recorded. */
+if (!$order->save()) {
+error_log('lyf-pccc-confirm: final confirm save failed for order ' . $id . ', session kept for retry');
+$lyf_cond_delete($lock_key, $lock_val);
+wp_die("Temporary error. Please try confirming again.", "PCCC", ["response" => 500]);
+}
+foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
+wp_cache_delete($id, $cache_group);
+}
+if (function_exists('wc_delete_shop_order_transients')) wc_delete_shop_order_transients($id);
+$confirmed = wc_get_order($id);
+if (!$confirmed
+|| $confirmed->get_meta("pccc_confirmed") !== "yes"
+|| $confirmed->get_meta("_pccc_confirmed") !== "yes"
+|| (string) $confirmed->get_meta("_pccc_confirm_token_hash") !== '') {
+error_log('lyf-pccc-confirm: final confirm reread verification failed for order ' . $id . ', session kept for retry');
+$lyf_cond_delete($lock_key, $lock_val);
+wp_die("Temporary error. Please try confirming again.", "PCCC", ["response" => 500]);
+}
 $lyf_cond_delete($lock_key, $lock_val);
 delete_option($sess_key);
 setcookie('lyf_pccc_sess', '', ['expires' => time() - 3600, 'path' => '/', 'secure' => is_ssl(), 'httponly' => true, 'samesite' => 'Lax']);
