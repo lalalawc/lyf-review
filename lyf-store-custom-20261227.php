@@ -2,7 +2,7 @@
 /**
  * Plugin Name: LYF Store Custom (PCCC + gateway by country + free-shipping bar)
  * Description: 이야기 속 작은 노란꽃 WP 자사몰 전용 커스텀 코드. PCCC 조건부 필수(클래식+Store API), usermeta 저장 차단, 국가별 결제수단 표시, 무료배송 진행바/배송비 일원화, 일본 특상법 안내.
- * Version: 0.2.0-20261227
+ * Version: 0.3.0-20261231-v2 (P0-1 Store API plaintext purge, P1-5 fail-closed)
  * Author: Zhengzhou Mianyu Trading Co., Ltd.
  * Requires at least: 6.0
  * Requires PHP: 7.4
@@ -208,6 +208,35 @@ if (!function_exists('lyf_sanitize_customs_auth')) {
     }
 }
 
+if (!function_exists('lyf_purge_store_api_pccc_meta')) {
+    /**
+     * P0-1: delete Store API plaintext PCCC meta (_wc_billing/lyf/pccc,
+     * _wc_shipping/lyf/pccc, legacy _billing_pccc) from the order and
+     * from the registered customer's meta. Uses the crypto plugin's
+     * single key list when loaded; falls back to the same keys inline.
+     * Caller is responsible for $order->save_meta_data() persistence.
+     */
+    function lyf_purge_store_api_pccc_meta($order) {
+        if (!($order instanceof WC_Order)) {
+            return;
+        }
+        if (function_exists('lyf_purge_plaintext_pccc_meta')) {
+            lyf_purge_plaintext_pccc_meta($order);
+            return;
+        }
+        foreach (array('_billing_pccc', '_wc_billing/lyf/pccc', '_wc_shipping/lyf/pccc') as $k) {
+            $order->delete_meta_data($k);
+        }
+        $customer_id = (int) $order->get_customer_id();
+        if ($customer_id > 0) {
+            foreach (array('_billing_pccc', 'billing_pccc', '_wc_billing/lyf/pccc',
+                           '_wc_shipping/lyf/pccc', 'billing_lyf/pccc', 'shipping_lyf/pccc') as $k) {
+                delete_user_meta($customer_id, $k);
+            }
+        }
+    }
+}
+
 if (!function_exists('lyf_free_shipping_thresholds')) {
     /**
      * 무료배송 기준액 단일 출처 (lyf-fix.php 공고바·진행바·배송비 계산 공통).
@@ -390,10 +419,14 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
         $target_country = lyf_normalize_country($order->get_billing_country());
     }
     if ($target_country !== 'KR') {
-        $order->delete_meta_data('_billing_pccc');
+        lyf_purge_store_api_pccc_meta($order);
         $order->delete_meta_data('_billing_customs_auth');
         return;
     }
+    // Classic checkout never needs Store API plaintext keys; drop any
+    // copy left by a block-checkout draft before storing encrypted.
+    $order->delete_meta_data('_wc_billing/lyf/pccc');
+    $order->delete_meta_data('_wc_shipping/lyf/pccc');
 
     $raw_pccc = isset($data['billing_pccc'])
         ? $data['billing_pccc']
@@ -448,6 +481,11 @@ add_action('woocommerce_checkout_update_customer', function ($customer) {
     }
     $customer->delete_meta_data('billing_customs_auth');
     $customer->delete_meta_data('_billing_customs_auth');
+    // Store API additional-field plaintext must never persist on customer.
+    $customer->delete_meta_data('_wc_billing/lyf/pccc');
+    $customer->delete_meta_data('_wc_shipping/lyf/pccc');
+    $customer->delete_meta_data('billing_lyf/pccc');
+    $customer->delete_meta_data('shipping_lyf/pccc');
     if (!LYF_ALLOW_SAVE_PCCC_TO_USERMETA) {
         $customer->delete_meta_data('billing_pccc');
         $customer->delete_meta_data('_billing_pccc');
@@ -461,6 +499,10 @@ add_action('woocommerce_checkout_update_user_meta', function ($customer_id) {
     }
     delete_user_meta($uid, 'billing_customs_auth');
     delete_user_meta($uid, '_billing_customs_auth');
+    delete_user_meta($uid, '_wc_billing/lyf/pccc');
+    delete_user_meta($uid, '_wc_shipping/lyf/pccc');
+    delete_user_meta($uid, 'billing_lyf/pccc');
+    delete_user_meta($uid, 'shipping_lyf/pccc');
     if (!LYF_ALLOW_SAVE_PCCC_TO_USERMETA) {
         delete_user_meta($uid, 'billing_pccc');
         delete_user_meta($uid, '_billing_pccc');
@@ -539,7 +581,9 @@ register_deactivation_hook(__FILE__, function () {
 
 add_action('lyf_cleanup_expired_customs_meta', function () {
     // 1) 레거시/잔류 usermeta 정리 (P0 방어선)
-    $user_keys = array('billing_customs_auth', '_billing_customs_auth');
+    $user_keys = array('billing_customs_auth', '_billing_customs_auth',
+        '_wc_billing/lyf/pccc', '_wc_shipping/lyf/pccc',
+        'billing_lyf/pccc', 'shipping_lyf/pccc');
     if (!LYF_ALLOW_SAVE_PCCC_TO_USERMETA) {
         $user_keys[] = 'billing_pccc';
         $user_keys[] = '_billing_pccc';
@@ -557,6 +601,8 @@ add_action('lyf_cleanup_expired_customs_meta', function () {
         '_billing_customs_auth_enc' => max(1, (int) LYF_CUSTOMS_AUTH_RETENTION_DAYS),
         '_billing_customs_auth_expires' => max(1, (int) LYF_CUSTOMS_AUTH_RETENTION_DAYS),
         '_billing_pccc'         => max(1, (int) LYF_PCCC_RETENTION_DAYS),
+        '_wc_billing/lyf/pccc'  => max(1, (int) LYF_PCCC_RETENTION_DAYS),
+        '_wc_shipping/lyf/pccc' => max(1, (int) LYF_PCCC_RETENTION_DAYS),
         '_billing_pccc_enc'     => max(1, (int) LYF_PCCC_RETENTION_DAYS),
         '_billing_pccc_mask'    => max(1, (int) LYF_PCCC_RETENTION_DAYS),
     );
@@ -636,12 +682,17 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
     if (!($order instanceof WC_Order)) {
         return;
     }
+    // P0-1: whatever happens below (success, non-KR, invalid/missing
+    // PCCC, encryption failure), the plaintext additional-field meta
+    // WooCommerce already wrote (_wc_billing/lyf/pccc,
+    // _wc_shipping/lyf/pccc) is deleted from order + customer and the
+    // deletion is persisted before any exception propagates.
+    try {
     $target_country = lyf_normalize_country($order->get_shipping_country());
     if ($target_country === '') {
         $target_country = lyf_normalize_country($order->get_billing_country());
     }
     if ($target_country !== 'KR') {
-        $order->delete_meta_data('_billing_pccc');
         $order->delete_meta_data('_billing_customs_auth');
         return;
     }
@@ -667,6 +718,9 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
                     400
                 );
             }
+            // P1-5 fail-closed: no RouteException class must not mean
+            // an invalid PCCC silently creates the order.
+            throw new Exception(lyf_t('pccc_format_err'));
         } elseif (!function_exists('lyf_pccc_key') || lyf_pccc_key() === null
             || !function_exists('lyf_store_pccc_encrypted')) {
             // Encryption unavailable: block KR checkout, never mask-only.
@@ -707,6 +761,8 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
                 400
             );
         }
+        // P1-5 fail-closed, same as invalid-format path above.
+        throw new Exception(lyf_t('pccc_required_err'));
     }
 
     $auth = lyf_sanitize_customs_auth($order->get_meta('_billing_customs_auth'));
@@ -733,6 +789,10 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
         }
     } else {
         $order->delete_meta_data('_billing_customs_auth');
+    }
+    } finally {
+        lyf_purge_store_api_pccc_meta($order);
+        $order->save_meta_data();
     }
 }, 99, 2);
 
