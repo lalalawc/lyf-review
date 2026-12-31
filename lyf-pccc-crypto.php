@@ -241,11 +241,15 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
     // On ANY failure stop immediately WITHOUT advancing next_cursor past
     // the failed order: it stays at the head of the next scan / retry list
     // and can never be skipped by the cursor.
-    $result = array('scanned' => 0, 'migrated' => 0, 'failed' => 0, 'otp_purged' => 0,
+    $result = array('scanned' => 0, 'migrated' => 0, 'migrated_total' => 0,
+                    'failed' => 0, 'otp_purged' => 0, 'otp_purged_total' => 0,
                     'failed_ids' => array(), 'next_cursor' => (int) $after_id,
                     'done' => false, 'residual_plaintext' => null);
     if (!function_exists('wc_get_orders') || lyf_pccc_key() === null) {
         $result['failed'] = -1; // no key: refuse to migrate
+        $prev0 = get_option('lyf_pccc_migration_progress', array());
+        $result['migrated_total'] = isset($prev0['migrated']) ? (int) $prev0['migrated'] : 0;
+        $result['otp_purged_total'] = isset($prev0['otp_purged']) ? (int) $prev0['otp_purged'] : 0;
         return $result;
     }
     $limit = max(1, min(500, (int) $limit));
@@ -298,9 +302,17 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
         isset($prev['failed_ids']) ? (array) $prev['failed_ids'] : array(), $result['failed_ids'])));
     $result['done'] = ($result['failed'] === 0 && empty($failed_all)
         && $result['residual_plaintext'] === false);
+    // migrated/otp_purged in progress are CUMULATIVE totals across runs;
+    // per-run counts stay in the returned $result.
+    $result['migrated_total'] = (isset($prev['migrated']) ? (int) $prev['migrated'] : 0)
+        + $result['migrated'];
+    $result['otp_purged_total'] = (isset($prev['otp_purged']) ? (int) $prev['otp_purged'] : 0)
+        + $result['otp_purged'];
     update_option('lyf_pccc_migration_progress', array(
         'time' => time(), 'next_cursor' => $result['next_cursor'],
-        'migrated' => $result['migrated'], 'failed_ids' => $failed_all,
+        'migrated' => $result['migrated_total'],
+        'otp_purged' => $result['otp_purged_total'],
+        'failed_ids' => $failed_all,
         'residual_plaintext' => $result['residual_plaintext'],
         'done' => $result['done']), false);
     return $result;
@@ -312,6 +324,7 @@ function lyf_migrate_retry_failed() {
     $prev = get_option('lyf_pccc_migration_progress', array());
     $failed = isset($prev['failed_ids']) ? array_map('intval', (array) $prev['failed_ids']) : array();
     $out = array('retried' => 0, 'recovered' => 0, 'still_failed' => array(),
+                 'migrated_total' => isset($prev['migrated']) ? (int) $prev['migrated'] : 0,
                  'residual_plaintext' => null, 'done' => false);
     if (!$failed) {
         $out['residual_plaintext'] = function_exists('wc_get_orders')
@@ -349,6 +362,9 @@ function lyf_migrate_retry_failed() {
     $out['residual_plaintext'] = lyf_plaintext_residual_exists();
     $out['done'] = (empty($out['still_failed']) && $out['residual_plaintext'] === false);
     $prev['failed_ids'] = $out['still_failed']; $prev['time'] = time();
+    $prev['migrated'] = (isset($prev['migrated']) ? (int) $prev['migrated'] : 0)
+        + $out['recovered'];
+    $out['migrated_total'] = $prev['migrated'];
     $prev['residual_plaintext'] = $out['residual_plaintext'];
     $prev['done'] = $out['done'];
     update_option('lyf_pccc_migration_progress', $prev, false);
