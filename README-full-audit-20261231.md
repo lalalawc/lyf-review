@@ -1,22 +1,37 @@
-# 全仓自查报告 2026-12-31（基准 f7602348）
+# 全仓自查报告 2026-12-31（更新至基准 2bfd2b36 + 本轮整改）
 
 查了全部 18 个文件（6 PHP 根目录、2 Shopify py、6 wp、3 README、.gitattributes）。
+旧结论已同步：lyf-pccc-confirm.php / lyf-notice.php 源码已入审查包；
+加密已集成经典结账与 Store API，加密失败拒绝 KR 下单，无 mask-only 兜底；
+staging 测试站已备份删除，不再有 staging 同步问题。
 
-## 发现并已改（4 项）
-1. 旧版 lyf-pccc-confirm-20261227.php 含 GET 即确认+明文写入+与新版重复函数 lyf_pccc_send_confirm/lyf_pccc_status_text，同载致命错误。已加 DEPRECATED 守卫 return，禁止部署。
-2. DDP 无条件宣称（notice/shopify-apply/wp-ddp 三处）与超150美元买家承担冲突。已改中性口径：150以下无额外关税、超过可能买家承担，不再宣称 DDP 税费全包。货代书面确认后可恢复。
-3. 网关白名单缺真实 PayPal ID ppcp-gateway/ppcp-card-button-gateway，KR/JP/US 会把唯一可用网关过滤掉。已补入三区。
-4. 全仓 grep 复核：新版无明文 update_meta_data 写入、无 $wpdb 直查、无硬编码密钥、$_GET/$_POST 均 sanitize+unslash、后台输出掩码。
+## 代码项已闭环（源码层）
+- PCCC AES-256-GCM 加密存储、后台/邮件掩码、非 KR 不存敏感字段。
+- Store API 单一入口；经典与 Store API 均检查加密返回值，失败拦截。
+- OTP 加密、15 分钟过期、确认成功即时清除、分页清理+独立续跑 hook。
+- 历史明文迁移：有界升序批次、失败停推进不越游标、done 须无失败
+  +残留扫描通过、migrated/otp_purged 为累计统计、失败重试不误清除。
+- 确认 token：POST 确认、GET 只显表单、hash 存储、过期 fail-closed、
+  owner fencing 锁、no-referrer+禁缓存。URL token 暴露与锁/保存非原子
+  为已知加固项（见下）。
+- 旧版 lyf-pccc-confirm-20261227.php 已加 DEPRECATED 守卫 return，禁止部署。
+- DDP 文案三处改中性口径（含 $150 适用条件），不再宣称税费全包。
+- 网关白名单含真实 PayPal ID ppcp-gateway / ppcp-card-button-gateway。
+- PCCC 续期文案按到期日区分新旧号，含变更/重发重算。
+- 订单清理覆盖 processing/on-hold/pending 等状态。
+- WP 商品描述链接为 WP 路径；wp-sync/wp-ddp 失败非零退出码。
+- Shopify 脚本：分页、备份写入后重读验证、mutation 返回 body 与
+  目标正文比对、已有页面默认跳过、覆盖须双参数确认、失败退出码 1。
+- 全仓 grep：新版无明文 update_meta_data 写入、无 $wpdb/eval/硬编码
+  密钥、输入 sanitize+unslash、重复函数仅旧版守卫文件。
 
-## 查过无问题
-加密 AES-256-GCM+返回值拦截、Store API 单入口、token 原子锁 owner fencing、OTP 分页补跑、价格三语固定价防混币种、sale_price 清空无划线价、HPOS 订单列双钩子、Polylang 严格语言判断。
-
-## 剩余不能代码改（5 项）
-1. 三语库存共享：架构问题，需中央库存方案+并发测试，开卖前做。
-2. UseePay/KOMOJU 网关真实 ID：通道未开通，开通后核对替换占位 ID。
-3. DDP 真实履约：等货代书面确认。
-4. 韩文分类 404：需正式站现场查 term/slug/rewrite，仓库无路由代码。
-5. 系统 Cron 准时清理：部署时 VM crontab 触发，仓库已分页补跑兜底。
-Shopify 韩文一致性：核心文案已同源 DDP/PCCC 块，逐款 diff 待正式图定稿后做。
+## 剩余仅代码外阻断（不能靠改仓库证明）
+1. 三语库存共享：中央库存方案+并发下单测试，开卖前做。
+2. UseePay/KOMOJU 真实网关 ID：通道开通、插件启用后核对+支付测试。
+3. DDP 真实履约：等货代书面确认+清关税费责任验证。
+4. 系统 Cron：VM crontab 定时触发+告警+执行日志，部署时配置验证。
+5. 韩文分类 404：正式站查 term/slug/Polylang/rewrite。
+6. Shopify 线上页面/商品韩文逐项核对；HPOS 与传统存储清理实测。
+7. Token URL 暴露与锁原子性：后续加固（短期兑换/DB 原子消费）。
 
 未部署正式站。部署前 VM php -l + 真实测试订单验数据库无明文。
