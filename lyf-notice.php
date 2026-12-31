@@ -1,6 +1,6 @@
 <?php
 add_action('wp_body_open',function(){
-if(function_exists('pll_current_language') && pll_current_language('slug')<>'ko')return;
+if(!function_exists('pll_current_language') || pll_current_language('slug')!=='ko')return;
 echo '<div class="lyf-notice" style="background:#111;color:#fff;'
 .'text-align:center;padding:9px 12px;font-size:14px">';
 echo '✓ DDP 관세·부가세 포함 · $150 이하 별도 관세 없음 · ';
