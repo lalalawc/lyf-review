@@ -64,3 +64,11 @@ staging 测试站已备份删除，不再有 staging 同步问题。
 - 锁边界不变：仍为应用层租约锁，非数据库事务级严格原子，如实记录不虚报。
 - 未改 AES/OTP 清理逻辑/迁移统计/Shopify/网关；未部署正式站。
 - 未验证如实标记：本机无 php，php -l 待 VM；HPOS 开/关、DB 失败恢复、补偿重发、最终确认保存失败、并发 POST、GET 预取均未实测，无 CI 记录，属正式站验收。
+
+## 2026-12-31 第20轮 sent-at 持久化边界（基准 8d7270a）
+- 问题：邮件已发送但 sent-at 保存及重试均失败时，函数返回 false 且数据库无发送标记；后续重复 Hook（checkout/Store API/thankyou）只看 sent-at 守卫，会重新生成 token 覆盖 hash，使买家已收到的链接失效。
+- 修复：lyf_pccc_send_confirm 在 sent-at 守卫后增加存活 hash 守卫——`_pccc_confirm_token_hash` 存在且 `_pccc_confirm_expires` 未过期时直接 return false，不重新生成、不覆盖。hash 在 wp_mail 前已落库，无 sent-at 的存活 hash 视为可能已发送，宁可不重发也不杀已发链接。
+- 不受影响路径：hash 不存在或已过期（过期含 expires 缺失，与确认流程 !$exp 判过期口径一致）仍可生成新 token；补偿恢复重发先 delete hash+sent-at 并保存成功才调用 send_confirm，守卫不阻断显式重发。全仓 token 生成点仅 send_confirm 一处。
+- 锁边界不变：应用层租约锁，非数据库事务级严格原子，如实记录不虚报。
+- 未改 AES/OTP 清理逻辑/迁移统计/Shopify/网关；未部署正式站。
+- 未验证如实标记：本机无 php，php -l 待 VM；sent-at 持久化失败注入、重复 Hook、HPOS 开/关、并发 POST、GET 预取均未实测，无 CI 记录，属正式站验收。
