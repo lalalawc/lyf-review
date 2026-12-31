@@ -4,7 +4,7 @@
  * Description: PCCC AES-256-GCM encrypted storage, masked admin display,
  *              customs OTP immediate purge + 15-minute expiry,
  *              plaintext migration with decrypt verification.
- * Version: 0.1.0-20261231
+ * Version: 0.2.0-20261231-v2 (P0-1 Store API plaintext keys, P0-2 migration auto-mount)
  *
  * Deploy prerequisites (formal site, after tan approval + backup):
  *   define('LYF_PCCC_KEY', '<base64 of 32 random bytes>'); // wp-config.php only, never in Git/DB
@@ -74,11 +74,59 @@ function lyf_pccc_mask($pccc) {
 /* ---------- storage: never persist plaintext ---------- */
 
 /**
+ * P0-1 (2026-12-31 v2): WooCommerce additional checkout fields persist the
+ * raw Store API value as PLAINTEXT order meta _wc_billing/lyf/pccc and
+ * _wc_shipping/lyf/pccc (address fields may also land in customer meta).
+ * Every plaintext PCCC key, on the order and on the customer, is listed
+ * here once; migration, residual scan, cleanup and the Store API handler
+ * all purge exactly these keys so encrypted storage is not bypassed.
+ */
+function lyf_pccc_plaintext_order_meta_keys() {
+    return array('_billing_pccc', '_wc_billing/lyf/pccc', '_wc_shipping/lyf/pccc');
+}
+function lyf_pccc_plaintext_customer_meta_keys() {
+    return array('_billing_pccc', 'billing_pccc',
+                 '_wc_billing/lyf/pccc', '_wc_shipping/lyf/pccc',
+                 'billing_lyf/pccc', 'shipping_lyf/pccc');
+}
+/** Delete plaintext PCCC from the order object (caller saves) and, when the
+ *  order has a registered customer, from that customer's meta immediately. */
+function lyf_purge_plaintext_pccc_meta($order) {
+    if (!($order instanceof WC_Order)) {
+        return;
+    }
+    foreach (lyf_pccc_plaintext_order_meta_keys() as $k) {
+        $order->delete_meta_data($k);
+    }
+    $customer_id = (int) $order->get_customer_id();
+    if ($customer_id > 0) {
+        foreach (lyf_pccc_plaintext_customer_meta_keys() as $k) {
+            delete_user_meta($customer_id, $k);
+        }
+    }
+}
+
+/** Purge plaintext PCCC from ALL customer meta (migration/cleanup backstop).
+ *  Store API address-field keys are always purged; legacy billing_pccc
+ *  usermeta is purged unless explicitly allowed by constant. */
+function lyf_purge_all_customer_plaintext_pccc_meta() {
+    $keys = array('_wc_billing/lyf/pccc', '_wc_shipping/lyf/pccc',
+                  'billing_lyf/pccc', 'shipping_lyf/pccc');
+    if (!defined('LYF_ALLOW_SAVE_PCCC_TO_USERMETA') || !LYF_ALLOW_SAVE_PCCC_TO_USERMETA) {
+        $keys[] = '_billing_pccc';
+        $keys[] = 'billing_pccc';
+    }
+    foreach ($keys as $k) {
+        delete_metadata('user', 0, $k, '', true);
+    }
+}
+
+/**
  * Store PCCC encrypted in _billing_pccc_enc; always delete plaintext meta.
  * Returns true when encrypted value was stored.
  */
 function lyf_store_pccc_encrypted($order, $pccc) {
-    $order->delete_meta_data('_billing_pccc');
+    lyf_purge_plaintext_pccc_meta($order);
     $enc = lyf_pccc_encrypt($pccc);
     if ($enc === null) {
         $order->delete_meta_data('_billing_pccc_enc');
@@ -229,14 +277,51 @@ add_action('woocommerce_admin_order_data_after_billing_address', function ($orde
    On any failure the original plaintext is left untouched and reported. */
 function lyf_plaintext_residual_exists() {
     // Bounded residual scan: existence only, never load all IDs.
+    // Covers legacy _billing_pccc, Store API _wc_billing/_wc_shipping
+    // lyf/pccc plaintext, plaintext OTP, and customer (usermeta) copies.
+    if (!function_exists('wc_get_orders')) {
+        return true; // cannot verify: treat as residual (fail-closed)
+    }
+    $meta_query = array('relation' => 'OR');
+    foreach (array_merge(lyf_pccc_plaintext_order_meta_keys(),
+                         array('_billing_customs_auth')) as $k) {
+        $meta_query[] = array('key' => $k, 'compare' => 'EXISTS');
+    }
     $ids = wc_get_orders(array(
         'type' => 'shop_order', 'limit' => 1, 'return' => 'ids',
         'orderby' => 'ID', 'order' => 'ASC',
-        'meta_query' => array('relation' => 'OR',
-            array('key' => '_billing_pccc', 'compare' => 'EXISTS'),
-            array('key' => '_billing_customs_auth', 'compare' => 'EXISTS')),
+        'meta_query' => $meta_query,
     ));
-    return !empty($ids);
+    if (!empty($ids)) {
+        return true;
+    }
+    global $wpdb;
+    if (isset($wpdb) && $wpdb) {
+        $keys = lyf_pccc_plaintext_customer_meta_keys();
+        if (defined('LYF_ALLOW_SAVE_PCCC_TO_USERMETA') && LYF_ALLOW_SAVE_PCCC_TO_USERMETA) {
+            $keys = array_values(array_diff($keys, array('_billing_pccc', 'billing_pccc')));
+        }
+        $placeholders = implode(',', array_fill(0, count($keys), '%s'));
+        // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- placeholders only, values prepared.
+        $found = $wpdb->get_var($wpdb->prepare(
+            "SELECT umeta_id FROM {$wpdb->usermeta} WHERE meta_key IN ($placeholders) LIMIT 1",
+            $keys));
+        if ($found) {
+            return true;
+        }
+    }
+    return false;
+}
+/** All distinct non-empty plaintext PCCC values on an order (any key). */
+function lyf_order_plaintext_pccc_values($order) {
+    $values = array();
+    foreach (lyf_pccc_plaintext_order_meta_keys() as $k) {
+        $v = trim((string) $order->get_meta($k));
+        if ($v !== '') {
+            $values[$v] = true;
+        }
+    }
+    return array_keys($values);
 }
 function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
     // Bounded stable scan: processed orders lose plaintext meta and leave
@@ -256,13 +341,17 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
         $result['recovered_total'] = isset($prev0['recovered']) ? (int) $prev0['recovered'] : 0;
         return $result;
     }
+    lyf_purge_all_customer_plaintext_pccc_meta();
     $limit = max(1, min(500, (int) $limit));
+    $batch_meta_query = array('relation' => 'OR');
+    foreach (array_merge(lyf_pccc_plaintext_order_meta_keys(),
+                         array('_billing_customs_auth')) as $k) {
+        $batch_meta_query[] = array('key' => $k, 'compare' => 'EXISTS');
+    }
     $batch = wc_get_orders(array(
         'type' => 'shop_order', 'limit' => $limit, 'return' => 'ids',
         'orderby' => 'ID', 'order' => 'ASC',
-        'meta_query' => array('relation' => 'OR',
-            array('key' => '_billing_pccc', 'compare' => 'EXISTS'),
-            array('key' => '_billing_customs_auth', 'compare' => 'EXISTS')),
+        'meta_query' => $batch_meta_query,
     ));
     $batch = array_map('intval', (array) $batch);
     sort($batch, SORT_NUMERIC);
@@ -278,18 +367,27 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
             $result['failed']++; $result['failed_ids'][] = $oid; break;
         }
         $result['scanned']++;
-        $plain_pccc = (string) $order->get_meta('_billing_pccc');
+        $plain_values = lyf_order_plaintext_pccc_values($order);
+        if (count($plain_values) > 1) {
+            // Conflicting plaintext copies: never guess, never delete.
+            $result['failed']++; $result['failed_ids'][] = $oid;
+            break;
+        }
+        $plain_pccc = $plain_values ? $plain_values[0] : '';
         if ($plain_pccc !== '') {
             $enc = lyf_pccc_encrypt($plain_pccc);
             if ($enc !== null && lyf_pccc_decrypt($enc) === $plain_pccc) {
                 $order->update_meta_data('_billing_pccc_enc', $enc);
                 $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($plain_pccc));
-                $order->delete_meta_data('_billing_pccc');
+                lyf_purge_plaintext_pccc_meta($order);
                 $result['migrated']++;
             } else {
                 $result['failed']++; $result['failed_ids'][] = $oid;
-                $order->save_meta_data(); break;
+                break;
             }
+        } else {
+            // Only empty plaintext keys / OTP: still purge customer copies.
+            lyf_purge_plaintext_pccc_meta($order);
         }
         if ((string) $order->get_meta('_billing_customs_auth') !== '') {
             $order->delete_meta_data('_billing_customs_auth');
@@ -335,26 +433,31 @@ function lyf_migrate_retry_failed() {
                  'migrated_total' => isset($prev['migrated']) ? (int) $prev['migrated'] : 0,
                  'residual_plaintext' => null, 'done' => false);
     if (!$failed) {
+        lyf_purge_all_customer_plaintext_pccc_meta();
         $out['residual_plaintext'] = function_exists('wc_get_orders')
             ? lyf_plaintext_residual_exists() : null;
         $out['done'] = ($out['residual_plaintext'] === false);
         return $out;
     }
     if (lyf_pccc_key() === null) { $out['still_failed'] = $failed; return $out; }
+    lyf_purge_all_customer_plaintext_pccc_meta();
     foreach ($failed as $oid) {
         $order = wc_get_order($oid);
         if (!($order instanceof WC_Order)) { $out['still_failed'][] = $oid; continue; }
         $out['retried']++;
-        $plain = (string) $order->get_meta('_billing_pccc');
-        $ok = true;
-        if ($plain !== '') {
+        $plain_values = lyf_order_plaintext_pccc_values($order);
+        $plain = count($plain_values) === 1 ? $plain_values[0] : '';
+        $ok = count($plain_values) <= 1;
+        if ($ok && $plain !== '') {
             $enc = lyf_pccc_encrypt($plain);
             if ($enc !== null && lyf_pccc_decrypt($enc) === $plain) {
                 $order->update_meta_data('_billing_pccc_enc', $enc);
                 $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($plain));
-                $order->delete_meta_data('_billing_pccc');
+                lyf_purge_plaintext_pccc_meta($order);
                 $out['pccc_migrated']++;
             } else { $ok = false; }
+        } elseif ($ok) {
+            lyf_purge_plaintext_pccc_meta($order);
         }
         if ($ok && (string) $order->get_meta('_billing_customs_auth') !== '') {
             $order->delete_meta_data('_billing_customs_auth');
@@ -364,7 +467,7 @@ function lyf_migrate_retry_failed() {
         // Clear only after re-reading: no plaintext of either kind remains.
         $check = wc_get_order($oid);
         if ($ok && $check instanceof WC_Order
-            && (string) $check->get_meta('_billing_pccc') === ''
+            && empty(lyf_order_plaintext_pccc_values($check))
             && (string) $check->get_meta('_billing_customs_auth') === '') {
             $out['recovered']++;
         } else { $out['still_failed'][] = $oid; }
@@ -386,4 +489,150 @@ function lyf_migrate_retry_failed() {
     $prev['done'] = $out['done'];
     update_option('lyf_pccc_migration_progress', $prev, false);
     return $out;
+}
+
+/* ---------- P0-2 (2026-12-31 v2): migration auto-mount ----------
+   Previously lyf_migrate_plaintext_customs_meta() had no caller, so
+   deploying never cleared historical plaintext. Now:
+   - init/admin_init schedule a one-off cron run whenever progress is
+     not done (covers deploy day without anyone opening wp-admin);
+   - the cron runner migrates in batches of 100, continues itself
+     every 5 minutes while progress is made, retries failed IDs, and
+     on failure / missing key records an alert option + error_log and
+     retries hourly instead of silently stopping;
+   - a daily residual scan re-arms migration if plaintext reappears
+     after done (e.g. a Store API order from an old cached checkout);
+   - wp-admin shows a persistent error notice while residual
+     plaintext or failed IDs exist (manage_woocommerce only);
+   - WP-CLI: wp lyf-pccc migrate|status for manual VM verification. */
+function lyf_pccc_migration_is_done() {
+    $progress = get_option('lyf_pccc_migration_progress', array());
+    return !empty($progress['done'])
+        && empty($progress['failed_ids'])
+        && isset($progress['residual_plaintext'])
+        && $progress['residual_plaintext'] === false;
+}
+function lyf_pccc_schedule_migration($delay = 60) {
+    if (!wp_next_scheduled('lyf_pccc_migration_cron')) {
+        wp_schedule_single_event(time() + max(0, (int) $delay), 'lyf_pccc_migration_cron');
+    }
+}
+function lyf_pccc_migration_cron_run() {
+    $progress = get_option('lyf_pccc_migration_progress', array());
+    $failed_ids = isset($progress['failed_ids']) ? (array) $progress['failed_ids'] : array();
+    if (!empty($failed_ids)) {
+        $out = lyf_migrate_retry_failed();
+        $done = !empty($out['done']);
+        $still_failed = isset($out['still_failed']) ? (array) $out['still_failed'] : array();
+        if ($done) {
+            delete_option('lyf_pccc_migration_alert');
+            return;
+        }
+        update_option('lyf_pccc_migration_alert', array(
+            'time' => time(), 'reason' => 'retry_failed',
+            'failed_ids' => $still_failed,
+            'residual_plaintext' => isset($out['residual_plaintext']) ? $out['residual_plaintext'] : null), false);
+        error_log('LYF PCCC migration: retry left failed order IDs '
+            . implode(',', array_map('intval', $still_failed)));
+        lyf_pccc_schedule_migration(HOUR_IN_SECONDS);
+        return;
+    }
+    $result = lyf_migrate_plaintext_customs_meta(100);
+    if (!empty($result['done'])) {
+        delete_option('lyf_pccc_migration_alert');
+        return;
+    }
+    if ((int) $result['failed'] < 0) {
+        update_option('lyf_pccc_migration_alert', array(
+            'time' => time(), 'reason' => 'key_missing_or_woocommerce_unavailable',
+            'failed_ids' => array(), 'residual_plaintext' => null), false);
+        error_log('LYF PCCC migration: refused to run (LYF_PCCC_KEY missing/invalid or WooCommerce unavailable); plaintext left untouched.');
+        lyf_pccc_schedule_migration(HOUR_IN_SECONDS);
+        return;
+    }
+    if ((int) $result['failed'] > 0) {
+        update_option('lyf_pccc_migration_alert', array(
+            'time' => time(), 'reason' => 'migration_failed',
+            'failed_ids' => isset($result['failed_ids']) ? (array) $result['failed_ids'] : array(),
+            'residual_plaintext' => isset($result['residual_plaintext']) ? $result['residual_plaintext'] : null), false);
+        error_log('LYF PCCC migration: failed order IDs '
+            . implode(',', array_map('intval', (array) $result['failed_ids'])));
+        lyf_pccc_schedule_migration(HOUR_IN_SECONDS);
+        return;
+    }
+    // Clean batch but residual remains (more than one batch, or customer
+    // meta only): keep going. Customer-only residual is purged by the
+    // daily cleanup in lyf-store-custom; re-check in an hour then.
+    if ((int) $result['scanned'] > 0) {
+        lyf_pccc_schedule_migration(300);
+    } else {
+        update_option('lyf_pccc_migration_alert', array(
+            'time' => time(), 'reason' => 'residual_without_order_batch',
+            'failed_ids' => array(), 'residual_plaintext' => true), false);
+        error_log('LYF PCCC migration: residual plaintext exists outside order batch (customer meta?); will re-check hourly.');
+        lyf_pccc_schedule_migration(HOUR_IN_SECONDS);
+    }
+}
+add_action('lyf_pccc_migration_cron', 'lyf_pccc_migration_cron_run');
+add_action('init', function () {
+    if (!lyf_pccc_migration_is_done()) {
+        lyf_pccc_schedule_migration(60);
+    }
+    if (!wp_next_scheduled('lyf_pccc_residual_scan')) {
+        wp_schedule_event(time() + HOUR_IN_SECONDS, 'daily', 'lyf_pccc_residual_scan');
+    }
+});
+add_action('admin_init', function () {
+    if (!lyf_pccc_migration_is_done()) {
+        lyf_pccc_schedule_migration(0);
+    }
+});
+add_action('lyf_pccc_residual_scan', function () {
+    if (lyf_plaintext_residual_exists()) {
+        $progress = get_option('lyf_pccc_migration_progress', array());
+        $progress['done'] = false;
+        $progress['residual_plaintext'] = true;
+        update_option('lyf_pccc_migration_progress', $progress, false);
+        update_option('lyf_pccc_migration_alert', array(
+            'time' => time(), 'reason' => 'residual_scan_found_plaintext',
+            'failed_ids' => isset($progress['failed_ids']) ? (array) $progress['failed_ids'] : array(),
+            'residual_plaintext' => true), false);
+        error_log('LYF PCCC residual scan: plaintext PCCC/OTP meta found; migration re-armed.');
+        lyf_pccc_schedule_migration(60);
+    } elseif (lyf_pccc_migration_is_done()) {
+        delete_option('lyf_pccc_migration_alert');
+    }
+});
+add_action('admin_notices', function () {
+    if (!current_user_can('manage_woocommerce')) {
+        return;
+    }
+    $alert = get_option('lyf_pccc_migration_alert', array());
+    if (empty($alert) && lyf_pccc_migration_is_done()) {
+        return;
+    }
+    if (empty($alert)) {
+        return; // first run still pending; cron will report if it fails
+    }
+    $failed = isset($alert['failed_ids']) ? array_map('intval', (array) $alert['failed_ids']) : array();
+    echo '<div class="notice notice-error"><p><strong>LYF PCCC:</strong> '
+        . esc_html('Plaintext PCCC migration is not complete (reason: '
+            . (isset($alert['reason']) ? (string) $alert['reason'] : 'unknown')
+            . ($failed ? '; failed order IDs: ' . implode(',', $failed) : '')
+            . '). Historical plaintext may still exist. Check LYF_PCCC_KEY, then run: wp lyf-pccc migrate')
+        . '</p></div>';
+});
+if (defined('WP_CLI') && WP_CLI) {
+    WP_CLI::add_command('lyf-pccc', function ($args) {
+        $sub = isset($args[0]) ? $args[0] : 'status';
+        if ($sub === 'migrate') {
+            lyf_pccc_migration_cron_run();
+            WP_CLI::log(wp_json_encode(get_option('lyf_pccc_migration_progress', array())));
+            WP_CLI::log('residual_plaintext=' . (lyf_plaintext_residual_exists() ? 'yes' : 'no'));
+            return;
+        }
+        WP_CLI::log(wp_json_encode(get_option('lyf_pccc_migration_progress', array())));
+        WP_CLI::log(wp_json_encode(get_option('lyf_pccc_migration_alert', array())));
+        WP_CLI::log('residual_plaintext=' . (lyf_plaintext_residual_exists() ? 'yes' : 'no'));
+    });
 }
