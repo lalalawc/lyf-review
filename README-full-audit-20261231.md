@@ -1,11 +1,11 @@
 # 全仓自查报告 2026-12-31（基准 f7602348）
 
-查了全部 17 个文件（6 PHP 根目录、2 Shopify py、6 wp、2 README、.gitattributes）。
+查了全部 18 个文件（6 PHP 根目录、2 Shopify py、6 wp、3 README、.gitattributes）。
 
 ## 发现并已改（4 项）
 1. 旧版 lyf-pccc-confirm-20261227.php 含 GET 即确认+明文写入+与新版重复函数 lyf_pccc_send_confirm/lyf_pccc_status_text，同载致命错误。已加 DEPRECATED 守卫 return，禁止部署。
 2. DDP 无条件宣称（notice/shopify-apply/wp-ddp 三处）与超150美元买家承担冲突。已改中性口径：150以下无额外关税、超过可能买家承担，不再宣称 DDP 税费全包。货代书面确认后可恢复。
-3. 网关白名单缺真实 PayPal ID ppcp-gateway/card-button，KR/JP/US 会把唯一可用网关过滤掉。已补入三区。
+3. 网关白名单缺真实 PayPal ID ppcp-gateway/ppcp-card-button-gateway，KR/JP/US 会把唯一可用网关过滤掉。已补入三区。
 4. 全仓 grep 复核：新版无明文 update_meta_data 写入、无 $wpdb 直查、无硬编码密钥、$_GET/$_POST 均 sanitize+unslash、后台输出掩码。
 
 ## 查过无问题
