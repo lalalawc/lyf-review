@@ -1,0 +1,228 @@
+<?php
+/**
+ * Plugin Name: LYF PCCC Crypto (P0 fix, GPT round 5)
+ * Description: PCCC AES-256-GCM encrypted storage, masked admin display,
+ *              customs OTP immediate purge + 15-minute expiry,
+ *              plaintext migration with decrypt verification.
+ * Version: 0.1.0-20261231
+ *
+ * Deploy prerequisites (formal site, after tan approval + backup):
+ *   define('LYF_PCCC_KEY', '<base64 of 32 random bytes>'); // wp-config.php only, never in Git/DB
+ * If LYF_PCCC_KEY is missing/invalid, plaintext is NEVER stored:
+ * only a mask + key-missing flag are kept and an order note is added.
+ */
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+if (!defined('LYF_CUSTOMS_AUTH_TTL_SECONDS')) {
+    define('LYF_CUSTOMS_AUTH_TTL_SECONDS', 15 * 60);
+}
+
+/* ---------- crypto helpers ---------- */
+
+function lyf_pccc_key() {
+    if (!defined('LYF_PCCC_KEY') || !is_string(LYF_PCCC_KEY) || LYF_PCCC_KEY === '') {
+        return null;
+    }
+    $raw = base64_decode(LYF_PCCC_KEY, true);
+    if ($raw === false || strlen($raw) !== 32) {
+        return null;
+    }
+    return $raw;
+}
+
+/** Returns 'v1:<base64 iv|tag|ciphertext>' or null when no valid key. */
+function lyf_pccc_encrypt($plaintext) {
+    $key = lyf_pccc_key();
+    if ($key === null || !function_exists('openssl_encrypt')) {
+        return null;
+    }
+    $iv = random_bytes(12);
+    $tag = '';
+    $cipher = openssl_encrypt((string) $plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, '', 16);
+    if ($cipher === false) {
+        return null;
+    }
+    return 'v1:' . base64_encode($iv . $tag . $cipher);
+}
+
+function lyf_pccc_decrypt($stored) {
+    $key = lyf_pccc_key();
+    if ($key === null || !is_string($stored) || strpos($stored, 'v1:') !== 0) {
+        return null;
+    }
+    $blob = base64_decode(substr($stored, 3), true);
+    if ($blob === false || strlen($blob) < 29) {
+        return null;
+    }
+    $iv = substr($blob, 0, 12);
+    $tag = substr($blob, 12, 16);
+    $cipher = substr($blob, 28);
+    $plain = openssl_decrypt($cipher, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+    return $plain === false ? null : $plain;
+}
+
+function lyf_pccc_mask($pccc) {
+    $pccc = (string) $pccc;
+    if (strlen($pccc) < 5) {
+        return '*****';
+    }
+    return substr($pccc, 0, 2) . str_repeat('*', strlen($pccc) - 4) . substr($pccc, -2);
+}
+
+/* ---------- storage: never persist plaintext ---------- */
+
+/**
+ * Store PCCC encrypted in _billing_pccc_enc; always delete plaintext meta.
+ * Returns true when encrypted value was stored.
+ */
+function lyf_store_pccc_encrypted($order, $pccc) {
+    $order->delete_meta_data('_billing_pccc');
+    $enc = lyf_pccc_encrypt($pccc);
+    if ($enc === null) {
+        $order->delete_meta_data('_billing_pccc_enc');
+        $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($pccc));
+        $order->update_meta_data('_lyf_pccc_key_missing', 'yes');
+        $order->add_order_note('LYF: LYF_PCCC_KEY missing/invalid, PCCC plaintext NOT stored (mask only).');
+        return false;
+    }
+    $order->update_meta_data('_billing_pccc_enc', $enc);
+    $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($pccc));
+    $order->delete_meta_data('_lyf_pccc_key_missing');
+    return true;
+}
+
+function lyf_get_pccc_decrypted($order) {
+    return lyf_pccc_decrypt((string) $order->get_meta('_billing_pccc_enc'));
+}
+
+/** OTP: encrypted + expiry timestamp; plaintext meta always deleted. */
+function lyf_store_customs_auth_encrypted($order, $auth) {
+    $order->delete_meta_data('_billing_customs_auth');
+    $enc = lyf_pccc_encrypt($auth);
+    if ($enc === null) {
+        $order->delete_meta_data('_billing_customs_auth_enc');
+        $order->delete_meta_data('_billing_customs_auth_expires');
+        $order->add_order_note('LYF: LYF_PCCC_KEY missing/invalid, customs OTP NOT stored.');
+        return false;
+    }
+    $order->update_meta_data('_billing_customs_auth_enc', $enc);
+    $order->update_meta_data('_billing_customs_auth_expires', time() + LYF_CUSTOMS_AUTH_TTL_SECONDS);
+    return true;
+}
+
+/** Immediate purge: call after successful customs confirmation / consumption. */
+function lyf_purge_customs_auth($order) {
+    $order->delete_meta_data('_billing_customs_auth');
+    $order->delete_meta_data('_billing_customs_auth_enc');
+    $order->delete_meta_data('_billing_customs_auth_expires');
+    $order->save_meta_data();
+}
+
+/* Purge OTP the moment PCCC confirmation succeeds (existing confirm flow
+   sets pccc_confirmed=yes; hook both meta update and order status change). */
+add_action('woocommerce_order_object_updated_props', function ($order) {
+    if ($order instanceof WC_Order && $order->get_meta('pccc_confirmed') === 'yes') {
+        if ((string) $order->get_meta('_billing_customs_auth_enc') !== ''
+            || (string) $order->get_meta('_billing_customs_auth') !== '') {
+            lyf_purge_customs_auth($order);
+        }
+    }
+});
+
+/* 15-minute expiry sweep (5-minute cron). */
+add_filter('cron_schedules', function ($schedules) {
+    $schedules['lyf_five_minutes'] = array('interval' => 300, 'display' => 'Every 5 minutes (LYF)');
+    return $schedules;
+});
+add_action('init', function () {
+    if (!wp_next_scheduled('lyf_purge_expired_customs_auth')) {
+        wp_schedule_event(time() + 300, 'lyf_five_minutes', 'lyf_purge_expired_customs_auth');
+    }
+});
+add_action('lyf_purge_expired_customs_auth', function () {
+    if (!function_exists('wc_get_orders')) {
+        return;
+    }
+    $orders = wc_get_orders(array(
+        'type' => 'shop_order',
+        'limit' => 200,
+        'meta_query' => array(array(
+            'key' => '_billing_customs_auth_expires',
+            'value' => time(),
+            'compare' => '<=',
+            'type' => 'NUMERIC',
+        )),
+    ));
+    foreach ($orders as $order) {
+        if ($order instanceof WC_Order) {
+            lyf_purge_customs_auth($order);
+        }
+    }
+});
+
+/* ---------- admin display: mask only, never full PCCC/OTP ---------- */
+add_action('woocommerce_admin_order_data_after_billing_address', function ($order) {
+    if (!($order instanceof WC_Order) || !current_user_can('manage_woocommerce')) {
+        return;
+    }
+    $mask = (string) $order->get_meta('_billing_pccc_mask');
+    if ($mask === '' && (string) $order->get_meta('_billing_pccc_enc') !== '') {
+        $plain = lyf_get_pccc_decrypted($order);
+        $mask = $plain !== null ? lyf_pccc_mask($plain) : '(encrypted, key unavailable)';
+    }
+    if ($mask !== '') {
+        echo '<p><strong>PCCC:</strong> ' . esc_html($mask) . '</p>';
+    }
+    if ((string) $order->get_meta('_billing_customs_auth_enc') !== '') {
+        $expires = (int) $order->get_meta('_billing_customs_auth_expires');
+        echo '<p><strong>Customs OTP:</strong> stored (encrypted), expires '
+            . esc_html($expires ? gmdate('Y-m-d H:i:s', $expires) . ' UTC' : 'unknown') . '</p>';
+    }
+}, 20);
+
+/* ---------- historical plaintext migration ----------
+   Encrypt -> decrypt-verify round-trip -> only then delete plaintext.
+   On any failure the original plaintext is left untouched and reported. */
+function lyf_migrate_plaintext_customs_meta($limit = 100) {
+    $result = array('scanned' => 0, 'migrated' => 0, 'failed' => 0, 'otp_purged' => 0);
+    if (!function_exists('wc_get_orders') || lyf_pccc_key() === null) {
+        $result['failed'] = -1; // no key: refuse to migrate
+        return $result;
+    }
+    $orders = wc_get_orders(array(
+        'type' => 'shop_order',
+        'limit' => max(1, (int) $limit),
+        'meta_query' => array(
+            'relation' => 'OR',
+            array('key' => '_billing_pccc', 'compare' => 'EXISTS'),
+            array('key' => '_billing_customs_auth', 'compare' => 'EXISTS'),
+        ),
+    ));
+    foreach ($orders as $order) {
+        if (!($order instanceof WC_Order)) {
+            continue;
+        }
+        $result['scanned']++;
+        $plain_pccc = (string) $order->get_meta('_billing_pccc');
+        if ($plain_pccc !== '') {
+            $enc = lyf_pccc_encrypt($plain_pccc);
+            if ($enc !== null && lyf_pccc_decrypt($enc) === $plain_pccc) {
+                $order->update_meta_data('_billing_pccc_enc', $enc);
+                $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($plain_pccc));
+                $order->delete_meta_data('_billing_pccc');
+                $result['migrated']++;
+            } else {
+                $result['failed']++; // plaintext preserved
+            }
+        }
+        if ((string) $order->get_meta('_billing_customs_auth') !== '') {
+            // Historical OTPs are stale by definition: purge, do not migrate.
+            $order->delete_meta_data('_billing_customs_auth');
+            $result['otp_purged']++;
+        }
+        $order->save_meta_data();
+    }
+    return $result;
+}
