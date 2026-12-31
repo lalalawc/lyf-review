@@ -2,7 +2,7 @@
 /**
  * Plugin Name: LYF Fix (language bar + announcement + hero + brand styling)
  * Description: KR/JP/EN language switcher, announcement bar (synced with lyf_free_shipping_thresholds), front-page hero, and accessible brand CSS.
- * Version: 0.2.0-20261227
+ * Version: 0.3.0-20261231-v2 (size Array, dry-cloth care, banner dispatch, DDP dedup/neutral)
  * Author: Zhengzhou Mianyu Trading Co., Ltd.
  * Requires at least: 6.0
  * Requires PHP: 7.4
@@ -183,10 +183,12 @@ if (!function_exists('lyf_fix_render_topbar')) {
         $links = lyf_fix_get_lang_links();
         $thresholds = lyf_fix_get_thresholds();
 
+        /* Banner must carry BOTH segments (2026-12-31 v2): dispatch
+           1-2 business days + transit 5-12 business days, not transit only. */
         $bar = array(
-            'ko' => sprintf('%s원 이상 무료배송 · 만 14세 이상 성인용', lyf_fix_format_amount($thresholds['KRW'])),
-            'ja' => sprintf('%s円以上で送料無料 · 14歳以上対象', lyf_fix_format_amount($thresholds['JPY'])),
-            'en' => sprintf('Free shipping on orders $%s+ · Ages 14+', lyf_fix_format_amount($thresholds['USD'])),
+            'ko' => sprintf('주문 후 1–2영업일 이내 출고 · 배송 5–12영업일 · %s원 이상 무료배송 · 만 14세 이상 성인용', lyf_fix_format_amount($thresholds['KRW'])),
+            'ja' => sprintf('ご注文後1–2営業日以内に発送 · 配送5–12営業日 · %s円以上で送料無料 · 14歳以上対象', lyf_fix_format_amount($thresholds['JPY'])),
+            'en' => sprintf('Ships in 1–2 business days · Delivery 5–12 business days · Free shipping on orders $%s+ · Ages 14+', lyf_fix_format_amount($thresholds['USD'])),
         );
         $nav_labels = array(
             'ko' => '언어 선택',
@@ -526,9 +528,9 @@ if (!function_exists('lyf_fix_render_trust')) {
         $done = true;
         $lang = function_exists('lyf_fix_current_lang') ? lyf_fix_current_lang() : 'ko';
         $items = array(
-            'ko' => array('만 14세 이상', '식품이 아닙니다', '배송 5–12 영업일', '₩30,000 이상 무료배송'),
-            'ja' => array('14歳以上対象', '食品ではありません', '配送 5〜12営業日', '¥6,000以上送料無料'),
-            'en' => array('Ages 14+', 'Not food', 'Delivery 5–12 business days', 'Free shipping on orders $50+'),
+            'ko' => array('만 14세 이상', '식품이 아닙니다', '출고 1–2영업일 · 배송 5–12영업일', '₩30,000 이상 무료배송'),
+            'ja' => array('14歳以上対象', '食品ではありません', '発送1–2営業日 · 配送5–12営業日', '¥6,000以上送料無料'),
+            'en' => array('Ages 14+', 'Not food', 'Ships in 1–2 business days · Delivery 5–12 business days', 'Free shipping on orders $50+'),
         );
         $list = isset($items[$lang]) ? $items[$lang] : $items['ko'];
         echo '<section class="lyf-trust" aria-label="trust"><div class="lyf-trust__grid">';
@@ -724,18 +726,39 @@ add_action('woocommerce_after_single_product_summary', function () {
     if (!$product) return;
     $lang = function_exists('lyf_fix_current_lang') ? lyf_fix_current_lang() : 'ko';
     $shop = function_exists('lyf_fix_shop_url') ? lyf_fix_shop_url($lang) : home_url('/shop/');
+    /* get_dimensions(false) returns an ARRAY (length/width/height) in
+       WooCommerce; passing it to esc_html() printed the literal word
+       "Array". Format parts explicitly; empty parts are dropped and a
+       fully-empty size falls back to the "to be updated" text below. */
     $dim = method_exists($product, 'get_dimensions') ? $product->get_dimensions(false) : '';
+    $dim_parts = array();
+    if (is_array($dim)) {
+        foreach (array('length', 'width', 'height') as $dim_key) {
+            if (isset($dim[$dim_key]) && $dim[$dim_key] !== '' && $dim[$dim_key] !== null
+                && !(is_numeric($dim[$dim_key]) && (float) $dim[$dim_key] == 0.0)) {
+                $dim_parts[] = (string) $dim[$dim_key];
+            }
+        }
+    } elseif (is_scalar($dim) && (string) $dim !== '') {
+        $dim_parts[] = (string) $dim;
+    }
+    $dim_unit = (string) get_option('woocommerce_dimension_unit', 'cm');
+    $dim_display = $dim_parts ? implode(' × ', $dim_parts) . ($dim_unit !== '' ? ' ' . $dim_unit : '') : '';
     $weight = method_exists($product, 'get_weight') ? $product->get_weight() : '';
+    $weight_unit = (string) get_option('woocommerce_weight_unit', 'kg');
+    $weight_display = (is_scalar($weight) && (string) $weight !== ''
+        && !(is_numeric($weight) && (float) $weight == 0.0))
+        ? (string) $weight . ($weight_unit !== '' ? ' ' . $weight_unit : '') : '';
     $material = $product->get_meta('_lyf_material');
     $t = array(
-      'ko' => array('말랑한 휴식을 위한 안내','손끝의 감촉','쫀득한 촉감의 실리콘 말랑이로, 천천히 눌렀다 놓으면 슬로우 리턴으로 부드럽게 되돌아오는 감촉을 일상 속 짧은 휴식 시간에 즐겨보세요. 강한 힘으로 비틀거나 뾰족한 물건으로 누르지 마세요.','소재 안내','실리콘 소재 · 무향입니다. 특정 효능을 약속하는 제품이 아니며, 성인용 스퀴시로 만 14세 이상을 대상으로 합니다.','크기 · 무게','크기: %s / 무게: %s','추후 업데이트 예정','관리 방법','사용 후에는 미지근한 물로 가볍게 헹구고 그늘에서 완전히 말려주세요. 직사광선과 고온을 피하고, 날카로운 물건과 분리해 보관하세요.','자주 묻는 질문','Q. 누가 사용할 수 있나요?','A. 성인용 스퀴시로 만 14세 이상을 대상으로 합니다.','Q. 배송은 얼마나 걸리나요?','A. 주문 후 1–2 영업일 이내 출고되며, 배송에는 5–12 영업일이 걸립니다. ₩30,000 이상 주문 시 무료배송입니다.','Q. 향이 있나요?','A. 무향 제품입니다.','Q. 크기와 무게는 어디서 확인하나요?','A. 실측 데이터가 준비되면 이 페이지에 업데이트합니다.','함께 담기 좋은 조합','하나씩 고르거나 세트로 담아 책상 위와 가방 속, 선물용으로 나누어 즐겨보세요.','다른 제품 보러 가기'),
-      'ja' => array('やわらかな休息のためのご案内','手ざわり','シリコン もちもちで、ゆっくり押して離すとやわらかく戻る感触を日常の短い休息時間にお楽しみください。強くねじったり、尖ったもので押したりしないでください。','素材について','シリコーン素材 · 無香料です。特定の効果を約束するものではなく、大人向けスクイーズとして14歳以上を対象としています。','サイズ · 重さ','サイズ: %s / 重さ: %s','今後更新予定','お手入れ','使用後はぬるま湯で軽くすすぎ、日陰で完全に乾かしてください。直射日光と高温を避け、鋭利なものと分けて保管してください。','よくある質問','Q. 対象年齢は？','A. 大人向けスクイーズで、14歳以上を対象としています。','Q. 配送にはどのくらいかかりますか？','A. ご注文後1–2営業日以内に発送し、配送には5–12営業日かかります。¥6,000以上のご注文で送料無料です。','Q. 香りはありますか？','A. 無香料です。','Q. サイズと重さはどこで確認できますか？','A. 実測データが用意でき次第、このページを更新します。','おすすめの組み合わせ','単品で選んだり、セットでデスクやバッグ、ギフト用に分けてお楽しみください。','他の商品を見る'),
-      'en' => array('A guide to soft rest','How it feels','Press slowly and let go to enjoy the silicone squishy slow rebound feel during a short break in your day. Do not twist forcefully or press with sharp objects.','Materials','Silicone · Unscented. This product does not promise any specific effect and is a squishy for adults, for ages 14+.','Size · Weight','Size: %s / Weight: %s','To be updated','Care','Rinse lightly with lukewarm water after use and dry fully in the shade. Keep away from direct sunlight, high heat and sharp objects.','FAQ','Q. Who is it for?','A. It is a squishy for adults, for ages 14+.','Q. How long does delivery take?','A. Orders ship in 1–2 business days and delivery takes 5–12 business days. Free shipping on orders $50+.','Q. Is it scented?','A. No, it is unscented.','Q. Where can I check the size and weight?','A. This page will be updated once measured data is available.','Pairs well with','Choose one, or pick a set to keep at your desk, in your bag, or as a gift.','Browse more products'),
+      'ko' => array('말랑한 휴식을 위한 안내','손끝의 감촉','쫀득한 촉감의 실리콘 말랑이로, 천천히 눌렀다 놓으면 슬로우 리턴으로 부드럽게 되돌아오는 감촉을 일상 속 짧은 휴식 시간에 즐겨보세요. 강한 힘으로 비틀거나 뾰족한 물건으로 누르지 마세요.','소재 안내','실리콘 소재 · 무향입니다. 특정 효능을 약속하는 제품이 아니며, 성인용 스퀴시로 만 14세 이상을 대상으로 합니다.','크기 · 무게','크기: %s / 무게: %s','추후 업데이트 예정','관리 방법','사용 후에는 마른 부드러운 천으로 가볍게 닦아 주세요. 물에 담그거나 물로 세척하지 마세요. 직사광선과 고온을 피하고, 날카로운 물건과 분리해 보관하세요.','자주 묻는 질문','Q. 누가 사용할 수 있나요?','A. 성인용 스퀴시로 만 14세 이상을 대상으로 합니다.','Q. 배송은 얼마나 걸리나요?','A. 주문 후 1–2 영업일 이내 출고되며, 배송에는 5–12 영업일이 걸립니다. ₩30,000 이상 주문 시 무료배송입니다.','Q. 향이 있나요?','A. 무향 제품입니다.','Q. 크기와 무게는 어디서 확인하나요?','A. 실측 데이터가 준비되면 이 페이지에 업데이트합니다.','함께 담기 좋은 조합','하나씩 고르거나 세트로 담아 책상 위와 가방 속, 선물용으로 나누어 즐겨보세요.','다른 제품 보러 가기'),
+      'ja' => array('やわらかな休息のためのご案内','手ざわり','シリコン もちもちで、ゆっくり押して離すとやわらかく戻る感触を日常の短い休息時間にお楽しみください。強くねじったり、尖ったもので押したりしないでください。','素材について','シリコーン素材 · 無香料です。特定の効果を約束するものではなく、大人向けスクイーズとして14歳以上を対象としています。','サイズ · 重さ','サイズ: %s / 重さ: %s','今後更新予定','お手入れ','使用後は乾いた柔らかい布で軽く拭いてください。水に浸けたり水で洗ったりしないでください。直射日光と高温を避け、鋭利なものと分けて保管してください。','よくある質問','Q. 対象年齢は？','A. 大人向けスクイーズで、14歳以上を対象としています。','Q. 配送にはどのくらいかかりますか？','A. ご注文後1–2営業日以内に発送し、配送には5–12営業日かかります。¥6,000以上のご注文で送料無料です。','Q. 香りはありますか？','A. 無香料です。','Q. サイズと重さはどこで確認できますか？','A. 実測データが用意でき次第、このページを更新します。','おすすめの組み合わせ','単品で選んだり、セットでデスクやバッグ、ギフト用に分けてお楽しみください。','他の商品を見る'),
+      'en' => array('A guide to soft rest','How it feels','Press slowly and let go to enjoy the silicone squishy slow rebound feel during a short break in your day. Do not twist forcefully or press with sharp objects.','Materials','Silicone · Unscented. This product does not promise any specific effect and is a squishy for adults, for ages 14+.','Size · Weight','Size: %s / Weight: %s','To be updated','Care','After use, wipe gently with a dry soft cloth. Do not soak or wash with water. Keep away from direct sunlight, high heat and sharp objects.','FAQ','Q. Who is it for?','A. It is a squishy for adults, for ages 14+.','Q. How long does delivery take?','A. Orders ship in 1–2 business days and delivery takes 5–12 business days. Free shipping on orders $50+.','Q. Is it scented?','A. No, it is unscented.','Q. Where can I check the size and weight?','A. This page will be updated once measured data is available.','Pairs well with','Choose one, or pick a set to keep at your desk, in your bag, or as a gift.','Browse more products'),
     );
     $x = $t[$lang] ?? $t['ko'];
     if (!$material) $material = $x[4];
-    $dim_text = $dim ? esc_html($dim) : '— (' . esc_html($x[7]) . ')';
-    $weight_text = $weight ? esc_html($weight) : '— (' . esc_html($x[7]) . ')';
+    $dim_text = $dim_display !== '' ? esc_html($dim_display) : '— (' . esc_html($x[7]) . ')';
+    $weight_text = $weight_display !== '' ? esc_html($weight_display) : '— (' . esc_html($x[7]) . ')';
     echo '<section class="lyf-product-long"><h2>' . esc_html($x[0]) . '</h2>';
     echo '<h3>' . esc_html($x[1]) . '</h3><p>' . esc_html($x[2]) . '</p>';
     echo '<h3>' . esc_html($x[3]) . '</h3><p>' . esc_html($material) . '</p>';
@@ -746,6 +769,83 @@ add_action('woocommerce_after_single_product_summary', function () {
     echo '<h3>' . esc_html($x[19]) . '</h3><p>' . esc_html($x[20]) . '</p>';
     echo '<p><a class="lyf-empty-cart-btn" href="' . esc_url($shop) . '">' . esc_html($x[21]) . '</a></p></section>';
 }, 16);
+
+/* DDP/PCCC highlight dedup + neutral customs wording (2026-12-31 v2).
+   The highlight block (id="ddp-pccc-highlight") was prepended into DB
+   post_content by wp-ddp-pccc.php and ended up duplicated on product /
+   shipping / FAQ / PCCC pages (and can render twice on a product page
+   via short description + description). Render-layer backstop:
+   - on singular product/page views keep the FIRST highlight block in
+     the request and strip every later copy (same field or cross-field);
+   - on archives only dedup within each content string, so each
+     product keeps its own block;
+   - replace unconditional DDP / tax-included claims with the neutral
+     US$150 sentence in ko/ja/en (no DDP promise without forwarder
+     written confirmation). DB content itself is untouched; permanent
+     DB cleanup commands are in the deploy README. */
+if (!function_exists('lyf_fix_neutral_customs_sentence')) {
+    function lyf_fix_neutral_customs_sentence($lang) {
+        $sentences = array(
+            'ko' => '미화 150달러 이하 목록통관 시 별도 관세 없음(품목별 상이) · 초과 시 관세·부가세 수령인 부담 가능',
+            'ja' => '米ドル150ドル以下の簡易通関では別途関税なし（品目により異なる）· 超過分は関税・付加価値税が受取人負担となる場合があります',
+            'en' => 'Orders up to US$150 under list clearance: no separate customs duty (varies by item); above US$150, duties and VAT may be charged to the recipient',
+        );
+        return isset($sentences[$lang]) ? $sentences[$lang] : $sentences['ko'];
+    }
+}
+if (!function_exists('lyf_fix_dedup_ddp_pccc_block')) {
+    function lyf_fix_dedup_ddp_pccc_block($content) {
+        if (!is_string($content) || $content === '') {
+            return $content;
+        }
+        $lang = function_exists('lyf_fix_current_lang') ? lyf_fix_current_lang() : 'ko';
+        $neutral = lyf_fix_neutral_customs_sentence($lang);
+        $claims = array(
+            // Korean unconditional claims
+            'DDP 관세·부가세 포함' => $neutral,
+            '관세·부가세 포함(DDP)' => $neutral,
+            '관세·부가세 포함 (DDP)' => $neutral,
+            '(DDP, 관세·부가세 포함)' => '(' . $neutral . ')',
+            'DDP 배송' => '배송·통관 안내',
+            // Japanese
+            'DDP（関税・付加価値税込み）' => $neutral,
+            '関税・付加価値税込み（DDP）' => $neutral,
+            'DDP(関税・消費税込み)' => $neutral,
+            // English
+            'DDP (duties and taxes included)' => $neutral,
+            'DDP - duties and taxes included' => $neutral,
+            'duties and taxes included (DDP)' => $neutral,
+            'Duties and taxes included' => $neutral,
+        );
+        $content = str_replace(array_keys($claims), array_values($claims), $content);
+        if (strpos($content, 'ddp-pccc-highlight') === false) {
+            return $content;
+        }
+        static $rendered_on_singular = false;
+        $singular = (function_exists('is_singular') && is_singular())
+            || (function_exists('is_product') && is_product());
+        $seen_in_string = false;
+        $deduped = preg_replace_callback(
+            '/<div[^>]*\bid=(["\'])ddp-pccc-highlight\1[^>]*>.*?<\/div>/is',
+            function ($m) use (&$seen_in_string, &$rendered_on_singular, $singular) {
+                if ($seen_in_string || ($singular && $rendered_on_singular)) {
+                    return '';
+                }
+                $seen_in_string = true;
+                if ($singular) {
+                    $rendered_on_singular = true;
+                }
+                return $m[0];
+            },
+            $content
+        );
+        // Regex failure must never blank the page: keep original content.
+        return is_string($deduped) ? $deduped : $content;
+    }
+}
+add_filter('the_content', 'lyf_fix_dedup_ddp_pccc_block', 20);
+add_filter('woocommerce_short_description', 'lyf_fix_dedup_ddp_pccc_block', 20);
+
 add_action('wp_head', function () {
     echo '<style>.lyf-hero-trust{display:flex;flex-wrap:wrap;gap:8px;list-style:none;margin:18px 0 0;padding:0}.lyf-hero-trust li{background:rgba(255,255,255,.82);border:1px solid #f2d06b;border-radius:999px;padding:7px 13px;font-size:14px;font-weight:600;color:#5b4a12}.lyf-empty-cart{text-align:center;padding:44px 20px}.lyf-empty-flower{width:110px;height:auto;margin:0 auto 14px;display:block}.lyf-empty-cart-title{font-size:26px;font-weight:700;margin:0 0 8px}.lyf-empty-cart-desc{margin:0 0 22px;color:#666}.lyf-empty-cart-btn{display:inline-block;background:#ffd94d;color:#4a3a00;font-weight:700;padding:12px 26px;border-radius:999px;text-decoration:none}.lyf-empty-cart-btn:hover{background:#ffcf2e;color:#4a3a00}.woocommerce-cart .cart-empty,.woocommerce-cart .return-to-shop{display:none}.lyf-product-long{max-width:820px;margin:44px auto;padding:0 20px;line-height:1.75}.lyf-product-long h3{margin-top:30px}.lyf-product-long details{border-bottom:1px solid #eee;padding:10px 0}.lyf-product-long summary{cursor:pointer;font-weight:600}</style>';
 }, 30);
