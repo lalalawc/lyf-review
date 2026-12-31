@@ -80,3 +80,13 @@ staging 测试站已备份删除，不再有 staging 同步问题。
 - 锁边界不变：应用层租约锁，非数据库事务级严格原子，如实记录不虚报。
 - 未改 AES/OTP 清理逻辑/迁移统计/Shopify/网关；未部署正式站。
 - 未验证如实标记：本机无 php，php -l 待 VM；wp_mail 失败注入、状态标记持久化失败、重复 Hook、HPOS 开/关、并发 POST、GET 预取均未实测，无 CI 记录，属正式站验收。
+
+## 2026-12-31 第22轮发送并发与不确定性（基准 3799e3d）
+- 推送前整条发送+确认链失败分支全过（tan 2026-12-31 定：每次整改全过一遍，相邻问题一次修完）。
+- 订单级发送原子 claim：lyf_pccc_send_confirm 改为 claim 包装层——add_option 原子抢锁（lyf_pccc_send_claim_<order_id>，owner 随机值+时间戳），过期（>300s）接管与释放均用 $wpdb 条件删除精确匹配 owner 值，旧发送者删不掉新 owner 的 claim；claim 覆盖读状态→生成→落库→wp_mail→落状态全链，finally 所有出口释放，异常 catch 后记日志返回 false 不 fatal 结账。抢不到 claim 的 Hook 立即返回 false，不再出现两个 Hook 同读 failed、各生成 token、各发一封、只剩一个 hash 有效。claim 内清缓存重读订单，守卫按数据库状态判断，不用调用方可能过期的订单对象。wp_mail 前 fencing 复核 claim 归属，丢失则不发信。
+- wp_mail 返回 false 按结果未知处理：新增 unknown 状态——邮件服务器可能已接收、只是发送端没拿到确认，false 不能证明未送达。unknown 与 pending 同等保护存活 hash，禁止重新生成覆盖可能已送达的链接；恢复路径为 hash 过期或显式补偿重发（先清 hash+state+sent-at）。
+- failed 收窄为确定未送达：仅发信前失败（hash 保存失败、发前回读不一致、claim 在 wp_mail 前丢失）才标 failed 允许后续 Hook 重新生成；且状态标记统一走 hash 守卫的 lyf_mark_state（存的 hash 必须是本次尝试自己的才标，保存查返回值、清缓存回读验证 state+hash），不再往别的尝试的 token 上盖 failed 授权覆盖其链接。标记落不了库时状态停留 pending，守卫继续保护。
+- 全链相邻修复：已确认订单不再发确认邮件（pccc_confirmed=yes 守卫）；发前回读同时验证 state=pending；sent 重试只在新鲜对象 hash 与本次一致时才盖 sent；补偿重发成功判定改看数据库状态（sent-at 已被清过，落库的 sent-at+state=sent+hash 即证明清后发送成功，不论 claim 赢家是本调用还是并发 Hook），不再误报联系店铺。
+- 确认链复核无新改动：GET 不消费、POST 条件兑换、重复 meta 清理查返回值、补偿恢复、session 创建检查、最终确认保存+回读验证、确认锁 owner 条件删除均保留；确认锁与发送 claim 均为应用层租约锁，非数据库事务级严格原子，如实记录不虚报。claim 租约 300s 内正常发送远用不完，极端超时接管后旧发送者 wp_mail 前 fencing 拦截、释放条件删除不误删。
+- 未改 AES/OTP/迁移/Shopify/网关；未部署正式站。
+- 未验证如实标记：本机无 php，php -l 待 VM；并发 Hook claim、wp_mail false 结果未知、状态标记持久化失败、claim 过期接管、HPOS 开/关、并发 POST、GET 预取均未实测，无 CI 记录，属正式站验收。剩余仍是代码外阻断（库存、网关 ID、DDP 履约、系统 Cron、分类 404、HPOS 实测等）。
