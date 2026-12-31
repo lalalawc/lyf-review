@@ -58,7 +58,11 @@ tactile_body="""<h2>촉감 비교 가이드</h2>
 </ul>
 <p>문의: support@littleyellowflower.com</p>"""
 
-mq="""mutation($page: PageCreateInput!){ pageCreate(page:$page){ page{id title handle isPublished} userErrors{field message} } }"""
+mq="""mutation($page: PageCreateInput!){ pageCreate(page:$page){ page{id title handle isPublished body} userErrors{field message} } }"""
+def norm_body(b):
+    return (b or "").replace("\r\n","\n").strip()
+def body_matches(page,body):
+    return bool(page) and norm_body(page.get("body"))==norm_body(body)
 handles=set(); existing_pages={}; after=None
 UPDATE_EXISTING='--update-existing' in sys.argv
 CONFIRM_OVERWRITE='--confirm-overwrite-manual' in sys.argv
@@ -116,22 +120,29 @@ for title,handle,body in [("개인통관고유부호(PCCC) 안내","pccc-guide",
         os.makedirs(BACKUP_DIR,exist_ok=True)
         bak=os.path.join(BACKUP_DIR,'shopify-page-backup-%s-%d.json'%(handle,int(time.time())))
         with open(bak,'w') as f: json.dump(old,f,ensure_ascii=False)
-        print('BACKUP',bak)
+        # Verify backup integrity by re-reading before any overwrite.
+        try:
+            with open(bak) as f: bak_data=json.load(f)
+        except Exception as e:
+            print('FAIL backup unreadable, not overwriting',handle,e); fail+=1; continue
+        if bak_data.get('id')!=old.get('id') or bak_data.get('handle')!=handle or bak_data.get('body')!=old.get('body'):
+            print('FAIL backup content mismatch, not overwriting',handle); fail+=1; continue
+        print('BACKUP verified',bak)
         print('RESTORE: pageUpdate id=%s with body/title from %s (JSON fields body/title/isPublished)'%(old.get('id'),bak))
-        uq="mutation($id: ID!, $page: PageUpdateInput!){ pageUpdate(id:$id, page:$page){ page{id title handle isPublished} userErrors{field message} } }"
+        uq="mutation($id: ID!, $page: PageUpdateInput!){ pageUpdate(id:$id, page:$page){ page{id title handle isPublished body} userErrors{field message} } }"
         res=mut(uq,{"id":old.get('id'),"page":{"title":title,"body":body,"isPublished":True}})
         errs=has_errors(res)
         page=returned_page(res,handle)
-        if res is None or errs or not old.get('id') or not page or page.get('id')!=old.get('id'):
-            print('FAIL update (no verified returned page)',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
+        if res is None or errs or not old.get('id') or not page or page.get('id')!=old.get('id') or not body_matches(page,body):
+            print('FAIL update (returned page/body not verified)',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
         else:
             print('OK updated',handle,page.get('id'))
         continue
     res = mut(mq,{"page":{"title":title,"handle":handle,"body":body,"isPublished":True}})
     errs = has_errors(res)
     page=returned_page(res,handle)
-    if res is None or errs or not page:
-        print('FAIL (no verified returned page)',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
+    if res is None or errs or not page or not body_matches(page,body):
+        print('FAIL (returned page/body not verified)',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
     else:
         print('OK created',handle,page.get('id'))
 print('DONE fail=%d'%fail)
