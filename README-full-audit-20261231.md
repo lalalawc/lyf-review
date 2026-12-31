@@ -72,3 +72,11 @@ staging 测试站已备份删除，不再有 staging 同步问题。
 - 锁边界不变：应用层租约锁，非数据库事务级严格原子，如实记录不虚报。
 - 未改 AES/OTP 清理逻辑/迁移统计/Shopify/网关；未部署正式站。
 - 未验证如实标记：本机无 php，php -l 待 VM；sent-at 持久化失败注入、重复 Hook、HPOS 开/关、并发 POST、GET 预取均未实测，无 CI 记录，属正式站验收。
+
+## 2026-12-31 第21轮邮件发送状态管理（基准 dbe8af42）
+- 问题：第20轮存活 hash 守卫解决了已发链接被覆盖，但 wp_mail 返回 false 或发前回读失败时，数据库仍留存活 hash，后续 Hook 被守卫拦截、永不自动重发。
+- 修复：新增发送状态 meta `_pccc_confirm_email_state` 四态区分——pending（hash 已保存、发送结果未知：wp_mail 中途崩溃或已发但 sent-at/state 持久化失败，禁止重新生成，保护可能已发链接）；failed（wp_mail 返回 false 或发前回读失败，链接可证未送达，持久化标记后后续 Hook 可安全重新生成 token 并重发）；sent（wp_mail 成功且 state+sent-at 一同保存、清缓存回读验证通过）；无 state 的存量存活 hash 按 pending/未知处理，保留第20轮守卫。
+- 细节：生成 token 时 state=pending 与 hash 同次保存；wp_mail 失败或发前回读不一致时标记 failed（失败对象重试一次），标记也无法持久化时状态停留 pending、守卫继续保护不杀链接（保守）；补偿重发清 hash+sent-at 时一并清 state，显式重发不受阻断。
+- 锁边界不变：应用层租约锁，非数据库事务级严格原子，如实记录不虚报。
+- 未改 AES/OTP 清理逻辑/迁移统计/Shopify/网关；未部署正式站。
+- 未验证如实标记：本机无 php，php -l 待 VM；wp_mail 失败注入、状态标记持久化失败、重复 Hook、HPOS 开/关、并发 POST、GET 预取均未实测，无 CI 记录，属正式站验收。
