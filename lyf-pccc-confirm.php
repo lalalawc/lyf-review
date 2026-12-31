@@ -71,25 +71,37 @@ $form .= "<input type=hidden name=order_id value=" . esc_attr($id) . ">";
 $form .= "<input type=hidden name=token value=" . esc_attr($token) . ">";
 $form .= "<p>Confirm your PCCC?</p><button type=submit>Confirm</button></form>";
 wp_die($form, "PCCC", ["response" => 200]); }
-/* Atomic consume: add_option is insert-if-absent, only one concurrent POST wins. */
+/* Atomic consume with owner fencing: lock value = owner|timestamp.
+   Release/submit only while still owner; stale takeover fences old owner out. */
 $lock_key = 'lyf_pccc_confirm_lock_' . $id;
-if (!add_option($lock_key, time(), '', 'no')) {
-$lock_ts = (int) get_option($lock_key, 0);
+$lock_owner = function_exists('wp_generate_password') ? wp_generate_password(32, false, false) : bin2hex(random_bytes(16));
+$lock_val = $lock_owner . '|' . time();
+$lyf_lock_owned = function () use ($lock_key, $lock_owner) {
+$cur = (string) get_option($lock_key, '');
+return $cur !== '' && hash_equals(explode('|', $cur)[0], $lock_owner);
+};
+if (!add_option($lock_key, $lock_val, '', 'no')) {
+$cur = (string) get_option($lock_key, '');
+$parts = explode('|', $cur);
+$lock_ts = isset($parts[1]) ? (int) $parts[1] : (int) $cur;
 if ($lock_ts && time() - $lock_ts > 300) { delete_option($lock_key); }
-if (!add_option($lock_key, time(), '', 'no')) wp_die("Already consumed.", "PCCC", ["response" => 409]);
+if (!add_option($lock_key, $lock_val, '', 'no')) wp_die("Already consumed.", "PCCC", ["response" => 409]);
 }
 /* Re-read under lock: another request may have consumed the token meanwhile. */
 $order = wc_get_order($id);
 $hash = $order ? (string) $order->get_meta("_pccc_confirm_token_hash") : "";
-if (!$order || !$hash || !hash_equals($hash, hash("sha256", $token))) { delete_option($lock_key); wp_die("Already consumed.", "PCCC", ["response" => 409]); }
+if (!$order || !$hash || !hash_equals($hash, hash("sha256", $token))) { if ($lyf_lock_owned()) delete_option($lock_key); wp_die("Already consumed.", "PCCC", ["response" => 409]); }
+/* Fencing check immediately before commit: if lock was taken over, abort. */
+if (!$lyf_lock_owned()) wp_die("Already consumed.", "PCCC", ["response" => 409]);
 $order->update_meta_data("pccc_confirmed", "yes");
 $order->update_meta_data("_pccc_confirmed", "yes");
 $order->update_meta_data("_pccc_confirmed_at", current_time("mysql"));
 $order->delete_meta_data("_pccc_confirm_token_hash");
 $order->delete_meta_data("_pccc_confirm_expires");
 if (function_exists('lyf_purge_customs_auth')) lyf_purge_customs_auth($order);
+if (!$lyf_lock_owned()) wp_die("Already consumed.", "PCCC", ["response" => 409]);
 $order->save();
-delete_option($lock_key);
+if ($lyf_lock_owned()) delete_option($lock_key);
 wp_die("Thank you. Confirmed.", "PCCC", ["response" => 200]);
 });
 function lyf_pccc_status_text($order) {
