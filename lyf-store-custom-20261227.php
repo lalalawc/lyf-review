@@ -511,7 +511,7 @@ add_filter('woocommerce_email_order_meta_fields', function ($fields, $sent_to_ad
 /* ============================================================
  * 3) 평문 통관 정보 자동 파기 (주문 메타 + 레거시 usermeta)
  *    - 일회성 인증번호 기본 30일, PCCC 기본 180일
- *    - wc-completed / wc-cancelled / wc-refunded / wc-failed / wc-trash 포함
+ *    - wc-completed / wc-cancelled / wc-refunded / wc-failed / wc-trash / wc-processing / wc-on-hold / wc-pending 포함 (미완료 주문은 date_modified 기준)
  *    - 배치 반복(일 최대 500건) + Unix 타임스탬프로 타임존 모호성 제거
  * ============================================================ */
 if (!function_exists('lyf_schedule_customs_cleanup')) {
@@ -562,7 +562,7 @@ add_action('lyf_cleanup_expired_customs_meta', function () {
     );
     $modified_statuses = (array) apply_filters(
         'lyf_customs_cleanup_statuses',
-        array('wc-cancelled', 'wc-refunded', 'wc-failed', 'wc-trash')
+        array('wc-cancelled', 'wc-refunded', 'wc-failed', 'wc-trash', 'wc-processing', 'wc-on-hold', 'wc-pending')
     );
 
     $batch_size = 50;
@@ -750,9 +750,9 @@ add_filter('woocommerce_available_payment_gateways', function ($gateways) {
 
     // 실제 게이트웨이 플러그인 설치 후 ID 확인·교체 (또는 lyf_country_gateway_map 필터로 주입)
     $allow = (array) apply_filters('lyf_country_gateway_map', array(
-        'KR' => array('useepay', 'dukpay', 'paypal', 'ppcp-gateway', 'card-button'),
-        'JP' => array('komoju', 'paypal', 'ppcp-gateway', 'card-button'),
-        'US' => array('paypal', 'ppcp-gateway', 'card-button', 'stripe'),
+        'KR' => array('useepay', 'dukpay', 'paypal', 'ppcp-gateway', 'ppcp-card-button-gateway'),
+        'JP' => array('komoju', 'paypal', 'ppcp-gateway', 'ppcp-card-button-gateway'),
+        'US' => array('paypal', 'ppcp-gateway', 'ppcp-card-button-gateway', 'stripe'),
     ));
     if (!isset($allow[$country]) || !is_array($allow[$country])) {
         return array();
