@@ -38,7 +38,7 @@ function lyf_pccc_encrypt($plaintext) {
     if ($key === null || !function_exists('openssl_encrypt')) {
         return null;
     }
-    $iv = random_bytes(12);
+    try { $iv = random_bytes(12); } catch (Throwable $e) { return null; }
     $tag = '';
     $cipher = openssl_encrypt((string) $plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, '', 16);
     if ($cipher === false) {
@@ -143,6 +143,7 @@ add_action('init', function () {
 });
 add_action('lyf_purge_expired_customs_auth', function () {
     if (!function_exists('wc_get_orders')) {
+        update_option('lyf_otp_cleanup_alert', array('time' => time(), 'reason' => 'wc_get_orders_missing'), false);
         return;
     }
     // Paginated sweep: purged orders drop out of the query, so loop batches
@@ -186,6 +187,15 @@ add_action('lyf_purge_expired_customs_auth', function () {
         'batches' => $batches,
         'hit_cap' => $hit_cap,
     ), false);
+    if ($hit_cap) {
+        // Auto-reschedule immediate continuation + alert record.
+        update_option('lyf_otp_cleanup_alert', array(
+            'time' => time(), 'reason' => 'hit_cap', 'purged' => $purged,
+        ), false);
+        if (!wp_next_scheduled('lyf_purge_expired_customs_auth')) {
+            wp_schedule_single_event(time() + 60, 'lyf_purge_expired_customs_auth');
+        }
+    }
 });
 
 /* ---------- admin display: mask only, never full PCCC/OTP ---------- */
