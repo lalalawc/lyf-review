@@ -70,9 +70,26 @@ data = {'pages': {'nodes': fetch_all('pages', 'id title handle body')},
         'products': {'nodes': fetch_all('products', 'id title handle descriptionHtml')}}
 print('fetched pages=%d products=%d' % (len(data['pages']['nodes']), len(data['products']['nodes'])))
 # 改前备份全部原文, 部分失败可按此恢复
-with open('shopify-backup-%d.json' % int(time.time()), 'w') as f:
+bak='shopify-backup-%d.json' % int(time.time())
+with open(bak, 'w') as f:
     json.dump(data, f, ensure_ascii=False)
-print('backup written')
+try:
+    with open(bak) as f: bak_data=json.load(f)
+    assert len(bak_data['pages']['nodes'])==len(data['pages']['nodes'])
+    assert len(bak_data['products']['nodes'])==len(data['products']['nodes'])
+except Exception as e:
+    print('FAIL backup verify, 未改动任何内容', e); sys.exit(1)
+print('backup verified', bak)
+def returned_node(res, handle):
+    found=[]
+    def walk(o):
+        if isinstance(o, dict):
+            if o.get('handle')==handle and o.get('id'): found.append(o)
+            for v in o.values(): walk(v)
+        elif isinstance(o, list):
+            for v in o: walk(v)
+    walk(res or {}); return found[0] if found else None
+def norm(b): return (b or '').replace('\r\n','\n').strip()
 
 only_first = 'first' in sys.argv[1:]
 
@@ -89,10 +106,11 @@ for p in data['products']['nodes']:
     if 'ddp-pccc-highlight' in body or 'DDP 배송' in body:
         print('SKIP product', p['handle']); results['skip'].append(p['handle']); continue
     if dry: print('DRY product', p['handle']); results['ok'].append(p['handle']); continue
-    mut = "mutation($product: ProductUpdateInput!) { productUpdate(product:$product){ product{id handle} userErrors{field message} } }"
+    mut = "mutation($product: ProductUpdateInput!) { productUpdate(product:$product){ product{id handle descriptionHtml} userErrors{field message} } }"
     # identifier via product.id in ProductUpdateInput
     res = run('graphql_mutation', {"query": mut, "variables": {"product": {"id": p['id'], "descriptionHtml": BLOCK + body}}})
-    ok = check_errors(res, 'product '+p['handle'])
+    node = returned_node(res, p['handle'])
+    ok = check_errors(res, 'product '+p['handle']) and bool(node) and node.get('id')==p['id'] and norm(node.get('descriptionHtml'))==norm(BLOCK + body)
     print('PRODUCT', p['handle'], 'ok' if ok else 'FAIL')
     results['ok' if ok else 'fail'].append(p['handle'])
     if only_first:
@@ -107,9 +125,10 @@ for handle in ('pccc-guide', 'shipping-return', 'faq'):
     if 'ddp-pccc-highlight' in body or 'DDP 배송' in body:
         print('SKIP page', handle); results['skip'].append(handle); continue
     if dry: print('DRY page', handle); results['ok'].append(handle); continue
-    mut = "mutation($id: ID!, $page: PageUpdateInput!) { pageUpdate(id:$id, page:$page){ page{id handle} userErrors{field message} } }"
+    mut = "mutation($id: ID!, $page: PageUpdateInput!) { pageUpdate(id:$id, page:$page){ page{id handle body} userErrors{field message} } }"
     res = run('graphql_mutation', {"query": mut, "variables": {"id": p['id'], "page": {"body": BLOCK + body}}})
-    ok = check_errors(res, 'page '+handle)
+    node = returned_node(res, handle)
+    ok = check_errors(res, 'page '+handle) and bool(node) and node.get('id')==p['id'] and norm(node.get('body'))==norm(BLOCK + body)
     print('PAGE', handle, 'ok' if ok else 'FAIL')
     results['ok' if ok else 'fail'].append(handle)
 print('DONE', json.dumps(results, ensure_ascii=False))
