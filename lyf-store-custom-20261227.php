@@ -374,6 +374,9 @@ add_action('woocommerce_checkout_process', function () {
         wc_add_notice(lyf_t('pccc_required_err'), 'error');
     } elseif (!lyf_is_valid_pccc($pccc)) {
         wc_add_notice(lyf_t('pccc_format_err'), 'error');
+    } elseif (!function_exists('lyf_pccc_key') || lyf_pccc_key() === null) {
+        // Encryption unavailable: block KR checkout instead of mask-only storage.
+        wc_add_notice('PCCC secure storage unavailable. Please try again later.', 'error');
     }
 });
 
@@ -632,7 +635,15 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
         return;
     }
 
-    $raw_pccc = (string) $order->get_meta('_billing_pccc');
+    // Single Store API entry point: read raw additional-field values first
+    // (confirm plugin no longer registers this hook), then validate+encrypt here.
+    $raw_pccc = (string) $order->get_meta('_wc_shipping/lyf/pccc');
+    if ($raw_pccc === '') {
+        $raw_pccc = (string) $order->get_meta('_wc_billing/lyf/pccc');
+    }
+    if ($raw_pccc === '') {
+        $raw_pccc = (string) $order->get_meta('_billing_pccc');
+    }
     $raw_pccc = (string) apply_filters('lyf_store_api_pccc_value', $raw_pccc, $order, $request);
     $pccc = lyf_sanitize_pccc($raw_pccc);
 
@@ -645,15 +656,19 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
                     400
                 );
             }
-        } else {
-            if (function_exists('lyf_store_pccc_encrypted')) {
-                lyf_store_pccc_encrypted($order, $pccc);
-            } else {
-                $order->delete_meta_data('_billing_pccc');
-                $order->delete_meta_data('_billing_pccc_enc');
-                $order->update_meta_data('_billing_pccc_mask', substr($pccc, 0, 2) . '*********' . substr($pccc, -2));
-                $order->update_meta_data('_lyf_pccc_key_missing', 'yes');
+        } elseif (!function_exists('lyf_pccc_key') || lyf_pccc_key() === null
+            || !function_exists('lyf_store_pccc_encrypted')) {
+            // Encryption unavailable: block KR checkout, never mask-only.
+            if (class_exists('\Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
+                throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException(
+                    'lyf_pccc_encryption_unavailable',
+                    'PCCC secure storage unavailable. Please try again later.',
+                    503
+                );
             }
+            throw new Exception('PCCC secure storage unavailable.');
+        } else {
+            lyf_store_pccc_encrypted($order, $pccc);
         }
     } elseif (LYF_BLOCK_CHECKOUT_REQUIRE_PCCC_META) {
         if (class_exists('\Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
