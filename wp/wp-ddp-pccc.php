@@ -1,5 +1,5 @@
 <?php
-// WP: DDP 관세·부가세 포함 + PCCC 통관 안내突出 (idempotent)
+// WP: 배송·통관 중성 안내(관세·부가세 전액 포함 아님, 화물대리인 서면 확인 전 DDP 약속 금지) + PCCC 안내 (idempotent)
 // 실행: cd /var/www/wp-test && wp db export ~/wp-backups/ddp-pccc/db.sql && wp eval-file wp-ddp-pccc.php
 // 注意: 必须在 grok-fix 的 wp-sync.php 之后跑 (那个会覆盖产品描述/PCCC页), 本脚本幂等可重跑
 $block = '<div id="ddp-pccc-highlight" style="background:#FFF7E8;border:1px solid #F0D9A8;border-radius:12px;padding:16px 18px;margin:0 0 20px;">'
@@ -35,7 +35,7 @@ $guide = $block
  . '<li>발급된 P로 시작하는 13자리 번호를 주문 시 정확히 입력해 주세요.</li></ol>'
  . '<h3>꼭 확인해 주세요</h3><ul>'
  . '<li>주문자 성명·전화번호·수령 우편번호가 PCCC 등록 정보와 일치해야 통관이 원활합니다. 정보가 다르면 통관이 지연될 수 있습니다.</li>'
- . '<li>PCCC 유효기간은 발급 시점에 따라 다릅니다. 2026년 이후 신규 발급분은 발급일로부터 1년, 2026년 이전 발급분은 2027년 본인 생일이 최초 만료일입니다. 만료일 전후 갱신 기간 내에 갱신하지 않으면 자동 해지될 수 있으니, 주문 전에 본인 PCCC의 만료일을 확인해 주세요.</li>'
+ . '<li>PCCC 유효기간은 발급 시점에 따라 다릅니다. 2026년 이후 신규 발급분은 발급일로부터 1년, 2026년 이전 발급분은 2027년 본인 생일이 최초 만료일입니다. 정보 변경·재발급 시에는 그 시점부터 유효기간이 다시 계산됩니다. 만료일 전후 갱신 기간 내에 갱신하지 않으면 자동 해지될 수 있으니, 주문 전에 본인 PCCC의 만료일을 확인해 주세요.</li>'
  . '<li>갱신·정보 변경 후에는 관세청이 이메일로 보내는 일회성 인증번호 입력이 필요할 수 있습니다.</li>'
  . '<li>PCCC는 통관 용도로만 사용되며, 마케팅에 사용하지 않습니다.</li></ul>'
  . '<p>문의: support@littleyellowflower.com (평일 10:00–18:00 KST, 영업일 이내 답변)</p>';
