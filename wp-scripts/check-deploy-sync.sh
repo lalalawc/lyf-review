@@ -69,6 +69,24 @@ for jf in sorted((src / 'wp-code-snippets').glob('*.json')):
 readme = (src / 'README-20270101.md').read_text(encoding='utf-8')
 if 'lyf-home-multi-add' not in readme:
     fail.append('README does not list snippet #9 (lyf-home-multi-add)')
+
+# 6) deploy pack truly matches source: deploy-20270101 FILES == wp-mu-plugins
+mu = sorted(x.name for x in (src/'wp-mu-plugins').glob('lyf-*.php'))
+deploy = src/'deploy-20270101'/'deploy.sh'
+if not deploy.is_file():
+    fail.append('deploy-20270101/deploy.sh missing')
+else:
+    m = re.search(r'^FILES="([^"]+)"', deploy.read_text(encoding='utf-8'), re.M)
+    listed_files = sorted(m.group(1).split()) if m else []
+    if listed_files != mu:
+        fail.append(f'deploy FILES {listed_files} != wp-mu-plugins {mu}')
+    if 'wp-mu-plugins' not in deploy.read_text(encoding='utf-8'):
+        fail.append('deploy.sh does not deploy from wp-mu-plugins source of truth')
+# 7) legacy one-off scripts carry current threshold only (covered by #3 scan
+#    over shopify/ and wp/ too); old deploy pack must stay disabled marker
+for rel in ('shopify/shopify-apply.py', 'wp/wp-ddp-pccc.php'):
+    if not (src/rel).is_file():
+        fail.append(f'legacy script missing from repo layout: {rel}')
 for f in fail:
     print('FAIL', f)
 print(f"check-deploy-sync: {'PASS' if not fail else 'FAIL'} ({len(files())} files, {len(fail)} problems)")

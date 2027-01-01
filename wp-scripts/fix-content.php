@@ -38,7 +38,7 @@ foreach ($lines as $key => $L) {
     // merged/deleted again under this line's $ko.
     $ko = null; $dup = null;
     $candidates = get_terms(array('taxonomy' => 'product_cat', 'hide_empty' => false, 'name' => $L[0]));
-    if (is_wp_error($candidates)) { echo "FAIL get_terms $key: " . $candidates->get_error_message() . "\n"; $candidates = array(); }
+    if (is_wp_error($candidates)) { echo "FAIL get_terms $key: " . $candidates->get_error_message() . " -- skipping this line\n"; continue; }
     foreach ($candidates as $t) {
         $slug = urldecode($t->slug);
         echo "TERM ko-candidate $key id={$t->term_id} slug=$slug count={$t->count} lang=" . (function_exists('pll_get_term_language') ? (pll_get_term_language($t->term_id) ?: '(none)') : 'no-polylang') . "\n";

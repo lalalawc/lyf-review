@@ -1,0 +1,68 @@
+#!/bin/bash
+# LYF WP deploy 2027-01-01. Run ON Seoul VM only.
+# Source of truth: ../wp-mu-plugins (ALL 14 files, same names on server).
+# Replaces deploy-20261231-v2 (5-file pack, DANGEROUS: its keep-list would
+# move the other 9 lyf-*.php out of mu-plugins). Old pack is disabled.
+# Usage: bash deploy-20270101/deploy.sh [repo-root]
+set -euo pipefail
+ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
+SRC="$ROOT/wp-mu-plugins"
+WP="${WP_DIR:-/var/www/wp-test}"
+MU="$WP/wp-content/mu-plugins"
+TS=$(date +%Y%m%d-%H%M%S)
+BK="$HOME/backups-deploy-$TS"
+FILES="lyf-cart-drawer.php lyf-drawer-qty-clip-fix.php lyf-fix-20261227.php lyf-free-shipping-auto.php lyf-na-cm-fix.php lyf-notice.php lyf-paypal-usd.php lyf-pccc-confirm.php lyf-pccc-crypto.php lyf-quantity.php lyf-shop-redirect.php lyf-stock-sync.php lyf-store-custom-20261227.php lyf-visual-audit-fix.php"
+KEEP=" $FILES "
+[ -f "$WP/wp-config.php" ] || { echo "ERROR: $WP/wp-config.php not found" >&2; exit 1; }
+[ -d "$MU" ] || { echo "ERROR: $MU not found" >&2; exit 1; }
+for f in $FILES; do [ -f "$SRC/$f" ] || { echo "ERROR: missing $SRC/$f" >&2; exit 1; }; done
+# Refuse if source dir has lyf-*.php not in FILES (drift guard).
+for f in "$SRC"/lyf-*.php; do
+  b=$(basename "$f"); case "$KEEP" in *" $b "*) ;; *) echo "ERROR: $b in wp-mu-plugins but not in deploy FILES; update deploy.sh first" >&2; exit 1;; esac
+done
+if command -v wp >/dev/null 2>&1; then
+  SITEURL=$(wp --path="$WP" option get siteurl 2>/dev/null || echo "")
+  case "$SITEURL" in *store.littleyellowflower.com*) echo "siteurl ok: $SITEURL";;
+    *) echo "ERROR: siteurl '$SITEURL' is not store.littleyellowflower.com; refusing" >&2; exit 1;; esac
+fi
+grep -Eq "^[[:space:]]*define\([[:space:]]*['\"]LYF_PCCC_KEY['\"]" "$WP/wp-config.php" \
+  || { echo "ERROR: LYF_PCCC_KEY not defined; refusing (key generation is a separate, supervised step)" >&2; exit 1; }
+mkdir -p "$BK/mu-plugins-removed"
+cp -a "$MU" "$BK/mu-plugins-before"; cp -a "$WP/wp-config.php" "$BK/wp-config.php.before"
+echo "backup: $BK"
+for f in $FILES; do php -l "$SRC/$f"; done
+cat > "$BK/rollback.sh" <<EOF
+#!/bin/bash
+set -euo pipefail
+MU="$MU"
+for f in $FILES; do rm -f "\$MU/\$f"; done
+rm -rf "\$MU"/.lyf-stage-*
+cp -a "$BK/mu-plugins-before/." "\$MU/"
+echo "rolled back mu-plugins from $BK/mu-plugins-before (wp-config untouched)"
+ls -la "\$MU"
+EOF
+chmod 700 "$BK/rollback.sh"; echo "rollback command: bash $BK/rollback.sh"
+trap 'echo "DEPLOY FAILED. Rollback: bash '"$BK"'/rollback.sh" >&2' ERR
+STAGE="$MU/.lyf-stage-$TS"; mkdir -p "$STAGE"
+for f in $FILES; do cp "$SRC/$f" "$STAGE/$f"; php -l "$STAGE/$f"; done
+# Move stale/duplicate lyf-*.php (incl. old lyf-fix.php / lyf-store-custom.php
+# renamed copies that caused the 2027-01-01 redeclare fatal) OUT, never delete.
+shopt -s nullglob
+for f in "$MU"/lyf-*.php "$MU"/*.bak "$MU"/*.bak-* "$MU"/*.bak.* "$MU"/lyf-*.php.*; do
+  [ -e "$f" ] || continue; base=$(basename "$f")
+  case "$KEEP" in *" $base "*) continue;; esac
+  echo "moving stale file out: $base -> $BK/mu-plugins-removed/"
+  mv "$f" "$BK/mu-plugins-removed/$base"
+done
+shopt -u nullglob
+for f in $FILES; do mv "$STAGE/$f" "$MU/$f"; done
+rmdir "$STAGE"
+for f in $FILES; do php -l "$MU/$f"; done
+ls -la "$MU"
+FAIL=0
+for url in "https://store.littleyellowflower.com/" "https://store.littleyellowflower.com/cart/"; do
+  code=$(curl -sL --max-time 25 -o /dev/null -w "%{http_code}" "$url?lyf_deploy=$TS" || echo 000)
+  echo "curl $url -> $code"; [ "$code" = 200 ] || FAIL=1
+done
+[ "$FAIL" = 0 ] || { echo "SMOKE FAIL. Rollback: bash $BK/rollback.sh" >&2; exit 1; }
+echo "DEPLOY OK backup=$BK"

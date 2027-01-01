@@ -286,3 +286,139 @@ add_action('lyf_stock_reconcile', function() {
 add_action('init', function() {
     if (!wp_next_scheduled('lyf_stock_reconcile')) wp_schedule_event(time() + 3600, 'hourly', 'lyf_stock_reconcile');
 });
+
+/**
+ * Atomic checkout reservation (2027-01-01, GPT review P1).
+ * Sync alone cannot stop two language versions racing for the last unit:
+ * both pass the stock check before either order decrements. So at
+ * checkout validation we RESERVE under the same per-group DB lock:
+ * available = shared_min - sum(active reservations by others); the
+ * check-and-insert is serialised by the lock, so only one racer wins.
+ * Reservation: token (session) => {qty, expires, order_id}. Classic
+ * checkout reserves for 15 min; on order creation it is bound to the
+ * order and extended; released when Woo actually reduces stock, or on
+ * cancel/fail; expired entries are swept in reconcile. Re-running
+ * checkout validation with the same session replaces its own entry
+ * (idempotent), never double-counts itself.
+ */
+function lyf_stock_res_key($group) { return 'lyf_stock_res_' . (int)$group[0]; }
+function lyf_stock_res_token() {
+    if (function_exists('WC') && WC() && WC()->session) {
+        $t = WC()->session->get('lyf_res_token');
+        if (!$t) { $t = bin2hex(random_bytes(8)); WC()->session->set('lyf_res_token', $t); }
+        return $t;
+    }
+    return 'anon-' . md5(isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '');
+}
+function lyf_stock_res_load($group) {
+    if (function_exists('wp_cache_delete')) wp_cache_delete(lyf_stock_res_key($group), 'options');
+    $v = get_option(lyf_stock_res_key($group), array());
+    return is_array($v) ? $v : array();
+}
+/** Returns true if reserved (or nothing to reserve), false if insufficient. */
+function lyf_stock_reserve_cart() {
+    if (!function_exists('WC') || !WC() || !WC()->cart) return true;
+    $sums = array(); $groups = array();
+    foreach (WC()->cart->get_cart() as $item) {
+        $eff = (!empty($item['variation_id']) && lyf_stock_group_for($item['variation_id']))
+            ? $item['variation_id'] : $item['product_id'];
+        $g = lyf_stock_group_for($eff); if (!$g) continue;
+        $groups[$g[0]] = $g;
+        $sums[$g[0]] = (isset($sums[$g[0]]) ? $sums[$g[0]] : 0) + (int)$item['quantity'];
+    }
+    $token = lyf_stock_res_token(); $now = time();
+    foreach ($sums as $first_id => $qty) {
+        $g = $groups[$first_id];
+        $shared = lyf_stock_shared_qty($first_id);
+        if ($shared === null) continue;
+        $owner = lyf_stock_lock_acquire($g, 5);
+        if ($owner === null) return false; // cannot prove availability: fail closed
+        try {
+            $res = lyf_stock_res_load($g); $others = 0;
+            foreach ($res as $tok => $e) {
+                if (!isset($e['expires']) || $e['expires'] < $now) { unset($res[$tok]); continue; }
+                if ($tok !== $token) $others += (int)$e['qty'];
+            }
+            if ($qty > $shared - $others) {
+                update_option(lyf_stock_res_key($g), $res, false);
+                return false;
+            }
+            $res[$token] = array('qty' => $qty, 'expires' => $now + 900,
+                'order_id' => isset($res[$token]['order_id']) ? (int)$res[$token]['order_id'] : 0);
+            update_option(lyf_stock_res_key($g), $res, false);
+        } finally { lyf_stock_lock_release($g, $owner); }
+    }
+    return true;
+}
+function lyf_stock_res_bind_order($order_id) {
+    $token = lyf_stock_res_token();
+    foreach (lyf_stock_groups() as $g) {
+        $owner = lyf_stock_lock_acquire($g, 5); if ($owner === null) continue;
+        try {
+            $res = lyf_stock_res_load($g);
+            if (isset($res[$token])) {
+                $res[$token]['order_id'] = (int)$order_id;
+                $res[$token]['expires'] = time() + 7200;
+                update_option(lyf_stock_res_key($g), $res, false);
+            }
+        } finally { lyf_stock_lock_release($g, $owner); }
+    }
+}
+function lyf_stock_res_release_order($order_id) {
+    foreach (lyf_stock_groups() as $g) {
+        $owner = lyf_stock_lock_acquire($g, 5); if ($owner === null) continue;
+        try {
+            $res = lyf_stock_res_load($g); $changed = false;
+            foreach ($res as $tok => $e) {
+                if (isset($e['order_id']) && (int)$e['order_id'] === (int)$order_id) {
+                    unset($res[$tok]); $changed = true;
+                }
+            }
+            if ($changed) update_option(lyf_stock_res_key($g), $res, false);
+        } finally { lyf_stock_lock_release($g, $owner); }
+    }
+}
+add_action('woocommerce_checkout_process', function() {
+    if (!lyf_stock_reserve_cart()) {
+        $msg = __('Sorry, there is not enough stock available.', 'woocommerce');
+        if (function_exists('wc_add_notice')
+            && (!function_exists('wc_has_notice') || !wc_has_notice($msg, 'error'))) {
+            wc_add_notice($msg, 'error');
+        }
+    }
+}, 15);
+add_action('woocommerce_store_api_checkout_update_order_from_request', function($order, $request) {
+    if (!lyf_stock_reserve_cart()) {
+        $msg = __('Sorry, there is not enough stock available.', 'woocommerce');
+        if (class_exists('Automattic\\WooCommerce\\StoreApi\\Exceptions\\RouteException')) {
+            throw new Automattic\\WooCommerce\\StoreApi\\Exceptions\\RouteException(
+                'lyf_insufficient_stock', $msg, 400);
+        }
+        throw new Exception($msg);
+    }
+}, 15, 2);
+add_action('woocommerce_checkout_order_created', function($order) {
+    if ($order && method_exists($order, 'get_id')) lyf_stock_res_bind_order($order->get_id());
+}, 20);
+add_action('woocommerce_store_api_checkout_order_processed', function($order) {
+    if ($order && method_exists($order, 'get_id')) lyf_stock_res_bind_order($order->get_id());
+}, 20);
+// Stock actually reduced (or order dead): reservation no longer needed,
+// the shared level itself now reflects the sale.
+add_action('woocommerce_reduce_order_stock', function($order) {
+    if ($order && method_exists($order, 'get_id')) lyf_stock_res_release_order($order->get_id());
+}, 20);
+foreach (array('woocommerce_order_status_cancelled', 'woocommerce_order_status_failed') as $hook) {
+    add_action($hook, function($order_id) { lyf_stock_res_release_order($order_id); }, 20);
+}
+// Sweep expired reservations hourly alongside reconcile.
+add_action('lyf_stock_reconcile', function() {
+    $now = time();
+    foreach (lyf_stock_groups() as $g) {
+        $res = lyf_stock_res_load($g); $changed = false;
+        foreach ($res as $tok => $e) {
+            if (!isset($e['expires']) || $e['expires'] < $now) { unset($res[$tok]); $changed = true; }
+        }
+        if ($changed) update_option(lyf_stock_res_key($g), $res, false);
+    }
+}, 30);
