@@ -30,12 +30,20 @@
     <p style="margin:12px 0 4px;"><strong>개인통관고유부호(PCCC) *</strong></p>
     <p style="margin:0 0 8px;">한국 배송 시 필수입니다. P로 시작하는 13자리(P+숫자 12자리), 수령인 본인 명의여야 하며 이름·휴대폰·우편번호와 일치해야 합니다.
       <a href="/pages/pccc-guide">발급 방법 보기</a></p>
-    {%- comment -%} Privacy (GPT 21ece76): never render the saved PCCC back
-      into HTML/input value. Buyer re-enters per checkout; a saved value is
-      only acknowledged masked. Cart attributes are plaintext in Shopify --
-      encrypted storage needs a checkout validation extension (ALL-ISSUES). {%- endcomment -%}
+    {%- comment -%} Privacy / residual risk (GPT 629e78f #1/#2, NOT solved
+      by the theme): cart attributes are PLAINTEXT in Shopify and become
+      order attributes; the full PCCC must stay in the attribute or the
+      order cannot be fulfilled/customs-cleared, so masking-only storage
+      was rejected. Mitigations here: never render the saved PCCC back
+      into HTML/input (masked acknowledgement only), buyer re-enters per
+      checkout, non-KR saves PCCC='', and layout/theme.liquid clears the
+      attributes when the cart is empty (post-checkout / emptied cart).
+      Server-side enforcement + encrypted storage still REQUIRE a
+      Checkout Validation / checkout extension or disabling accelerated
+      checkout in admin -- theme JS can be bypassed (direct /checkout,
+      checkout-page Express buttons). Do not claim this is closed. {%- endcomment -%}
     {% if cart.attributes['PCCC'] != blank %}<p style="margin:0 0 6px;color:#555;">저장된 PCCC: P•••••••••••• (보안을 위해 다시 입력해 주세요)</p>{% endif %}
-    <input type="text" id="lyf-cart-pccc" maxlength="13" placeholder="P123456789012" autocomplete="off"
+    <input type="text" id="lyf-cart-pccc" maxlength="13" placeholder="P123456789012" autocomplete="off" autocapitalize="characters" spellcheck="false"
       style="width:100%;padding:10px;border:1px solid #ccc;border-radius:8px;text-transform:uppercase">
     <p id="lyf-pccc-err" style="display:none;color:#c00;margin:6px 0 0;">PCCC를 P+숫자 12자리로 입력해 주세요.</p>
     <script>
@@ -51,26 +59,50 @@
       // PCCC is never prefilled, so a KR checkout always requires fresh
       // entry+save in this page view; non-KR only needs country saved.
       var saved = !!country && savedCountry===country.value && !isKR();
-      if(country)country.addEventListener('change',function(){ saved=false; err.style.display='none'; sync(); });
-      input.addEventListener('input',function(){ saved=false; err.style.display='none'; });
-      var saving=false; function save(cb){ if(saving){cb(false);return;} saving=true; var c0=country?country.value:'KR',v0=val();
-        fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({attributes:{PCCC:isKR()?val():'',ship_country:country?country.value:'KR'}})})
-          .then(function(r){ saving=false; if((country?country.value:'KR')!==c0||val()!==v0){saved=false;cb(false);return;} saved=r.ok; if(r.ok){ savedCountry=country?country.value:'KR'; savedPccc=isKR()?val():''; } cb(r.ok); }).catch(function(){ saving=false; saved=false; cb(false); });
+      // Race guard (GPT 629e78f #3): every edit bumps editSeq; a save
+      // request captures a snapshot + seq. A response whose seq is no
+      // longer current is STALE: it must not set saved/savedCountry/
+      // savedPccc for the newer input, and its callback is flagged
+      // stale so handlers do not flash an error for superseded input.
+      var editSeq=0;
+      if(country)country.addEventListener('change',function(){ editSeq++; saved=false; err.style.display='none'; sync(); });
+      input.addEventListener('input',function(){ editSeq++; saved=false; err.style.display='none'; });
+      function save(cb){
+        var seq=editSeq, snapCountry=country?country.value:'KR', snapPccc=snapCountry==='KR'?val():'';
+        fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},
+          body:JSON.stringify({attributes:{PCCC:snapPccc,ship_country:snapCountry}})})
+          .then(function(r){ return r.ok ? r.json().catch(function(){return null;}) : null; })
+          .then(function(cart){
+            if(seq!==editSeq){ cb(false,true); return; } // stale: newer edit wins
+            // Readback: only trust saved when the returned cart attributes
+            // match the snapshot exactly.
+            var attrs=(cart&&cart.attributes)||{};
+            var ok=!!cart && (attrs.PCCC||'')===snapPccc && (attrs.ship_country||'')===snapCountry;
+            saved=ok;
+            if(ok){ savedCountry=snapCountry; savedPccc=snapPccc; }
+            cb(ok,false);
+          }).catch(function(){ if(seq!==editSeq){ cb(false,true); return; } saved=false; cb(false,false); });
       }
       document.addEventListener('click',function(e){
         var t=e.target.closest('[name="checkout"], .cart__checkout-button, .shopify-payment-button, .additional-checkout-buttons, [data-shopify="payment-button"]');
         if(!t || saved) return;
         if(!valid()){ e.preventDefault(); e.stopPropagation(); err.style.display='block'; input.focus(); return; }
         e.preventDefault(); e.stopPropagation();
-        save(function(ok){ if(ok){ t.click(); } else { err.style.display='block'; } });
+        save(function(ok,stale){ if(stale) return; if(ok){ t.click(); } else { err.style.display='block'; } });
       },true);
       document.addEventListener('submit',function(e){
-        var f=e.target;
-        if(!f.action || f.action.indexOf('/cart')===-1 || saved || !f.querySelector('[name="checkout"]')) return;
+        // Narrow gate (GPT 629e78f #4): intercept ONLY a checkout submit.
+        // Quantity update / remove submits share the /cart form and also
+        // contain a checkout button, so form contents prove nothing --
+        // the submitter must be the checkout button itself. A submit
+        // with no submitter (Enter in a quantity field) is not checkout.
+        var f=e.target, sub=e.submitter;
+        if(saved || !sub || sub.name!=='checkout') return;
+        var action=''; try{ action=new URL(f.action,location.href).pathname; }catch(_){ return; }
+        if(action!=='/cart' && action!=='/checkout') return;
         if(!valid()){ e.preventDefault(); err.style.display='block'; input.focus(); return; }
         e.preventDefault();
-        save(function(ok){ if(ok){ f.submit(); } else { err.style.display='block'; } });
+        save(function(ok,stale){ if(stale) return; if(ok){ saved=true; if(f.requestSubmit) f.requestSubmit(sub); else f.submit(); } else { err.style.display='block'; } });
       },true);
     })();
     </script>

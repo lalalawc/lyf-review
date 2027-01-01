@@ -1,20 +1,65 @@
 <?php
 // WP content fix 2026-12-31. Run ON VM: wp eval-file fix-content.php --path=/var/www/wp-test
 // Idempotent: every step checks current state first, prints SKIP/CHANGE. No CJ/Jeju/gift-wrap/price changes.
+// GPT 629e78f #20: mandatory backup before any write (backup failure =
+// abort, nothing changed), every content/meta write readback-verified,
+// first write failure stops with exit 1. Missing targets are counted
+// and also make the final exit code 1 (no silent partial success).
 if (!defined('ABSPATH')) { fwrite(STDERR, "run via wp eval-file\n"); exit(1); }
 $log = function ($m) { echo $m . "\n"; };
 $changed = 0;
+$warn = 0;
+
+/* ---- mandatory backup: all pages/products + product_cat terms ---- */
+$lyf_backup_dir = getenv('LYF_BACKUP_DIR') ?: dirname(ABSPATH) . '/lyf-backups';
+if (!is_dir($lyf_backup_dir) && !mkdir($lyf_backup_dir, 0700, true)) {
+    fwrite(STDERR, "FAIL cannot create backup dir $lyf_backup_dir, aborting before any write\n");
+    exit(1);
+}
+$lyf_snapshot = array('posts' => array(), 'terms' => array());
+foreach (get_posts(array('post_type' => array('page', 'product'), 'posts_per_page' => -1,
+        'post_status' => array('publish', 'draft', 'private', 'pending'))) as $bp) {
+    $lyf_snapshot['posts'][] = array('id' => (int) $bp->ID, 'type' => $bp->post_type,
+        'slug' => $bp->post_name, 'status' => $bp->post_status,
+        'post_content' => $bp->post_content,
+        '_weight' => get_post_meta($bp->ID, '_weight', true),
+        'product_cat' => wp_get_object_terms($bp->ID, 'product_cat', array('fields' => 'ids')));
+}
+$lyf_terms = get_terms(array('taxonomy' => 'product_cat', 'hide_empty' => false));
+if (!is_wp_error($lyf_terms)) {
+    foreach ($lyf_terms as $bt) {
+        $lyf_snapshot['terms'][] = array('term_id' => (int) $bt->term_id,
+            'name' => $bt->name, 'slug' => $bt->slug, 'count' => (int) $bt->count);
+    }
+}
+$lyf_backup_file = $lyf_backup_dir . '/fix-content-' . date('Ymd-His') . '.json';
+if (file_put_contents($lyf_backup_file, json_encode($lyf_snapshot, JSON_UNESCAPED_UNICODE)) === false
+    || !is_file($lyf_backup_file) || filesize($lyf_backup_file) === 0) {
+    fwrite(STDERR, "FAIL backup write failed ($lyf_backup_file), aborting before any write\n");
+    exit(1);
+}
+@chmod($lyf_backup_file, 0600);
+echo "backup $lyf_backup_file\n";
+function lyf_fail_stop($msg) {
+    global $lyf_backup_file;
+    echo "FAIL $msg, stopping (backup: $lyf_backup_file)\n";
+    exit(1);
+}
 
 function lyf_page($slug) {
+    global $warn;
     $p = get_page_by_path($slug, OBJECT, 'page');
-    if (!$p) { echo "WARN page not found: $slug\n"; }
+    if (!$p) { echo "WARN page not found: $slug\n"; $warn++; }
     return $p;
 }
 function lyf_update($post, $new, $label) {
     global $changed;
     if ($new === $post->post_content) { echo "SKIP $label (already)\n"; return; }
     $r = wp_update_post(array('ID' => $post->ID, 'post_content' => $new), true);
-    if (is_wp_error($r)) { echo "FAIL $label: " . $r->get_error_message() . "\n"; return; }
+    if (is_wp_error($r)) lyf_fail_stop("$label: " . $r->get_error_message());
+    clean_post_cache($post->ID);
+    $back = get_post($post->ID);
+    if (!$back || $back->post_content !== $new) lyf_fail_stop("$label readback mismatch (post {$post->ID})");
     $changed++; echo "CHANGE $label (post {$post->ID})\n";
     $post->post_content = $new;
 }
@@ -38,7 +83,7 @@ foreach ($lines as $key => $L) {
     // merged/deleted again under this line's $ko.
     $ko = null; $dup = null;
     $candidates = get_terms(array('taxonomy' => 'product_cat', 'hide_empty' => false, 'name' => $L[0]));
-    if (is_wp_error($candidates)) { echo "FAIL get_terms $key: " . $candidates->get_error_message() . " -- skipping this line\n"; continue; }
+    if (is_wp_error($candidates)) lyf_fail_stop("get_terms $key: " . $candidates->get_error_message());
     foreach ($candidates as $t) {
         $slug = urldecode($t->slug);
         echo "TERM ko-candidate $key id={$t->term_id} slug=$slug count={$t->count} lang=" . (function_exists('pll_get_term_language') ? (pll_get_term_language($t->term_id) ?: '(none)') : 'no-polylang') . "\n";
@@ -53,15 +98,16 @@ foreach ($lines as $key => $L) {
             echo "CHANGE product $pid moved dup-term {$dup->term_id} -> {$ko->term_id}\n"; $changed++;
         }
         $del = wp_delete_term($dup->term_id, 'product_cat');
-        echo ($del === true ? "CHANGE deleted duplicate term {$dup->term_id} ({$dup->slug})\n" : "FAIL delete dup term {$dup->term_id}\n");
-        if ($del === true) $changed++;
+        if ($del !== true) lyf_fail_stop("delete dup term {$dup->term_id}");
+        if (get_term($dup->term_id, 'product_cat')) lyf_fail_stop("dup term {$dup->term_id} still exists after delete");
+        echo "CHANGE deleted duplicate term {$dup->term_id} ({$dup->slug})\n"; $changed++;
     }
     $ids = array('ko' => $ko ? (int) $ko->term_id : 0);
     foreach (array('en' => array($L[1], $L[3]), 'ja' => array($L[2], $L[4])) as $lang => $ns) {
         $t = get_term_by('slug', $ns[1], 'product_cat');
         if (!$t) {
             $r = wp_insert_term($ns[0], 'product_cat', array('slug' => $ns[1]));
-            if (is_wp_error($r)) { echo "FAIL create $lang term {$ns[1]}: " . $r->get_error_message() . "\n"; $t = null; }
+            if (is_wp_error($r)) lyf_fail_stop("create $lang term {$ns[1]}: " . $r->get_error_message());
             else { $t = get_term($r['term_id'], 'product_cat'); echo "CHANGE created $lang term {$ns[0]} ({$ns[1]}) id={$t->term_id}\n"; $changed++; }
         } else { echo "SKIP $lang term {$ns[1]} exists id={$t->term_id}\n"; }
         $ids[$lang] = $t ? (int) $t->term_id : 0;
@@ -83,7 +129,7 @@ foreach ($lines as $key => $L) {
         foreach ($L[5] as $base) {
             $slug = $base . '-' . $lang;
             $prod = get_page_by_path($slug, OBJECT, 'product');
-            if (!$prod) { echo "WARN product not found $slug\n"; continue; }
+            if (!$prod) { echo "WARN product not found $slug\n"; $warn++; continue; }
             $cur = wp_get_object_terms($prod->ID, 'product_cat', array('fields' => 'ids'));
             if (in_array($ids[$lang], array_map('intval', $cur), true)) { echo "SKIP $slug already in cat {$ids[$lang]}\n"; }
             else { wp_set_object_terms($prod->ID, array($ids[$lang]), 'product_cat', true); echo "CHANGE $slug -> cat {$ids[$lang]}\n"; $changed++; }
@@ -255,7 +301,7 @@ $specs = array( // base => [en line, ja line, weight kg]
 foreach ($specs as $base => $sp) {
     foreach (array('en' => $sp[0], 'ja' => $sp[1]) as $lang => $line) {
         $prod = get_page_by_path($base . '-' . $lang, OBJECT, 'product');
-        if (!$prod) { echo "WARN product $base-$lang not found\n"; continue; }
+        if (!$prod) { echo "WARN product $base-$lang not found\n"; $warn++; continue; }
         if (strpos($prod->post_content, 'lyf-size-weight') === false) {
             lyf_update($prod, rtrim($prod->post_content) . "\n<p class=\"lyf-size-weight\">" . $line . "</p>\n", "$base-$lang size/weight line");
         } else echo "SKIP $base-$lang size/weight line exists\n";
@@ -268,10 +314,11 @@ $ko_slugs = array('cream-cloud' => '크림-클라우드-스퀴시', 'mist-blue' 
 foreach ($specs as $base => $sp) {
     foreach (array($ko_slugs[$base], $base . '-en', $base . '-ja') as $slug) {
         $prod = get_page_by_path($slug, OBJECT, 'product');
-        if (!$prod) { echo "WARN weight product $slug not found\n"; continue; }
+        if (!$prod) { echo "WARN weight product $slug not found\n"; $warn++; continue; }
         $cur = get_post_meta($prod->ID, '_weight', true);
         if ((string) $cur === $sp[2]) { echo "SKIP weight $slug already {$sp[2]}\n"; continue; }
         update_post_meta($prod->ID, '_weight', $sp[2]);
+        if ((string) get_post_meta($prod->ID, '_weight', true) !== $sp[2]) lyf_fail_stop("weight readback $slug");
         echo "CHANGE weight $slug $cur -> {$sp[2]}kg\n"; $changed++;
     }
 }
@@ -310,6 +357,23 @@ if ($p = lyf_page('shipping-returns-ja')) {
     else echo "SKIP ja USD150 note exists\n";
 }
 
+/* ---------- 14. PCCC renewal wording unified (#23, neutral) ---------- */
+// Canonical (same sentence in wp/wp-ddp-pccc.php guide and Shopify
+// shopify-pages-source.py pccc-guide): birthday +/-30 days renewal,
+// may be cancelled after the window. Normalize older variants in place.
+$lyf_renew_canonical = 'PCCC는 매년 본인 생일 전후 30일 이내에 갱신해 주세요. 갱신 기간이 지나면 PCCC가 해지될 수 있으니, 주문 전에 유효한지 확인해 주세요.';
+$lyf_renew_variants = array(
+    '2027년부터 PCCC는 매년 생일 전후 30일 이내에 갱신이 필요합니다. 기간 내 갱신하지 않으면 만료 후 자동 해지될 수 있으니, 주문 전에 유효한지 확인해 주세요.',
+    'PCCC 유효기간은 발급 시점에 따라 다릅니다. 2026년 이후 신규 발급분은 발급일로부터 1년, 2026년 이전 발급분은 2027년 본인 생일이 최초 만료일입니다. 정보 변경·재발급 시에는 그 시점부터 유효기간이 다시 계산됩니다. 만료일 전후 갱신 기간 내에 갱신하지 않으면 자동 해지될 수 있으니, 주문 전에 본인 PCCC의 만료일을 확인해 주세요.',
+);
+foreach (get_posts(array('post_type' => array('page', 'product'), 'posts_per_page' => -1,
+        'post_status' => array('publish', 'draft', 'private', 'pending'))) as $rp) {
+    $c = $rp->post_content;
+    foreach ($lyf_renew_variants as $variant) $c = str_replace($variant, $lyf_renew_canonical, $c);
+    if ($c !== $rp->post_content) lyf_update($rp, $c, 'PCCC renewal wording ' . urldecode($rp->post_name));
+}
+
 flush_rewrite_rules(false);
 if (function_exists('wp_cache_flush')) wp_cache_flush();
-echo "DONE changed=$changed\n";
+echo "DONE changed=$changed warn=$warn backup=$lyf_backup_file\n";
+if ($warn) { echo "DONE WITH $warn WARNINGS (missing targets above)\n"; exit(1); }

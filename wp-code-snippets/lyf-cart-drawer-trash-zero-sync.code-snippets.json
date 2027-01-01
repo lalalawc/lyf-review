@@ -6,7 +6,7 @@
       "id": 8,
       "name": "LYF 购物车抽屉删除与数量归零同步修复",
       "code": "/**\n * LYF cart drawer trash/zero sync — SUPERSEDED 2027-01-01.\n * Drawer quantity/trash is now handled once, by data-key, in\n * wp-mu-plugins/lyf-cart-drawer.php (server-rendered trash button)\n * + lyf-quantity.php (single ajax handler, per-key busy dedupe).\n * This snippet intentionally registers nothing: its old Store-API\n * handler matched drawer rows by product-name heuristics and raced\n * the mu-plugin handler (double updates, wrong line on duplicate\n * names). Disable/delete snippet #8 on deploy; importing this inert\n * version is also safe.\n */\n",
-      "active": true,
+      "active": false,
       "modified": "2027-01-01 06:57:43",
       "created_by": 2,
       "updated_by": 2,

@@ -163,12 +163,35 @@ function lyf_store_customs_auth_encrypted($order, $auth) {
 /** Immediate purge: call after successful customs confirmation / consumption.
    $save=false defers persistence to the caller's single $order->save()
    (confirm flow: purge only AFTER final lock-ownership check, so no meta
-   is written before that check). */
+   is written before that check) and returns null (unverified here).
+   With $save=true (GPT 629e78f #12): check save_meta_data() and verify
+   by cache-cleared fresh reread that all three OTP rows are actually
+   gone; returns true only then. A failed/unverifiable purge returns
+   false and is logged -- callers must not count it as purged. */
 function lyf_purge_customs_auth($order, $save = true) {
     $order->delete_meta_data('_billing_customs_auth');
     $order->delete_meta_data('_billing_customs_auth_enc');
     $order->delete_meta_data('_billing_customs_auth_expires');
-    if ($save) $order->save_meta_data();
+    if (!$save) return null;
+    $oid = method_exists($order, 'get_id') ? (int) $order->get_id() : 0;
+    if ($order->save_meta_data() === false) {
+        error_log('LYF OTP purge: save_meta_data failed for order ' . $oid . '; OTP may remain, retry scheduled by caller.');
+        return false;
+    }
+    $fresh = $oid > 0 && function_exists('lyf_pccc_fresh_order')
+        ? lyf_pccc_fresh_order($oid) : null;
+    if (!$fresh) {
+        error_log('LYF OTP purge: fresh reread unavailable for order ' . $oid . '; purge NOT verified.');
+        return false;
+    }
+    foreach (array('_billing_customs_auth', '_billing_customs_auth_enc',
+                   '_billing_customs_auth_expires') as $k) {
+        if (lyf_order_meta_all_values($fresh, $k)) {
+            error_log('LYF OTP purge: verify failed for order ' . $oid . ', key ' . $k . ' still present.');
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Purge OTP the moment PCCC confirmation succeeds (existing confirm flow
@@ -177,7 +200,16 @@ add_action('woocommerce_order_object_updated_props', function ($order) {
     if ($order instanceof WC_Order && $order->get_meta('pccc_confirmed') === 'yes') {
         if ((string) $order->get_meta('_billing_customs_auth_enc') !== ''
             || (string) $order->get_meta('_billing_customs_auth') !== '') {
-            lyf_purge_customs_auth($order);
+            if (lyf_purge_customs_auth($order) !== true) {
+                // Not verified purged: retry via the expiry-sweep
+                // continuation instead of assuming it is gone.
+                error_log('LYF OTP purge after buyer confirmation not verified for order '
+                    . (int) $order->get_id() . '; retry scheduled.');
+                if (function_exists('wp_schedule_single_event')
+                    && !wp_next_scheduled('lyf_purge_expired_customs_auth_continue')) {
+                    wp_schedule_single_event(time() + 60, 'lyf_purge_expired_customs_auth_continue');
+                }
+            }
         }
     }
 });
@@ -197,51 +229,78 @@ function lyf_purge_expired_customs_auth_run() {
         update_option('lyf_otp_cleanup_alert', array('time' => time(), 'reason' => 'wc_get_orders_missing'), false);
         return;
     }
-    // Paginated sweep: purged orders drop out of the query, so loop batches
-    // until none remain or the safety cap is hit; record the run.
+    // Paginated sweep: verified-purged orders drop out of the query, so
+    // loop batches until none remain or the safety cap is hit. Only a
+    // verified purge counts (GPT 629e78f #12); failures are logged,
+    // excluded from re-querying within this run (they would otherwise
+    // refill every batch), and retried via the continuation event.
     $batch_size = 200;
     $max_batches = 50; // up to 10,000 orders per run
     $purged = 0;
+    $failed = 0;
+    $failed_ids = array();
     $batches = 0;
     $hit_cap = false;
-    while ($batches < $max_batches) {
-        $orders = wc_get_orders(array(
-            'type' => 'shop_order',
-            'limit' => $batch_size,
-            'meta_query' => array(array(
-                'key' => '_billing_customs_auth_expires',
-                'value' => time(),
-                'compare' => '<=',
-                'type' => 'NUMERIC',
-            )),
-        ));
-        if (empty($orders)) {
-            break;
-        }
-        $batches++;
-        foreach ($orders as $order) {
-            if ($order instanceof WC_Order) {
-                lyf_purge_customs_auth($order);
-                $purged++;
+    $queries = array(
+        // Expired OTP.
+        array(array(
+            'key' => '_billing_customs_auth_expires',
+            'value' => time(),
+            'compare' => '<=',
+            'type' => 'NUMERIC',
+        )),
+        // Buyer-confirmed orders still holding an OTP (immediate purge
+        // failed/unverified earlier; do not wait for expiry).
+        array('relation' => 'AND',
+            array('key' => 'pccc_confirmed', 'value' => 'yes'),
+            array('key' => '_billing_customs_auth_enc', 'compare' => 'EXISTS')),
+    );
+    foreach ($queries as $meta_query) {
+        while ($batches < $max_batches) {
+            $orders = wc_get_orders(array(
+                'type' => 'shop_order',
+                'limit' => $batch_size,
+                'meta_query' => $meta_query,
+            ));
+            if (empty($orders)) break;
+            $fresh = array();
+            foreach ($orders as $order) {
+                if ($order instanceof WC_Order
+                    && !isset($failed_ids[(int) $order->get_id()])) {
+                    $fresh[] = $order;
+                }
             }
-        }
-        if (count($orders) < $batch_size) {
-            break;
-        }
-        if ($batches >= $max_batches) {
-            $hit_cap = true;
+            if (!$fresh) break; // only known failures remain this run
+            $batches++;
+            foreach ($fresh as $order) {
+                if (lyf_purge_customs_auth($order) === true) {
+                    $purged++;
+                } else {
+                    $failed++;
+                    $failed_ids[(int) $order->get_id()] = true;
+                    error_log('LYF OTP cleanup: purge not verified for order '
+                        . (int) $order->get_id() . '; not counted, retry scheduled.');
+                }
+            }
+            if (count($orders) < $batch_size) break;
+            if ($batches >= $max_batches) $hit_cap = true;
         }
     }
     update_option('lyf_otp_cleanup_last', array(
         'time' => time(),
         'purged' => $purged,
+        'failed' => $failed,
         'batches' => $batches,
         'hit_cap' => $hit_cap,
     ), false);
-    if ($hit_cap) {
+    if ($hit_cap || $failed > 0) {
         // Auto-reschedule immediate continuation + alert record.
         update_option('lyf_otp_cleanup_alert', array(
-            'time' => time(), 'reason' => 'hit_cap', 'purged' => $purged,
+            'time' => time(),
+            'reason' => $hit_cap ? 'hit_cap' : 'purge_verify_failed',
+            'purged' => $purged,
+            'failed' => $failed,
+            'failed_ids' => array_keys($failed_ids),
         ), false);
         // Independent continuation hook: not blocked by the periodic event.
         if (!wp_next_scheduled('lyf_purge_expired_customs_auth_continue')) {

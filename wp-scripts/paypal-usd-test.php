@@ -71,4 +71,65 @@ check('expired session pccc rejected', lyf_pp_session_pccc(), '');
 WC()->session->set('lyf_pccc_enc', lyf_pccc_encrypt('P123456789012'));
 WC()->session->set('lyf_pccc_enc_at', null);
 check('legacy no-timestamp pccc rejected', lyf_pp_session_pccc(), '');
+// Item-line rounding (GPT 629e78f #5): sum(unit*qty) must equal
+// item_total exactly, order total must not move.
+function lyf_pp_items_sum_cents($items) {
+    $s = 0;
+    foreach ($items as $it) $s += (int)round((float)$it['unit_amount']['value'] * 100) * (int)$it['quantity'];
+    return $s;
+}
+function lyf_pp_body_with_items($items, $item_total_krw, $shipping_krw) {
+    return array('purchase_units' => array(array(
+        'amount' => array('currency_code' => 'KRW',
+            'value' => (string)($item_total_krw + $shipping_krw),
+            'breakdown' => array(
+                'item_total' => array('currency_code' => 'KRW', 'value' => (string)$item_total_krw),
+                'shipping' => array('currency_code' => 'KRW', 'value' => (string)$shipping_krw))),
+        'items' => $items,
+        'shipping' => array('address' => array('country_code' => 'KR')))));
+}
+// Fallback rate 1450, unit 12,900 x2: unit converts to 8.90 (x2=17.80)
+// but item_total 25,800 converts to 17.79; residual -1 cent must land
+// on a product line (split 1x8.90 + 1x8.89), total stays 17.79.
+$out = lyf_pp_convert_body(lyf_pp_body_with_items(array(
+    array('name' => 'A', 'quantity' => '2',
+        'unit_amount' => array('currency_code' => 'KRW', 'value' => '12900')),
+), 25800, 0));
+$pu = $out['purchase_units'][0];
+check('12900x2 total unchanged', $pu['amount']['value'], '17.79');
+check('12900x2 items sum == item_total',
+    lyf_pp_items_sum_cents($pu['items']),
+    (int)round((float)$pu['amount']['breakdown']['item_total']['value'] * 100));
+check('12900x2 quantity preserved',
+    array_sum(array_map(function ($it) { return (int)$it['quantity']; }, $pu['items'])), 2);
+// Multi-item multi-quantity with paid shipping. Units convert to
+// 8.90x2 + 22.00x3 + 22.69 = 106.49 vs item_total 106.48, so the
+// -1 cent residual must be absorbed by a product line.
+$out = lyf_pp_convert_body(lyf_pp_body_with_items(array(
+    array('name' => 'Cream', 'quantity' => '2',
+        'unit_amount' => array('currency_code' => 'KRW', 'value' => '12900')),
+    array('name' => 'Mist', 'quantity' => '3',
+        'unit_amount' => array('currency_code' => 'KRW', 'value' => '31900')),
+    array('name' => 'Honey', 'quantity' => '1',
+        'unit_amount' => array('currency_code' => 'KRW', 'value' => '32900')),
+), 12900 * 2 + 31900 * 3 + 32900, 5000));
+$pu = $out['purchase_units'][0];
+check('multi items sum == item_total',
+    lyf_pp_items_sum_cents($pu['items']),
+    (int)round((float)$pu['amount']['breakdown']['item_total']['value'] * 100));
+check('multi total == item_total + shipping',
+    (int)round((float)$pu['amount']['value'] * 100),
+    (int)round((float)$pu['amount']['breakdown']['item_total']['value'] * 100)
+        + (int)round((float)$pu['amount']['breakdown']['shipping']['value'] * 100));
+check('multi items all USD',
+    count(array_filter($pu['items'], function ($it) {
+        return $it['unit_amount']['currency_code'] !== 'USD'; })), 0);
+// Irreconcilable lines (KRW lines never matched item_total) fail closed.
+try {
+    lyf_pp_convert_body(lyf_pp_body_with_items(array(
+        array('name' => 'X', 'quantity' => '1',
+            'unit_amount' => array('currency_code' => 'KRW', 'value' => '1000')),
+    ), 59900, 0));
+    check('irreconcilable items blocked', 'no-throw', 'throw');
+} catch (Exception $e) { check('irreconcilable items blocked', 'throw', 'throw'); }
 exit($fail ? 1 : 0);

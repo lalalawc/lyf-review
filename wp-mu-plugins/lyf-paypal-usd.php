@@ -74,6 +74,88 @@ function lyf_pp_convert_body($data){
         $data['breakdown']['item_total']['value']=number_format($item,2,'.','');
         $data['breakdown']['item_total']['currency_code']='USD';
     }
+    // Item lines (GPT 629e78f #5): PayPal requires
+    // sum(unit_amount * quantity) == breakdown.item_total exactly.
+    // Converting each unit price independently breaks that for qty > 1
+    // (KRW 12,900 x2 at 1450: unit 8.90 x2 = 17.80, item_total 17.79).
+    // Distribute the rounding residual (a few cents at most) onto the
+    // product lines without moving the order total: qty-1 lines absorb
+    // one cent each round-robin; any remainder splits one multi-qty
+    // line into (qty-1) at the converted unit + 1 at unit+residual.
+    if (isset($data['items'],$data['amount']['breakdown']['item_total']['value'])
+        && is_array($data['items']) && $data['items']
+        && ($data['amount']['currency_code']??'')==='USD') {
+        $target=(int)round((float)$data['amount']['breakdown']['item_total']['value']*100);
+        $lines=array(); $sum=0; $total_qty=0;
+        foreach ($data['items'] as $i=>$it) {
+            if (!is_array($it) || !isset($it['unit_amount']['value'],$it['quantity'])
+                || !is_numeric($it['unit_amount']['value']) || !is_numeric($it['quantity'])) {
+                throw new Exception('PayPal item line missing unit_amount/quantity; refusing conversion.');
+            }
+            $qty=(int)$it['quantity'];
+            $unit=(int)round((float)$it['unit_amount']['value']*100);
+            if ($qty<1) throw new Exception('PayPal item quantity invalid; refusing conversion.');
+            $lines[$i]=array('qty'=>$qty,'unit'=>$unit);
+            $sum+=$unit*$qty; $total_qty+=$qty;
+        }
+        $residual=$target-$sum;
+        if ($residual!==0) {
+            // Rounding residual is bounded by ~0.5 cent per unit plus the
+            // item_total rounding. Anything larger means the KRW lines
+            // never reconciled with item_total; fail closed instead of
+            // mangling unit prices or silently changing the charge.
+            if (abs($residual)>$total_qty+1) {
+                throw new Exception('PayPal item lines do not reconcile with item_total.');
+            }
+            $step=$residual>0?1:-1;
+            // Pass 1: qty-1 lines, one cent each, round-robin.
+            $guard=0;
+            while ($residual!==0 && $guard++<1000) {
+                $progress=false;
+                foreach ($lines as $i=>$l) {
+                    if ($residual===0) break;
+                    if ($l['qty']===1 && $l['unit']>0 && $l['unit']+$step>0) {
+                        $lines[$i]['unit']+=$step; $residual-=$step; $progress=true;
+                    }
+                }
+                if (!$progress) break;
+            }
+            // Pass 2: split a multi-qty line for the remainder.
+            $split=null;
+            if ($residual!==0) {
+                foreach ($lines as $i=>$l) {
+                    if ($l['qty']>1 && $l['unit']>0 && $l['unit']+$residual>0) {
+                        $split=array('index'=>$i,'unit'=>$l['unit']+$residual);
+                        $lines[$i]['qty']-=1;
+                        $residual=0;
+                        break;
+                    }
+                }
+            }
+            if ($residual!==0) {
+                throw new Exception('PayPal item rounding residual cannot be allocated.');
+            }
+            foreach ($lines as $i=>$l) {
+                $data['items'][$i]['unit_amount']['value']=number_format($l['unit']/100,2,'.','');
+                $data['items'][$i]['unit_amount']['currency_code']='USD';
+                $data['items'][$i]['quantity']=is_string($data['items'][$i]['quantity'])
+                    ? (string)$l['qty'] : $l['qty'];
+            }
+            if ($split!==null) {
+                $extra=$data['items'][$split['index']];
+                $extra['unit_amount']['value']=number_format($split['unit']/100,2,'.','');
+                $extra['unit_amount']['currency_code']='USD';
+                $extra['quantity']=is_string($extra['quantity']) ? '1' : 1;
+                $data['items'][]=$extra;
+            }
+            // Verify before sending: lines must now sum to item_total.
+            $check=0;
+            foreach ($data['items'] as $it) {
+                $check+=(int)round((float)$it['unit_amount']['value']*100)*(int)$it['quantity'];
+            }
+            if ($check!==$target) throw new Exception('PayPal item_total verification failed.');
+        }
+    }
     return $data;
 }
 // SDK must load USD to match create-order currency
@@ -85,17 +167,41 @@ add_filter('woocommerce_paypal_payments_create_order_request_body_data', 'lyf_pp
 add_filter('woocommerce_paypal_payments_patch_order_request_body_data', 'lyf_pp_convert_body', 99);
 // Some versions use these names
 add_filter('woocommerce_paypal_payments_create_order_request_data', 'lyf_pp_convert_body', 99);
-// Order note/meta
+// Order note/meta (GPT 629e78f #6): at checkout_processed nothing has
+// been captured yet, so this is an ESTIMATE only -- never label it
+// "charged". The charged meta/note is written exclusively from
+// woocommerce_payment_complete (fires after successful payment/capture).
 add_action('woocommerce_checkout_order_processed', function($order_id){
     $order=wc_get_order($order_id); if(!$order) return;
     if ($order->get_currency()==='KRW' && strpos((string)$order->get_payment_method(),'ppcp')===0){
         $usd=number_format($order->get_total()/lyf_pp_rate(),2,'.','');
-        $order->update_meta_data('_lyf_paypal_charged_currency','USD');
-        $order->update_meta_data('_lyf_paypal_charged_amount_usd',$usd);
+        $order->update_meta_data('_lyf_paypal_estimated_currency','USD');
+        $order->update_meta_data('_lyf_paypal_estimated_amount_usd',$usd);
         $order->update_meta_data('_lyf_paypal_krw_usd_rate',lyf_pp_rate());
-        $order->add_order_note(sprintf('PayPal KRW not supported: charged USD %s (KRW %s / %s).',$usd,$order->get_total(),lyf_pp_rate()));
+        $order->add_order_note(sprintf('PayPal KRW not supported: estimated USD %s (KRW %s / %s); not yet captured.',$usd,$order->get_total(),lyf_pp_rate()));
         $order->save();
     }
+}, 99);
+add_action('woocommerce_payment_complete', function($order_id){
+    $order=wc_get_order($order_id); if(!$order) return;
+    if ($order->get_currency()!=='KRW' || strpos((string)$order->get_payment_method(),'ppcp')!==0) return;
+    if ($order->get_meta('_lyf_paypal_charged_amount_usd')) return; // idempotent
+    // Prefer the estimate recorded when the PayPal order was created;
+    // express orders may have no estimate, then derive at current rate
+    // and say so. Either way this records the USD amount of the PayPal
+    // order that was just paid; reconcile against the PayPal txn id.
+    $usd=(string)$order->get_meta('_lyf_paypal_estimated_amount_usd');
+    $source='estimate recorded at checkout';
+    if ($usd==='' || !is_numeric($usd)) {
+        $usd=number_format($order->get_total()/lyf_pp_rate(),2,'.','');
+        $source='derived at payment-complete rate, no checkout estimate';
+    }
+    $order->update_meta_data('_lyf_paypal_charged_currency','USD');
+    $order->update_meta_data('_lyf_paypal_charged_amount_usd',$usd);
+    $txn=method_exists($order,'get_transaction_id') ? (string)$order->get_transaction_id() : '';
+    $order->add_order_note(sprintf('PayPal payment completed/captured: charged USD %s (%s%s).',
+        $usd,$source,$txn!=='' ? ', txn '.$txn : ''));
+    $order->save();
 }, 99);
 // Checkout notice for Korean shoppers
 add_action('woocommerce_review_order_before_payment', function(){

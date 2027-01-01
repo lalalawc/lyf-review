@@ -28,6 +28,7 @@ class LyfTestOrder {
 function wc_get_order($id) { return new LyfTestOrder(); }
 class LyfTestWpdb {
     public $options = 'wp_options'; public $postmeta = 'wp_postmeta';
+    public $last_args = array();
     public function delete($table, $where) {
         $k = $where['option_name'];
         if (isset($GLOBALS['lyf_opts'][$k]) && $GLOBALS['lyf_opts'][$k] === $where['option_value']) {
@@ -35,7 +36,39 @@ class LyfTestWpdb {
         }
         return 0;
     }
+    public function prepare($sql) {
+        $this->last_args = array_slice(func_get_args(), 1);
+        return $sql;
+    }
+    public function query($sql) {
+        // Emulate atomic LEAST on _stock: args are (qty, post_id).
+        if (!empty($GLOBALS['lyf_fail_least'])) return false;
+        list($qty, $id) = $this->last_args;
+        if (isset($GLOBALS['lyf_postmeta'][$id]['_stock'])) {
+            $GLOBALS['lyf_postmeta'][$id]['_stock'] =
+                min((int)$GLOBALS['lyf_postmeta'][$id]['_stock'], (int)$qty);
+        }
+        return 1;
+    }
 }
+// Postmeta store + stock write stubs with failure injection (GPT #7/#8).
+$GLOBALS['lyf_postmeta'] = array();
+function get_post_meta($id, $k, $single = false) {
+    return isset($GLOBALS['lyf_postmeta'][$id][$k]) ? $GLOBALS['lyf_postmeta'][$id][$k] : '';
+}
+function update_post_meta($id, $k, $v) {
+    if (!empty($GLOBALS['lyf_fail_meta'][$id][$k])) return false;
+    $GLOBALS['lyf_postmeta'][$id][$k] = $v; return true;
+}
+function wc_update_product_stock($id, $qty, $op = 'set') {
+    if (!empty($GLOBALS['lyf_fail_stock_write'][$id])) return false;
+    $GLOBALS['lyf_postmeta'][$id]['_stock'] = (int)$qty;
+    return (int)$qty;
+}
+function get_post_status($id) {
+    return !empty($GLOBALS['lyf_missing_posts'][$id]) ? false : 'publish';
+}
+function delete_option($k) { unset($GLOBALS['lyf_opts'][$k]); return true; }
 $GLOBALS['wpdb'] = new LyfTestWpdb();
 require dirname(__DIR__) . '/wp-mu-plugins/lyf-stock-sync.php';
 $map10 = array(10=>10,31=>10,32=>10);
@@ -133,4 +166,68 @@ lyf_stock_res_bind_order(602);
 $res = $GLOBALS['lyf_opts']['lyf_stock_res_10'];
 lyf_check('two pending orders separate reservations',
     (int)$res[$tok_a]['order_id'] === 601 && (int)$res[$tok_b]['order_id'] === 602);
+// 6) Write verification (GPT 629e78f #7): a sibling write that fails
+// AND cannot be compensated by LEAST must not advance baseline/map.
+$GLOBALS['lyf_postmeta'] = array(
+    10 => array('_stock' => 9), 31 => array('_stock' => 10), 32 => array('_stock' => 10));
+$GLOBALS['lyf_opts'] = array(
+    'lyf_stock_last_10' => 10,
+    'lyf_stock_last_10_map' => array(10 => 10, 31 => 10, 32 => 10));
+$GLOBALS['lyf_fail_stock_write'] = array(31 => true);
+$GLOBALS['lyf_fail_least'] = true;
+lyf_stock_sync_to(10, 9);
+lyf_check('failed write does not advance baseline',
+    (int)$GLOBALS['lyf_opts']['lyf_stock_last_10'] === 10);
+lyf_check('failed write does not advance map',
+    $GLOBALS['lyf_opts']['lyf_stock_last_10_map'] === array(10 => 10, 31 => 10, 32 => 10));
+// 7) Same failure but LEAST compensation lands: all siblings verified
+// at the new level, baseline advances. (Reset first: with the baseline
+// unadvanced, re-syncing the mutated state would undersell to 8 until
+// the hourly force-min reconcile re-baselines -- by design.)
+$GLOBALS['lyf_postmeta'] = array(
+    10 => array('_stock' => 9), 31 => array('_stock' => 10), 32 => array('_stock' => 10));
+$GLOBALS['lyf_opts'] = array(
+    'lyf_stock_last_10' => 10,
+    'lyf_stock_last_10_map' => array(10 => 10, 31 => 10, 32 => 10));
+$GLOBALS['lyf_fail_least'] = false;
+lyf_stock_sync_to(10, 9);
+lyf_check('LEAST compensation verifies all siblings at 9',
+    (int)$GLOBALS['lyf_postmeta'][31]['_stock'] === 9
+    && (int)$GLOBALS['lyf_postmeta'][32]['_stock'] === 9);
+lyf_check('compensated sync advances baseline',
+    (int)$GLOBALS['lyf_opts']['lyf_stock_last_10'] === 9);
+$GLOBALS['lyf_fail_stock_write'] = array();
+// 8) Manage-stock init (GPT 629e78f #8): missing manage_stock enabled,
+// missing sibling stock adopts group min, idempotent second run.
+$GLOBALS['lyf_postmeta'] = array();
+foreach (lyf_stock_groups() as $g) {
+    foreach ($g as $id) $GLOBALS['lyf_postmeta'][$id] = array(
+        '_stock' => 5, '_manage_stock' => 'yes',
+        '_backorders' => 'no', '_stock_status' => 'instock');
+}
+$GLOBALS['lyf_postmeta'][10] = array('_stock' => 7); // manage_stock missing
+unset($GLOBALS['lyf_postmeta'][31]['_stock']);       // stock missing, group min 5
+$GLOBALS['lyf_opts'] = array();
+$r = lyf_stock_ensure_managed();
+lyf_check('ensure enables manage_stock', $GLOBALS['lyf_postmeta'][10]['_manage_stock'] === 'yes');
+lyf_check('ensure fills missing stock from group min',
+    (int)$GLOBALS['lyf_postmeta'][31]['_stock'] === 5);
+lyf_check('ensure ok when all present', $r['ok'] === true);
+$r2 = lyf_stock_ensure_managed();
+lyf_check('ensure idempotent', $r2['fixed'] === array() && $r2['ok'] === true);
+// Whole group without valid stock: fail-closed 0 + problem + alert.
+foreach (array(10, 31, 32) as $id) unset($GLOBALS['lyf_postmeta'][$id]['_stock']);
+$r3 = lyf_stock_ensure_managed();
+lyf_check('ensure fail-closed zero stock',
+    (int)$GLOBALS['lyf_postmeta'][10]['_stock'] === 0 && $r3['ok'] === false);
+lyf_check('ensure sets alert option', isset($GLOBALS['lyf_opts']['lyf_stock_manage_alert']));
+// 9) Release unbound reservation via registry token (GPT 629e78f #11):
+// entry has order_id=0, only the compensation registry links it.
+$GLOBALS['lyf_opts'] = array(
+    'lyf_stock_res_10' => array('tokX' => array('qty' => 1, 'expires' => time() + 3600, 'order_id' => 0)),
+    'lyf_stock_bind_pending' => array('tokX' => array('order_id' => 701, 'until' => time() + 3600)),
+);
+lyf_check('release by registry token succeeds', lyf_stock_res_release_order(701) === true);
+lyf_check('unbound reservation released', !isset($GLOBALS['lyf_opts']['lyf_stock_res_10']['tokX']));
+lyf_check('registry cleared after release', !isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['tokX']));
 exit($fail ? 1 : 0);

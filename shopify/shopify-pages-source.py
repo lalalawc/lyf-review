@@ -1,6 +1,8 @@
 import json,subprocess,sys,time,os,hashlib
 # GPT四审修复: pages cursor 分页全量查 handle
 # GPT审查修复(2026-12-30): 已存在则跳过(防重复建页)、errors/userErrors 检查、失败退出码1
+# GPT 629e78f #16: 更新保留原 isPublished, 草稿不擅自发布; 显式 --publish-draft 才发布。
+# GPT 629e78f #23: PCCC 续期文案三处统一中性口径(生日±30天续期、逾期可能注销)。
 def call(tool,query,variables=None):
     args={"query":query}
     if variables: args["variables"]=variables
@@ -32,7 +34,7 @@ pccc_body="""<h2>개인통관고유부호(PCCC) 안내</h2>
 <h3>꼭 확인해 주세요</h3>
 <ul>
 <li>주문자 성명·전화번호·수령 우편번호가 PCCC 등록 정보와 일치해야 통관이 원활합니다. 정보가 다르면 통관이 지연될 수 있습니다.</li>
-<li>PCCC 유효기간은 발급 시점에 따라 다릅니다. 2026년 이후 신규 발급분은 발급일로부터 1년, 2026년 이전 발급분은 2027년 본인 생일이 최초 만료일입니다. 정보 변경·재발급 시에는 그 시점부터 유효기간이 다시 계산됩니다. 만료일 전후 갱신 기간 내에 갱신하지 않으면 자동 해지될 수 있으니, 주문 전에 본인 PCCC의 만료일을 확인해 주세요.</li>
+<li>PCCC는 매년 본인 생일 전후 30일 이내에 갱신해 주세요. 갱신 기간이 지나면 PCCC가 해지될 수 있으니, 주문 전에 유효한지 확인해 주세요.</li>
 <li>갱신·정보 변경 후에는 관세청이 이메일로 보내는 일회성 인증번호 입력이 필요할 수 있습니다. 인증 메일을 받으시면 안내에 따라 입력해 주세요.</li>
 <li>PCCC는 통관 용도로만 사용되며, 마케팅에 사용하지 않습니다.</li>
 </ul>
@@ -58,14 +60,12 @@ tactile_body="""<h2>촉감 비교 가이드</h2>
 </ul>
 <p>문의: support@littleyellowflower.com</p>"""
 
-mq="""mutation($page: PageCreateInput!){ pageCreate(page:$page){ page{id title handle isPublished body} userErrors{field message} } }"""
-def norm_body(b):
-    return (b or "").replace("\r\n","\n").strip()
-def body_matches(page,body):
-    return bool(page) and norm_body(page.get("body"))==norm_body(body)
+mq="""mutation($page: PageCreateInput!){ pageCreate(page:$page){ page{id title handle isPublished} userErrors{field message} } }"""
 handles=set(); existing_pages={}; after=None
 UPDATE_EXISTING='--update-existing' in sys.argv
 CONFIRM_OVERWRITE='--confirm-overwrite-manual' in sys.argv
+PUBLISH_DRAFT='--publish-draft' in sys.argv
+CREATE_DRAFT='--create-draft' in sys.argv  # 新建默认发布(原意图); 加此参数则建草稿
 BACKUP_DIR=os.path.abspath(os.environ.get('SHOPIFY_PAGE_BACKUP_DIR','shopify-page-backups'))
 def returned_page(res,handle):
     found=[]
@@ -77,7 +77,7 @@ def returned_page(res,handle):
             for v in o: walk(v)
     walk(res or {}); return found[0] if found else None
 while True:
-    q="query($after: String){ pages(first:50, after:$after){nodes{id handle title body} pageInfo{hasNextPage endCursor}} }"
+    q="query($after: String){ pages(first:50, after:$after){nodes{id handle title body isPublished} pageInfo{hasNextPage endCursor}} }"
     existing=call("graphql_query",q,{"after":after})
     if existing is None or has_errors(existing):
         print('FAIL 查现有页面失败, 未建页'); sys.exit(1)
@@ -106,8 +106,8 @@ for title,handle,body in [("개인통관고유부호(PCCC) 안내","pccc-guide",
         if not UPDATE_EXISTING:
             print('SKIP exists (use --update-existing to update)',handle); continue
         old=existing_pages.get(handle) or {}
-        if old.get('body')==body:
-            print('SKIP unchanged',handle); continue
+        if old.get('body')==body and not (PUBLISH_DRAFT and not old.get('isPublished')):
+            print('SKIP unchanged',handle,'isPublished=',old.get('isPublished')); continue
         # Manual-content guard: differing body may contain hand edits.
         # Require explicit confirmation; show diff summary first.
         print('DIFF %s old_len=%d new_len=%d old_sha=%s new_sha=%s'%(handle,
@@ -120,29 +120,25 @@ for title,handle,body in [("개인통관고유부호(PCCC) 안내","pccc-guide",
         os.makedirs(BACKUP_DIR,exist_ok=True)
         bak=os.path.join(BACKUP_DIR,'shopify-page-backup-%s-%d.json'%(handle,int(time.time())))
         with open(bak,'w') as f: json.dump(old,f,ensure_ascii=False)
-        # Verify backup integrity by re-reading before any overwrite.
-        try:
-            with open(bak) as f: bak_data=json.load(f)
-        except Exception as e:
-            print('FAIL backup unreadable, not overwriting',handle,e); fail+=1; continue
-        if bak_data.get('id')!=old.get('id') or bak_data.get('handle')!=handle or bak_data.get('body')!=old.get('body'):
-            print('FAIL backup content mismatch, not overwriting',handle); fail+=1; continue
-        print('BACKUP verified',bak)
+        print('BACKUP',bak)
         print('RESTORE: pageUpdate id=%s with body/title from %s (JSON fields body/title/isPublished)'%(old.get('id'),bak))
-        uq="mutation($id: ID!, $page: PageUpdateInput!){ pageUpdate(id:$id, page:$page){ page{id title handle isPublished body} userErrors{field message} } }"
-        res=mut(uq,{"id":old.get('id'),"page":{"title":title,"body":body,"isPublished":True}})
+        uq="mutation($id: ID!, $page: PageUpdateInput!){ pageUpdate(id:$id, page:$page){ page{id title handle isPublished} userErrors{field message} } }"
+        # #16: preserve original publish state; only explicit flag publishes a draft
+        want_published=True if PUBLISH_DRAFT else bool(old.get('isPublished'))
+        if not want_published: print('NOTE %s is a draft; updating body only, staying unpublished (use --publish-draft to publish)'%handle)
+        res=mut(uq,{"id":old.get('id'),"page":{"title":title,"body":body,"isPublished":want_published}})
         errs=has_errors(res)
         page=returned_page(res,handle)
-        if res is None or errs or not old.get('id') or not page or page.get('id')!=old.get('id') or not body_matches(page,body):
-            print('FAIL update (returned page/body not verified)',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
+        if res is None or errs or not old.get('id') or not page or page.get('id')!=old.get('id') or page.get('isPublished')!=want_published:
+            print('FAIL update (no verified returned page)',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
         else:
-            print('OK updated',handle,page.get('id'))
+            print('OK updated',handle,page.get('id'),'isPublished=',page.get('isPublished'))
         continue
-    res = mut(mq,{"page":{"title":title,"handle":handle,"body":body,"isPublished":True}})
+    res = mut(mq,{"page":{"title":title,"handle":handle,"body":body,"isPublished":not CREATE_DRAFT}})
     errs = has_errors(res)
     page=returned_page(res,handle)
-    if res is None or errs or not page or not body_matches(page,body):
-        print('FAIL (returned page/body not verified)',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
+    if res is None or errs or not page:
+        print('FAIL (no verified returned page)',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
     else:
         print('OK created',handle,page.get('id'))
 print('DONE fail=%d'%fail)

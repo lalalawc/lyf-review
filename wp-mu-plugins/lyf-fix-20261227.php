@@ -587,14 +587,52 @@ if (!function_exists('lyf_fixed_price_config')) {
         return isset($all[$lang]) ? $all[$lang] : $all['ko'];
     }
 }
-/* lyf-p1-20261227: global currency overrides are frontend-only (admin/cron/CLI keep store currency). */
-function lyf_fixed_price_is_frontend() {
-    if (function_exists('wp_doing_cron') && wp_doing_cron()) return false;
-    if (defined('WP_CLI') && WP_CLI) return false;
-    if (function_exists('is_admin') && is_admin()) {
-        if (!(function_exists('wp_doing_ajax') && wp_doing_ajax())) return false;
-        $action = isset($_REQUEST['action']) ? sanitize_text_field(wp_unslash($_REQUEST['action'])) : '';
-        return (bool) preg_match('/^(woocommerce_|wc_|lyf_)/', $action);
+/* lyf-p1-20261227 + GPT 629e78f #9: fixed-price overrides (currency,
+   decimals, price/regular/sale/HTML) are frontend-only. Admin screens,
+   CLI, cron and non-Store REST APIs (wc/v3, wp/v2, ...) must see the
+   stored prices; the Store API is the frontend checkout/cart, so
+   /wc/store/* MUST keep fixed prices or checkout totals would revert
+   to stored (wrong-currency) amounts. $ctx overrides exist for tests. */
+function lyf_fixed_price_is_frontend($ctx = null) {
+    $get = function($key, $default) use ($ctx) {
+        return (is_array($ctx) && array_key_exists($key, $ctx)) ? $ctx[$key] : $default;
+    };
+    if ($get('cron', function_exists('wp_doing_cron') && wp_doing_cron())) return false;
+    if ($get('cli', defined('WP_CLI') && WP_CLI)) return false;
+    // REST: only trust the route when WP is actually serving REST
+    // (a stray ?rest_route= on a frontend page must not disable prices).
+    $is_rest = $get('is_rest', defined('REST_REQUEST') && REST_REQUEST);
+    if ($is_rest) {
+        $route = $get('rest_route', null);
+        if ($route === null) {
+            $route = '';
+            if (isset($GLOBALS['wp']->query_vars['rest_route'])) {
+                $route = (string)$GLOBALS['wp']->query_vars['rest_route'];
+            } elseif (!empty($_SERVER['REQUEST_URI'])) {
+                $path = (string)parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+                $pos = strpos($path, '/wp-json');
+                if ($pos !== false) $route = substr($path, $pos + strlen('/wp-json'));
+            }
+            if ($route === '' && isset($_REQUEST['rest_route'])) {
+                $route = sanitize_text_field(wp_unslash($_REQUEST['rest_route']));
+            }
+        }
+        $route = '/' . trim((string)$route, '/');
+        return $route === '/wc/store' || strpos($route, '/wc/store/') === 0;
+    }
+    if ($get('is_admin', function_exists('is_admin') && is_admin())) {
+        if (!$get('ajax', function_exists('wp_doing_ajax') && wp_doing_ajax())) return false;
+        $action = $get('action', isset($_REQUEST['action'])
+            ? sanitize_text_field(wp_unslash($_REQUEST['action'])) : '');
+        $referer = $get('referer', function_exists('wp_get_referer') ? (string)wp_get_referer() : '');
+        // AJAX fired from a wp-admin screen is backend, whatever the
+        // action name (e.g. woocommerce_add_order_item).
+        if ($referer !== '' && strpos($referer, '/wp-admin/') !== false) return false;
+        if ($referer !== '') {
+            return (bool) preg_match('/^(woocommerce_|wc_|lyf_|ppc)/', $action);
+        }
+        // No referer: only known frontend AJAX actions keep fixed prices.
+        return (bool) preg_match('/^(lyf_|ppc|woocommerce_add_to_cart$)/', $action);
     }
     return true;
 }
@@ -608,16 +646,19 @@ add_filter('option_woocommerce_price_num_decimals', function($value){ if (!lyf_f
 add_filter('wc_get_price_decimals', function($value){ if (!lyf_fixed_price_is_frontend()) return $value; $cfg=lyf_fixed_price_current_config(); return $cfg['decimals']; }, 99);
 foreach (array('woocommerce_product_get_price','woocommerce_product_get_regular_price','woocommerce_product_variation_get_price','woocommerce_product_variation_get_regular_price') as $hook) {
     add_filter($hook, function($price,$product){
+        if (!lyf_fixed_price_is_frontend()) return $price;
         $found = lyf_fixed_price_for_product($product->get_id());
         return $found ? $found[2] : $price;
     }, 99, 2);
 }
 foreach (array('woocommerce_product_get_sale_price','woocommerce_product_variation_get_sale_price') as $hook) {
     add_filter($hook, function($price,$product){
+        if (!lyf_fixed_price_is_frontend()) return $price;
         return lyf_fixed_price_for_product($product->get_id()) ? '' : $price;
     }, 99, 2);
 }
 add_filter('woocommerce_get_price_html', function($html,$product){
+    if (!lyf_fixed_price_is_frontend()) return $html;
     $found = lyf_fixed_price_for_product($product->get_id());
     if (!$found) return $html;
     return wc_price($found[2], array('currency'=>$found[1]['currency'],'decimals'=>$found[1]['decimals']));

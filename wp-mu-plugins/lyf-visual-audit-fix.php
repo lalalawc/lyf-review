@@ -2,7 +2,9 @@
 /* Plugin Name: LYF Visual Audit Fix 20261231
    - Mobile touch targets for quantity +/- (44px), topbar wrapping
    - Drawer: sticky checkout button, hide checkout when cart empty,
-     PayPal KRW->USD note under checkout (same rate filter as lyf-paypal-usd)
+     PayPal KRW->USD note under checkout (dynamic lyf_pp_rate() from
+     lyf-paypal-usd, same rate actually charged; 1450 only if that
+     plugin is absent, matching its own fallback -- GPT 629e78f #22)
    Does NOT touch payment gateways / UseePay. */
 if (!defined('ABSPATH')) exit;
 

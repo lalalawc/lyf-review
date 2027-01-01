@@ -11,8 +11,8 @@ WP="${WP_DIR:-/var/www/wp-test}"
 MU="$WP/wp-content/mu-plugins"
 TS=$(date +%Y%m%d-%H%M%S)
 BK="${LYF_BACKUP_DIR:-/var/www/lyf-backups}/backups-deploy-$TS"
-exec 9>"${LYF_BACKUP_DIR:-/var/www/lyf-backups}/.lyf-deploy.lock"; flock -n 9 || { echo "ERROR: another deploy running" >&2; exit 1; }
 mkdir -p "$(dirname "$BK")" || { echo "ERROR: backup dir $(dirname "$BK") not writable; set LYF_BACKUP_DIR" >&2; exit 1; }
+exec 9>"${LYF_BACKUP_DIR:-/var/www/lyf-backups}/.lyf-deploy.lock"; flock -n 9 || { echo "ERROR: another deploy running" >&2; exit 1; }
 FILES="lyf-cart-drawer.php lyf-drawer-qty-clip-fix.php lyf-fix-20261227.php lyf-free-shipping-auto.php lyf-na-cm-fix.php lyf-notice.php lyf-paypal-usd.php lyf-pccc-confirm.php lyf-pccc-crypto.php lyf-quantity.php lyf-shop-redirect.php lyf-stock-sync.php lyf-store-custom-20261227.php lyf-visual-audit-fix.php"
 KEEP=" $FILES "
 [ -f "$WP/wp-config.php" ] || { echo "ERROR: $WP/wp-config.php not found" >&2; exit 1; }
@@ -26,6 +26,8 @@ done
 # unverified WP dir just because wp-cli is missing.
 if command -v wp >/dev/null 2>&1; then
   SITEURL=$(wp --path="$WP" option get siteurl 2>/dev/null || echo "")
+  # Exact full-string match only (GPT 629e78f #14): no substring/glob
+  # hostname matching, so lookalike hosts cannot pass.
   case "$SITEURL" in https://store.littleyellowflower.com|https://store.littleyellowflower.com/) echo "siteurl ok: $SITEURL";;
     *) echo "ERROR: siteurl '$SITEURL' is not store.littleyellowflower.com; refusing" >&2; exit 1;; esac
 elif [ "${LYF_SKIP_SITEURL_CHECK:-}" = "1" ]; then
@@ -33,8 +35,22 @@ elif [ "${LYF_SKIP_SITEURL_CHECK:-}" = "1" ]; then
 else
   echo "ERROR: wp-cli not found, cannot verify siteurl of $WP; refusing (install wp-cli or set LYF_SKIP_SITEURL_CHECK=1 explicitly)" >&2; exit 1
 fi
-grep -Eq "^[[:space:]]*define\([[:space:]]*['\"]LYF_PCCC_KEY['\"]" "$WP/wp-config.php" \
-  || { echo "ERROR: LYF_PCCC_KEY not defined; refusing (key generation is a separate, supervised step)" >&2; exit 1; }
+# LYF_PCCC_KEY must be base64 of exactly 32 bytes (AES-256-GCM, see
+# lyf-pccc-crypto.php). Validate without ever printing the value; an
+# invalid key would silently degrade PCCC storage to mask-only.
+python3 - "$WP/wp-config.php" <<'PY' || { echo "ERROR: LYF_PCCC_KEY missing or not base64 of 32 bytes; refusing (key generation is a separate, supervised step)" >&2; exit 1; }
+import base64, re, sys
+src = open(sys.argv[1], encoding='utf-8', errors='ignore').read()
+m = re.search(r"define\(\s*['\"]LYF_PCCC_KEY['\"]\s*,\s*['\"]([^'\"]*)['\"]\s*\)", src)
+if not m:
+    sys.exit(1)
+try:
+    raw = base64.b64decode(m.group(1).strip(), validate=True)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if len(raw) == 32 else 1)
+PY
+echo "LYF_PCCC_KEY ok (base64, 32 bytes; value not shown)"
 mkdir -p "$BK/mu-plugins-removed"; chmod 700 "$(dirname "$BK")" "$BK"
 cp -a "$MU" "$BK/mu-plugins-before"; cp -a "$WP/wp-config.php" "$BK/wp-config.php.before"; chmod 600 "$BK/wp-config.php.before"; find "$BK" -type d -exec chmod 700 {} +
 echo "backup: $BK"
@@ -70,9 +86,11 @@ ls -la "$MU"
 FAIL=0
 for f in $FILES; do cmp -s "$SRC/$f" "$MU/$f" || { echo "HASH DIFF $f" >&2; bash "$BK/rollback.sh"; exit 1; }; done
 for url in "https://store.littleyellowflower.com/" "https://store.littleyellowflower.com/cart/" "https://store.littleyellowflower.com/checkout/" "https://store.littleyellowflower.com/shop/"; do
-  body=$(curl -sL --max-time 25 -w "\n%{http_code}" "$url?lyf_deploy=$TS" || echo 000)
-  code=$(printf '%s' "$body" | tail -1)
-  echo "curl $url -> $code"; [ "$code" = 200 ] || FAIL=1
+  body=$(curl -sL --max-time 25 -w "\n%{http_code} %{url_effective}" "$url?lyf_deploy=$TS" || echo 000)
+  last=$(printf '%s' "$body" | tail -1); code=${last%% *}; eff=${last#* }
+  echo "curl $url -> $code ($eff)"; [ "$code" = 200 ] || FAIL=1
+  # Redirects must stay on the exact production host (#14).
+  case "$eff" in https://store.littleyellowflower.com/*) ;; *) echo "SMOKE FAIL: effective URL host mismatch: $eff" >&2; FAIL=1;; esac
   # No printf|grep pipe: under pipefail a SIGPIPE in printf made smoke
   # false-fail and auto-roll back a good deploy (2027-01-01 fad8a468).
   shopt -s nocasematch

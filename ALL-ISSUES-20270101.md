@@ -79,3 +79,10 @@
 ## 2027-01-01 晚全仓自查销账
 - 🟢 629e78f 已部署实测
 - ✅ 上列自查 P1/P2 代码已修待部署；⏳ 真机/CI/Express 服务器端仍未闭环
+
+## 2027-01-01 晚 GPT 629e78f 复审销账（27项）
+- 🟢 29840b3 已部署实测
+- ✅ WP：PayPal舍入/charged时点、库存写入验证/ManageStock初始化/补偿token释放、固定价限前台、PCCC买家确认口径、OTP清理验证、免费配送保留自提（待部署+php测试）
+- ✅ Shopify/脚本：保存竞态、结账表单收窄、空车清attribute、deploy密钥校验、草稿不擅自发布、apply回读回滚、一次性脚本备份统一、续期文案统一、CI模板补全、#8 active=false、历史文档统一（待主题发布/VM实跑）
+- ❌ Shopify PCCC明文+Express服务器端：👤 Checkout Validation扩展或关accelerated checkout，tan定
+- ⏳ CI启用、PayPal真实交易、并发真机、Snippet#9、合规项

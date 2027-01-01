@@ -12,10 +12,23 @@ for f in "$VISUAL_FIX" "$DIR/dedupe-product-blocks.php" "$DIR/verify.sh"; do
   [ -f "$f" ] || { echo "MISSING package file: $f"; exit 1; }
 done
 [ "$(wp --path=$WP option get siteurl)" = "https://store.littleyellowflower.com" ] || { echo "siteurl mismatch"; exit 1; }
-BK=/root/backups-visual-audit-$(date +%Y%m%d-%H%M%S); mkdir -p "$BK"
-wp --path=$WP db export "$BK/db-before.sql" >/dev/null
-cp -a "$WP/wp-content/mu-plugins" "$BK/mu-plugins-before"
+BK=/root/backups-visual-audit-$(date +%Y%m%d-%H%M%S); mkdir -p "$BK"; chmod 700 "$BK"
+wp --path=$WP db export "$BK/db-before.sql" >/dev/null || { echo "ERROR db export failed, aborting before any write" >&2; exit 1; }
+[ -s "$BK/db-before.sql" ] || { echo "ERROR db backup empty, aborting" >&2; exit 1; }
+cp -a "$WP/wp-content/mu-plugins" "$BK/mu-plugins-before" || { echo "ERROR backup cp failed, aborting before any write" >&2; exit 1; }
+[ -d "$BK/mu-plugins-before" ] || { echo "ERROR backup missing, aborting" >&2; exit 1; }
+HAD_VISUAL_FIX=0; [ -f "$WP/wp-content/mu-plugins/lyf-visual-audit-fix.php" ] && HAD_VISUAL_FIX=1
 echo "BACKUP $BK"
+# GPT 629e78f #20: mid-run failure auto-rolls back DB + mu-plugins
+# (armed only after backup verified; disarmed on success at the end).
+lyf_rollback() {
+  echo "FAILED mid-run, auto-rolling back from $BK" >&2
+  wp --path=$WP db import "$BK/db-before.sql" || echo "DB ROLLBACK FAILED, manual: wp --path=$WP db import $BK/db-before.sql" >&2
+  cp -a "$BK/mu-plugins-before/." "$WP/wp-content/mu-plugins/" || echo "MU ROLLBACK FAILED, manual: cp -a $BK/mu-plugins-before/. $WP/wp-content/mu-plugins/" >&2
+  if [ "$HAD_VISUAL_FIX" = "0" ]; then rm -f "$WP/wp-content/mu-plugins/lyf-visual-audit-fix.php"; fi
+  wp --path=$WP cache flush >/dev/null 2>&1 || true
+}
+trap lyf_rollback ERR
 php -l "$VISUAL_FIX"
 php -l "$DIR/dedupe-product-blocks.php"
 
@@ -52,4 +65,5 @@ echo "php -l all mu-plugins OK"
 wp --path=$WP cache flush >/dev/null 2>&1 || true
 wp --path=$WP transient delete --all >/dev/null 2>&1 || true
 bash "$DIR/verify.sh"
+trap - ERR
 echo "ROLLBACK: wp --path=$WP db import $BK/db-before.sql && cp -a $BK/mu-plugins-before/. $WP/wp-content/mu-plugins/ && rm -f $WP/wp-content/mu-plugins/lyf-visual-audit-fix.php"

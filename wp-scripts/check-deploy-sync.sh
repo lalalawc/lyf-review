@@ -65,7 +65,13 @@ for p in files():
 # 4) snippet .php copies match .json exports
 for jf in sorted((src / 'wp-code-snippets').glob('*.json')):
     pf = jf.with_suffix('.php')
-    code = json.loads(jf.read_text(encoding='utf-8'))['snippets'][0]['code'].rstrip()
+    snip = json.loads(jf.read_text(encoding='utf-8'))['snippets'][0]
+    code = snip['code'].rstrip()
+    # GPT 629e78f #26: inert/superseded snippet exports must not be
+    # active=true (importing them must not enable anything; online #8
+    # must stay disabled/deleted, deploy-20270101/README.md).
+    if ('SUPERSEDED' in code or 'intentionally registers nothing' in code) and snip.get('active'):
+        fail.append(f'inert snippet export has active=true: {jf}')
     if not pf.is_file():
         fail.append(f'snippet php copy missing: {pf}')
     elif code not in pf.read_text(encoding='utf-8'):

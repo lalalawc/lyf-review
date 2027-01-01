@@ -1,3 +1,9 @@
+# CI TEMPLATE ONLY -- NOT ENABLED (GPT 629e78f #24).
+# The push token has no GitHub `workflow` permission, so this file cannot
+# be committed as .github/workflows/ci.yml from here (GitHub returns 404
+# at tree creation; verified 2027-01-01). To enable: paste this content
+# into .github/workflows/ci.yml in the GitHub web UI once, then check the
+# first run. Until then nothing here has run in CI -- do not claim green.
 name: CI
 on: [push, pull_request]
 permissions: {contents: read}
@@ -9,11 +15,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
         with: { php-version: '8.2' }
-      - name: PHP lint all mu-plugins and tests
+      - name: PHP lint (all PHP in repo, incl. wp/ and root copies)
         run: |
-          for f in wp-mu-plugins/*.php wp-scripts/*.php wp-code-snippets/*.php wp/*.php; do php -l "$f"; done
-      - name: JS syntax
-        run: node --check shopify-theme/assets/lyf-fast-checkout.js
+          find . -path ./.git -prune -o -name '*.php' -print0 |
+            while IFS= read -r -d '' f; do php -l "$f" || exit 1; done
+      - name: Python compile (all .py)
+        run: |
+          find . -path ./.git -prune -o -name '*.py' -print0 |
+            xargs -0 python3 -m py_compile
+      - name: JS syntax (all .js)
+        run: |
+          find . -path ./.git -prune -o -name '*.js' -print0 |
+            while IFS= read -r -d '' f; do node --check "$f" || exit 1; done
+      - name: Shell syntax (all .sh)
+        run: |
+          find . -path ./.git -prune -o -name '*.sh' -print0 |
+            while IFS= read -r -d '' f; do bash -n "$f" || exit 1; done
       - name: Stock sync tests
         run: php wp-scripts/stock-sync-test.php
       - name: PayPal USD tests
@@ -29,5 +46,45 @@ jobs:
               t=re.sub(r'^/\*.*?\*/','',p.read_text(encoding='utf-8'),flags=re.S)
               try: json.loads(t)
               except Exception as e: print('BAD',p,e); bad+=1
+          sys.exit(1 if bad else 0)
+          PY
+      - name: Liquid tag balance + Theme Schema JSON
+        # Lightweight structural check (no Shopify CLI dependency):
+        # paired Liquid block tags must balance, and every
+        # {% schema %}...{% endschema %} body must be valid JSON with a
+        # name. This does NOT replace `shopify theme check` / a real
+        # theme publish preview.
+        run: |
+          python3 - <<'PY'
+          import json,pathlib,re,sys
+          PAIRS={'if':'endif','unless':'endunless','for':'endfor',
+                 'case':'endcase','comment':'endcomment','capture':'endcapture',
+                 'form':'endform','schema':'endschema','stylesheet':'endstylesheet',
+                 'javascript':'endjavascript','doc':'enddoc','raw':'endraw',
+                 'tablerow':'endtablerow','paginate':'endpaginate'}
+          bad=0
+          for p in sorted(pathlib.Path('shopify-theme').rglob('*.liquid')):
+              text=p.read_text(encoding='utf-8')
+              for m in re.finditer(r'{%-?\s*schema\s*-?%}(.*?){%-?\s*endschema\s*-?%}',
+                                   text,flags=re.S):
+                  try:
+                      schema=json.loads(m.group(1))
+                      if not schema.get('name'): raise ValueError('schema missing name')
+                  except Exception as e:
+                      print('BAD SCHEMA',p,e); bad+=1
+              # strip raw/comment bodies so example tags inside don't count
+              stripped=re.sub(r'{%-?\s*(raw|comment)\s*-?%}.*?{%-?\s*end\1\s*-?%}',
+                              '',text,flags=re.S)
+              stack=[]
+              for m in re.finditer(r'{%-?\s*(\w+)',stripped):
+                  tag=m.group(1)
+                  if tag in PAIRS: stack.append(tag)
+                  elif tag in PAIRS.values():
+                      if not stack or PAIRS[stack[-1]]!=tag:
+                          print('BAD LIQUID',p,'unexpected',tag,'stack',stack); bad+=1; break
+                      stack.pop()
+              else:
+                  if stack: print('BAD LIQUID',p,'unclosed',stack); bad+=1
+          print('liquid/schema check:', 'FAIL' if bad else 'PASS')
           sys.exit(1 if bad else 0)
           PY

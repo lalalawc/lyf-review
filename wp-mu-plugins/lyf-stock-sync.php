@@ -108,14 +108,55 @@ function lyf_stock_atomic_least($group, $qty) {
     // WordPress dedupes identical single events inside 10 minutes.
     wp_schedule_single_event(time() + 60, 'lyf_stock_reconcile');
 }
+/**
+ * Write the shared qty + stock meta to every sibling, verifying each
+ * write by cache-cleared read-back (GPT 629e78f #7). update_post_meta()
+ * also returns false for an unchanged value, so the read-back -- not
+ * the return value -- is the verdict. Returns true only if every
+ * sibling verifiably holds $qty with manage_stock/backorders/status.
+ */
 function lyf_stock_write_all($group, $qty) {
+    $qty = (int)$qty;
+    $ok = true;
     foreach ($group as $id) {
-        if (lyf_stock_raw($id, true) !== $qty) wc_update_product_stock($id, $qty, 'set');
-        update_post_meta($id, '_manage_stock', 'yes');
-        update_post_meta($id, '_backorders', 'no');
-        update_post_meta($id, '_stock_status', $qty > 0 ? 'instock' : 'outofstock');
+        // manage_stock first: wc_update_product_stock() is a no-op on a
+        // product that does not manage stock.
+        $meta = array('_manage_stock' => 'yes', '_backorders' => 'no');
+        foreach ($meta as $k => $want) {
+            update_post_meta($id, $k, $want);
+            if (function_exists('wp_cache_delete')) wp_cache_delete((int)$id, 'post_meta');
+            if ((string)get_post_meta((int)$id, $k, true) !== $want) {
+                error_log(sprintf('[lyf-stock] meta write verify failed product=%d key=%s want=%s',
+                    (int)$id, $k, $want));
+                $ok = false;
+            }
+        }
+        if (lyf_stock_raw($id, true) !== $qty) {
+            $res = wc_update_product_stock($id, $qty, 'set');
+            if ($res === false || lyf_stock_raw($id, true) !== $qty) {
+                error_log(sprintf('[lyf-stock] stock write verify failed product=%d want=%d got=%s',
+                    (int)$id, $qty, var_export(lyf_stock_raw($id, true), true)));
+                $ok = false;
+            }
+        }
+        $want_status = $qty > 0 ? 'instock' : 'outofstock';
+        update_post_meta($id, '_stock_status', $want_status);
+        if (function_exists('wp_cache_delete')) wp_cache_delete((int)$id, 'post_meta');
+        if ((string)get_post_meta((int)$id, '_stock_status', true) !== $want_status) {
+            error_log(sprintf('[lyf-stock] meta write verify failed product=%d key=_stock_status want=%s',
+                (int)$id, $want_status));
+            $ok = false;
+        }
         if (function_exists('wc_delete_product_transients')) wc_delete_product_transients($id);
     }
+    return $ok;
+}
+/** True only if every sibling verifiably holds exactly $qty. */
+function lyf_stock_all_at($group, $qty) {
+    foreach ($group as $id) {
+        if (lyf_stock_raw($id, true) !== (int)$qty) return false;
+    }
+    return true;
 }
 /**
  * Sync a group. $qty is the triggering product's new quantity (hint only;
@@ -207,12 +248,52 @@ function lyf_stock_sync_to($product_id, $qty, $force_min = false) {
             $last = get_option(lyf_stock_last_key($g), null);
             $new = lyf_stock_compute_new($vals, $map, $last);
         }
-        lyf_stock_write_all($g, (int)$new);
-        // Baselines last, after writes: crash before this only undersells.
+        $written = lyf_stock_write_all($g, (int)$new);
+        if (!$written) {
+            // Compensation (GPT 629e78f #7): monotonic LEAST can only
+            // lower siblings still above $new -- never resurrect stock
+            // the way rolling back to the pre-write values could if a
+            // concurrent sale landed in between. Baseline/map advance
+            // ONLY if every sibling verifiably holds $new afterwards;
+            // otherwise they stay put (next sync undersells, never
+            // oversells) and reconcile is queued to re-baseline.
+            lyf_stock_atomic_least($g, (int)$new);
+            if (!lyf_stock_all_at($g, (int)$new)) {
+                error_log(sprintf('[lyf-stock] sync write failed group=%d new=%d; baseline NOT advanced, reconcile queued',
+                    (int)$g[0], (int)$new));
+                if (function_exists('wp_schedule_single_event')
+                    && !wp_next_scheduled('lyf_stock_reconcile')) {
+                    wp_schedule_single_event(time() + 60, 'lyf_stock_reconcile');
+                }
+                return;
+            }
+            error_log(sprintf('[lyf-stock] sync write partially failed group=%d but LEAST compensation verified all at %d; baseline advanced, reconcile queued for meta repair',
+                (int)$g[0], (int)$new));
+            if (function_exists('wp_schedule_single_event')
+                && !wp_next_scheduled('lyf_stock_reconcile')) {
+                wp_schedule_single_event(time() + 60, 'lyf_stock_reconcile');
+            }
+        }
+        // Baselines last, after verified writes: crash before this only
+        // undersells. Verify the baseline write itself by read-back; a
+        // torn last/map pair is already handled by compute_new (min).
         update_option(lyf_stock_last_key($g), (int)$new, false);
         $map = array();
         foreach ($g as $id) $map[$id] = (int)$new;
         update_option(lyf_stock_last_key($g) . '_map', $map, false);
+        if (function_exists('wp_cache_delete')) {
+            wp_cache_delete(lyf_stock_last_key($g), 'options');
+            wp_cache_delete(lyf_stock_last_key($g) . '_map', 'options');
+        }
+        if ((int)get_option(lyf_stock_last_key($g), -1) !== (int)$new
+            || get_option(lyf_stock_last_key($g) . '_map', null) !== $map) {
+            error_log(sprintf('[lyf-stock] baseline write verify failed group=%d new=%d; reconcile queued',
+                (int)$g[0], (int)$new));
+            if (function_exists('wp_schedule_single_event')
+                && !wp_next_scheduled('lyf_stock_reconcile')) {
+                wp_schedule_single_event(time() + 60, 'lyf_stock_reconcile');
+            }
+        }
     } finally {
         $syncing = false;
         lyf_stock_lock_release($g, $owner);
@@ -306,6 +387,102 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function(
         throw new Exception($msg);
     }
 }, 20, 2);
+/**
+ * Manage-stock initialisation (GPT 629e78f #8): all 15 SKUs must have
+ * manage_stock=yes, backorders=no and a valid stock quantity BEFORE
+ * the first order, otherwise Woo never decrements and sync/reserve
+ * see null. Idempotent: only writes what is missing/wrong, verifies
+ * every write by read-back. A sibling with missing/invalid stock
+ * adopts the group minimum; a group with no valid stock at all is
+ * set to 0 (fail-closed, cannot oversell) and alerted. A missing
+ * product post is alerted, never written to. Returns
+ * array('ok'=>bool,'fixed'=>ids,'problems'=>strings).
+ */
+function lyf_stock_ensure_managed() {
+    $fixed = array(); $problems = array();
+    foreach (lyf_stock_groups() as $g) {
+        $valid = array();
+        foreach ($g as $id) {
+            $v = lyf_stock_raw($id, true);
+            if ($v !== null) $valid[] = $v;
+        }
+        $group_min = $valid ? min($valid) : null;
+        foreach ($g as $id) {
+            if (function_exists('get_post_status') && !get_post_status((int)$id)) {
+                $problems[] = 'product ' . (int)$id . ' missing';
+                continue;
+            }
+            $qty = lyf_stock_raw($id, true);
+            $want_qty = $qty;
+            if ($qty === null) {
+                $want_qty = $group_min !== null ? $group_min : 0;
+                if ($group_min === null) {
+                    $problems[] = 'group ' . (int)$g[0] . ' has no valid stock; product '
+                        . (int)$id . ' set to 0 (fail-closed)';
+                }
+            }
+            $meta = array('_manage_stock' => 'yes', '_backorders' => 'no',
+                '_stock_status' => $want_qty > 0 ? 'instock' : 'outofstock');
+            $changed = false;
+            foreach ($meta as $k => $want) {
+                if ((string)get_post_meta((int)$id, $k, true) !== $want) {
+                    update_post_meta($id, $k, $want);
+                    if (function_exists('wp_cache_delete')) wp_cache_delete((int)$id, 'post_meta');
+                    if ((string)get_post_meta((int)$id, $k, true) !== $want) {
+                        $problems[] = 'product ' . (int)$id . ' ' . $k . ' write verify failed';
+                    } else { $changed = true; }
+                }
+            }
+            if ($qty === null) {
+                update_post_meta($id, '_stock', $want_qty);
+                if (lyf_stock_raw($id, true) !== $want_qty) {
+                    $problems[] = 'product ' . (int)$id . ' _stock write verify failed';
+                } else { $changed = true; }
+            }
+            if ($changed) {
+                $fixed[] = (int)$id;
+                if (function_exists('wc_delete_product_transients')) wc_delete_product_transients($id);
+            }
+        }
+    }
+    $ok = !$problems;
+    if ($fixed || $problems) {
+        error_log(sprintf('[lyf-stock] ensure_managed fixed=[%s] problems=[%s]',
+            implode(',', $fixed), implode('; ', $problems)));
+    }
+    if ($problems) {
+        update_option('lyf_stock_manage_alert',
+            array('time' => time(), 'problems' => $problems), false);
+    } elseif (get_option('lyf_stock_manage_alert', null)) {
+        delete_option('lyf_stock_manage_alert');
+    }
+    return array('ok' => $ok, 'fixed' => $fixed, 'problems' => $problems);
+}
+// Run on init (throttled by a 1h transient once fully OK, so the first
+// request after deploy/admin edit re-initialises before any order) and
+// forced hourly inside reconcile below.
+add_action('init', function() {
+    if (function_exists('get_transient') && get_transient('lyf_stock_managed_ok')) return;
+    $r = lyf_stock_ensure_managed();
+    if ($r['ok'] && function_exists('set_transient')) {
+        set_transient('lyf_stock_managed_ok', 1,
+            defined('HOUR_IN_SECONDS') ? HOUR_IN_SECONDS : 3600);
+    }
+}, 20);
+// Checkout entry points run it unthrottled: whatever an admin changed
+// since the last init/reconcile, stock management is verified (and
+// repaired/alerted) before the first order can be placed.
+add_action('woocommerce_checkout_process', function() { lyf_stock_ensure_managed(); }, 5);
+add_action('woocommerce_store_api_checkout_update_order_from_request',
+    function($order, $request) { lyf_stock_ensure_managed(); }, 5, 2);
+add_action('admin_notices', function() {
+    $alert = get_option('lyf_stock_manage_alert', null);
+    if (!$alert || !is_array($alert) || empty($alert['problems'])) return;
+    if (function_exists('current_user_can') && !current_user_can('manage_woocommerce')) return;
+    echo '<div class="notice notice-error"><p><strong>LYF stock:</strong> '
+        . esc_html(implode('; ', (array)$alert['problems']))
+        . '</p></div>';
+});
 // Hourly reconciliation to the minimum level (self-healing if anything desyncs),
 // plus stale stock-lock sweep so a crashed request leaves no lock behind.
 add_action('lyf_stock_reconcile', function() {
@@ -328,6 +505,7 @@ add_action('lyf_stock_reconcile', function() {
 add_action('init', function() {
     if (!wp_next_scheduled('lyf_stock_reconcile')) wp_schedule_event(time() + 3600, 'hourly', 'lyf_stock_reconcile');
 });
+add_action('lyf_stock_reconcile', function() { lyf_stock_ensure_managed(); }, 5);
 
 /**
  * Atomic checkout reservation (2027-01-01, GPT review P1).
@@ -635,6 +813,26 @@ function lyf_stock_schedule_release_retry($order_id) {
     }
 }
 function lyf_stock_res_release_order($order_id) {
+    // Compensation tokens (GPT 629e78f #11): when binding failed, the
+    // reservation entry still has order_id=0 and only the registry
+    // (token => order) + order meta know it belongs to this order.
+    // Releasing by order_id alone left it protected forever; collect
+    // those tokens first and release by token as well.
+    $tokens = array();
+    foreach (lyf_stock_bind_pending() as $tok => $e) {
+        if (isset($e['order_id']) && (int)$e['order_id'] === (int)$order_id) $tokens[$tok] = true;
+    }
+    if (function_exists('wc_get_order')) {
+        $o = wc_get_order($order_id);
+        if ($o && method_exists($o, 'get_meta')) {
+            $meta_tok = (string)$o->get_meta('_lyf_res_bind_pending');
+            if ($meta_tok !== '') $tokens[$meta_tok] = true;
+        }
+    }
+    $is_ours = function($tok, $e) use ($order_id, $tokens) {
+        return (isset($e['order_id']) && (int)$e['order_id'] === (int)$order_id)
+            || isset($tokens[$tok]);
+    };
     $all_released = true;
     foreach (lyf_stock_groups() as $g) {
         $released = false;
@@ -644,7 +842,7 @@ function lyf_stock_res_release_order($order_id) {
             try {
                 $res = lyf_stock_res_load($g); $changed = false;
                 foreach ($res as $tok => $e) {
-                    if (isset($e['order_id']) && (int)$e['order_id'] === (int)$order_id) {
+                    if ($is_ours($tok, $e)) {
                         unset($res[$tok]); $changed = true;
                     }
                 }
@@ -652,8 +850,8 @@ function lyf_stock_res_release_order($order_id) {
                 update_option(lyf_stock_res_key($g), $res, false);
                 if (function_exists('wp_cache_delete')) wp_cache_delete(lyf_stock_res_key($g), 'options');
                 $check = lyf_stock_res_load($g); $released = true;
-                foreach ($check as $e) {
-                    if (isset($e['order_id']) && (int)$e['order_id'] === (int)$order_id) $released = false;
+                foreach ($check as $tok => $e) {
+                    if ($is_ours($tok, $e)) $released = false;
                 }
             } finally { lyf_stock_lock_release($g, $owner); }
             if (!$released) usleep(200000);

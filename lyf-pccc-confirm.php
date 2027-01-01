@@ -316,7 +316,7 @@ if (isset($src["token"])) {
 $token = sanitize_text_field(wp_unslash($src["token"]));
 if (!$order || !$hash || !$token || !hash_equals($hash, hash("sha256", $token))) wp_die("Invalid link.", "PCCC", ["response" => 403]);
 if (!$exp || time() >= $exp) wp_die("Link expired.", "PCCC", ["response" => 410]);
-if ($order->get_meta("pccc_confirmed") === "yes") wp_die("Already confirmed.", "PCCC", ["response" => 200]);
+if ($order->get_meta("pccc_confirmed") === "yes") wp_die("Already confirmed by buyer. (Buyer confirmation only; not customs verification.)", "PCCC", ["response" => 200]);
 if (!$is_post) {
 /* GET is read-only: validate and show the confirmation page WITHOUT
    consuming/rotating the token or creating a session, so mail security
@@ -326,7 +326,7 @@ $form = "<form method=post><input type=hidden name=lyf_pccc_confirm value=1>";
 $form .= "<input type=hidden name=lyf_pccc_exchange value=1>";
 $form .= "<input type=hidden name=order_id value=" . esc_attr($id) . ">";
 $form .= "<input type=hidden name=token value=" . esc_attr($token) . ">";
-$form .= "<p>Confirm your PCCC?</p><button type=submit>Confirm</button></form>";
+$form .= "<p>Please confirm the PCCC you entered is correct. (Buyer confirmation only; this is not customs verification.)</p><button type=submit>Confirm</button></form>";
 wp_die($form, "PCCC", ["response" => 200]);
 }
 if (!isset($_POST["lyf_pccc_exchange"])) wp_die("Invalid link.", "PCCC", ["response" => 403]);
@@ -490,7 +490,7 @@ if ($order && count($sp) === 3 && (int) $sp[0] === $id && time() < (int) $sp[2]
     && $order->get_meta("pccc_confirmed") === "yes"
     && $order->get_meta("_pccc_confirmed") === "yes") {
 delete_option($sess_key); lyf_pccc_clear_sess_cookie();
-wp_die("Already confirmed.", "PCCC", ["response" => 200]);
+wp_die("Already confirmed by buyer. (Buyer confirmation only; not customs verification.)", "PCCC", ["response" => 200]);
 }
 if (!$order || count($sp) !== 3 || (int) $sp[0] !== $id || !$hash
     || !hash_equals($hash, $sp[1]) || time() >= (int) $sp[2]) {
@@ -498,10 +498,10 @@ if ($sess_key) delete_option($sess_key); lyf_pccc_clear_sess_cookie();
 wp_die("Invalid or expired session. Please use the email link again.", "PCCC", ["response" => 403]);
 }
 if (!$exp || time() >= $exp) { delete_option($sess_key); lyf_pccc_clear_sess_cookie(); $order->delete_meta_data("_pccc_confirm_token_hash"); $order->delete_meta_data("_pccc_confirm_expires"); $order->save(); wp_die("Link expired.", "PCCC", ["response" => 410]); }
-if ($order->get_meta("pccc_confirmed") === "yes") { delete_option($sess_key); lyf_pccc_clear_sess_cookie(); wp_die("Already confirmed.", "PCCC", ["response" => 200]); }
+if ($order->get_meta("pccc_confirmed") === "yes") { delete_option($sess_key); lyf_pccc_clear_sess_cookie(); wp_die("Already confirmed by buyer. (Buyer confirmation only; not customs verification.)", "PCCC", ["response" => 200]); }
 if (!$is_post) { $form = "<form method=post><input type=hidden name=lyf_pccc_confirm value=1>";
 $form .= "<input type=hidden name=order_id value=" . esc_attr($id) . ">";
-$form .= "<p>Confirm your PCCC?</p><button type=submit>Confirm</button></form>";
+$form .= "<p>Please confirm the PCCC you entered is correct. (Buyer confirmation only; this is not customs verification.)</p><button type=submit>Confirm</button></form>";
 wp_die($form, "PCCC", ["response" => 200]); }
 /* Atomic consume: add_option is the atomic acquire; stale takeover and
    release use $wpdb conditional DELETE matching the exact owner value,
@@ -568,15 +568,19 @@ wp_die("Temporary error. Please try confirming again.", "PCCC", ["response" => 5
 $lyf_cond_delete($lock_key, $lock_val);
 delete_option($sess_key);
 lyf_pccc_clear_sess_cookie();
-wp_die("Thank you. Confirmed.", "PCCC", ["response" => 200]);
+wp_die("Thank you. Your buyer confirmation has been recorded. (This confirms the PCCC you entered; it is not customs verification.)", "PCCC", ["response" => 200]);
 });
 function lyf_pccc_status_text($order) {
+/* GPT 629e78f #10: "confirmed" means the BUYER confirmed the PCCC they
+   entered (email link). It is NOT customs verification -- the code is
+   never checked against Korea Customs. Wording must say so wherever
+   staff could read it as an official validation. Meta keys unchanged. */
 if (!$order || (!$order->get_meta('_billing_pccc_mask') && !$order->get_meta('_billing_pccc_enc'))) return '-';
-if ($order->get_meta('pccc_confirmed') === 'yes') return 'PCCC confirmed ' . $order->get_meta('_pccc_confirmed_at');
-return 'PCCC not confirmed';
+if ($order->get_meta('pccc_confirmed') === 'yes') return 'PCCC buyer-confirmed ' . $order->get_meta('_pccc_confirmed_at') . ' (buyer confirmation only, not customs-verified)';
+return 'PCCC not buyer-confirmed (not customs-verified)';
 }
-add_filter('manage_woocommerce_page_wc-orders_columns', function ($cols) { $cols['pccc_confirmed'] = 'PCCC'; return $cols; });
-add_filter('manage_edit-shop_order_columns', function ($cols) { $cols['pccc_confirmed'] = 'PCCC'; return $cols; });
+add_filter('manage_woocommerce_page_wc-orders_columns', function ($cols) { $cols['pccc_confirmed'] = 'PCCC (buyer-confirmed)'; return $cols; });
+add_filter('manage_edit-shop_order_columns', function ($cols) { $cols['pccc_confirmed'] = 'PCCC (buyer-confirmed)'; return $cols; });
 add_action('manage_woocommerce_page_wc-orders_custom_column', function ($col, $order) {
 if ($col === 'pccc_confirmed' && current_user_can('manage_woocommerce')) echo esc_html(lyf_pccc_status_text($order));
 }, 10, 2);
@@ -586,7 +590,7 @@ if ($col === 'pccc_confirmed' && current_user_can('manage_woocommerce')) echo es
 add_action('woocommerce_admin_order_data_after_billing_address', function ($order) {
 /* P2: permission check, matching crypto/store-custom admin display. */
 if (!current_user_can('manage_woocommerce')) return;
-echo '<p><strong>PCCC status:</strong> ' . esc_html(lyf_pccc_status_text($order)) . '</p>';
+echo '<p><strong>PCCC status (buyer confirmation, not customs verification):</strong> ' . esc_html(lyf_pccc_status_text($order)) . '</p>';
 });
 add_action('woocommerce_init', function () {
 if (!function_exists('woocommerce_register_additional_checkout_field')) return;
