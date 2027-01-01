@@ -23,15 +23,14 @@
     {%- comment -%} Cart cannot know final shipping country; localization is market context, NOT shipping country. Buyer declares shipping country here; PCCC enforced only for KR. Final server-side enforcement needs checkout validation extension / accelerated-checkout control (ALL-ISSUES). {%- endcomment -%}
     <p style="margin:12px 0 4px;"><strong>배송 국가 / Shipping country</strong></p>
     <select id="lyf-ship-country" style="width:100%;padding:10px;border:1px solid #ccc;border-radius:8px">
-      <option value="KR"{% if cart.attributes['ship_country'] == 'KR' or cart.attributes['ship_country'] == blank %} selected{% endif %}>대한민국 (Korea)</option>
-      <option value="OTHER"{% if cart.attributes['ship_country'] == 'OTHER' %} selected{% endif %}>Other country</option>
+      <option value="KR" selected>대한민국 (Korea)</option>
+      <option value="OTHER">Other country</option>
     </select>
     <div id="lyf-pccc-block">
     <p style="margin:12px 0 4px;"><strong>개인통관고유부호(PCCC) *</strong></p>
     <p style="margin:0 0 8px;">한국 배송 시 필수입니다. P로 시작하는 13자리(P+숫자 12자리), 수령인 본인 명의여야 하며 이름·휴대폰·우편번호와 일치해야 합니다. 이 화면에서는 형식만 확인하고 번호를 저장하지 않습니다. 결제 페이지 추가 정보란에 같은 번호를 다시 입력해 주세요. (형식 확인은 관세청 본인 일치 검증이 아닙니다.)
       <a href="/pages/pccc-guide">발급 방법 보기</a></p>
-    {%- comment -%} GPT 8e483a2 #1/#2: full PCCC is NEVER written to cart attributes (plaintext). Only PCCC_provided=yes/no + ship_country are saved; legacy PCCC attribute is actively cleared on every save. Buyer re-enters the number in checkout additional information (native/Tonggwan flow). Server-side country enforcement: shopify-extensions/pccc-validation (must be deployed as a Shopify Function; theme JS alone can be bypassed via direct /checkout). Format check only -- not customs identity verification (#11). {%- endcomment -%}
-    {% if cart.attributes['PCCC_provided'] == 'yes' %}<p style="margin:0 0 6px;color:#555;">PCCC 형식 확인 완료 (번호는 장바구니에 저장되지 않습니다. 결제 페이지 추가 정보란에 다시 입력해 주세요)</p>{% endif %}
+        {%- comment -%} GPT 44c7219 #1: cart attributes are buyer-forgeable and are NOT written or trusted (no PCCC, no PCCC_provided, no ship_country). This block is UX/format guidance only; server enforcement is the checkout validation Function reading Shopify's native SHIPPING_CREDENTIAL_KR field. Legacy attributes are cleared once below. {%- endcomment -%}
     <input type="text" id="lyf-cart-pccc" maxlength="13" placeholder="P123456789012" autocomplete="off" autocapitalize="characters" spellcheck="false"
       style="width:100%;padding:10px;border:1px solid #ccc;border-radius:8px;text-transform:uppercase">
     <p id="lyf-pccc-err" style="display:none;color:#c00;margin:6px 0 0;">PCCC를 P+숫자 12자리로 입력해 주세요.</p>
@@ -41,51 +40,18 @@
       var err=document.getElementById('lyf-pccc-err');
       function val(){ return input.value.trim().toUpperCase(); }
       function valid(){ return !isKR() || /^P[0-9]{12}$/.test(val()); }
-      // saved is true ONLY if the CURRENT country+PCCC already match the
-      // saved cart attributes (GPT 261f06e P1: switching country must
-      // invalidate saved, else checkout skips saving ship_country/PCCC).
-      var savedCountry={{ cart.attributes['ship_country'] | json }}, savedPccc='';
-      // PCCC is never prefilled, so a KR checkout always requires fresh
-      // entry+save in this page view; non-KR only needs country saved.
-      var saved = !!country && savedCountry===country.value && !isKR();
-      // Race guard (GPT 629e78f #3): every edit bumps editSeq; a save
-      // request captures a snapshot + seq. A response whose seq is no
-      // longer current is STALE: it must not set saved/savedCountry/
-      // savedPccc for the newer input, and its callback is flagged
-      // stale so handlers do not flash an error for superseded input.
-      var editSeq=0;
-      if(country)country.addEventListener('change',function(){ editSeq++; saved=false; err.style.display='none'; sync(); });
-      input.addEventListener('input',function(){ editSeq++; saved=false; err.style.display='none'; });
-      // Serial queue (GPT 8e483a2 #3): saves NEVER run in parallel, so an
-      // older request cannot land last on the server and overwrite a
-      // newer one. Queued stale saves are skipped before fetching.
-      var saveChain=Promise.resolve();
-      function save(cb){
-        var seq=editSeq, snapCountry=country?country.value:'KR';
-        var snapProvided=(snapCountry==='KR' && valid())?'yes':'no';
-        saveChain=saveChain.then(function(){
-          if(seq!==editSeq){ cb(false,true); return; }
-          // #1: PCCC:'' clears any legacy plaintext attribute; the full
-          // number itself is never sent to cart attributes.
-          return fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},
-            body:JSON.stringify({attributes:{PCCC:'',PCCC_provided:snapProvided,ship_country:snapCountry}})})
-            .then(function(r){ return r.ok ? r.json().catch(function(){return null;}) : null; })
-            .then(function(cart){
-              if(seq!==editSeq){ cb(false,true); return; }
-              var attrs=(cart&&cart.attributes)||{};
-              var ok=!!cart && !(attrs.PCCC||'') && (attrs.PCCC_provided||'')===snapProvided && (attrs.ship_country||'')===snapCountry;
-              saved=ok;
-              if(ok){ savedCountry=snapCountry; savedPccc=''; }
-              cb(ok,false);
-            }).catch(function(){ if(seq!==editSeq){ cb(false,true); return; } saved=false; cb(false,false); });
-        });
-      }
+      // Local format gate only: nothing is saved to cart attributes.
+      // Clear any legacy forgeable/plaintext attributes once.
+      {% if cart.attributes['PCCC'] != blank or cart.attributes['PCCC_provided'] != blank or cart.attributes['ship_country'] != blank %}
+      fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({attributes:{PCCC:'',PCCC_provided:'',ship_country:''}})}).catch(function(){});
+      {% endif %}
+      if(country)country.addEventListener('change',function(){ err.style.display='none'; sync(); });
+      input.addEventListener('input',function(){ err.style.display='none'; });
       document.addEventListener('click',function(e){
         var t=e.target.closest('[name="checkout"], .cart__checkout-button, .shopify-payment-button, .additional-checkout-buttons, [data-shopify="payment-button"]');
-        if(!t || saved) return;
-        if(!valid()){ e.preventDefault(); e.stopPropagation(); err.style.display='block'; input.focus(); return; }
-        e.preventDefault(); e.stopPropagation();
-        save(function(ok,stale){ if(stale) return; if(ok){ t.click(); } else { err.style.display='block'; } });
+        if(!t) return;
+        if(!valid()){ e.preventDefault(); e.stopPropagation(); err.style.display='block'; input.focus(); }
       },true);
       document.addEventListener('submit',function(e){
         // Narrow gate (GPT 629e78f #4): intercept ONLY a checkout submit.
@@ -94,12 +60,10 @@
         // the submitter must be the checkout button itself. A submit
         // with no submitter (Enter in a quantity field) is not checkout.
         var f=e.target, sub=e.submitter;
-        if(saved || !sub || sub.name!=='checkout') return;
+        if(!sub || sub.name!=='checkout') return;
         var action=''; try{ action=new URL(f.action,location.href).pathname; }catch(_){ return; }
         if(action!=='/cart' && action!=='/checkout') return;
-        if(!valid()){ e.preventDefault(); err.style.display='block'; input.focus(); return; }
-        e.preventDefault();
-        save(function(ok,stale){ if(stale) return; if(ok){ saved=true; if(f.requestSubmit) f.requestSubmit(sub); else f.submit(); } else { err.style.display='block'; } });
+        if(!valid()){ e.preventDefault(); err.style.display='block'; input.focus(); }
       },true);
     })();
     </script>

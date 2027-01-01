@@ -198,6 +198,10 @@ add_action('woocommerce_payment_complete', function($order_id){
             if ($v !== '' && is_numeric($v)) { $capture = $v; break; }
         }
     }
+    if($capture===null && function_exists('lyf_pp_capture_from_fee_meta')){
+        $fee_cap=lyf_pp_capture_from_fee_meta($order);
+        if($fee_cap) $capture=$fee_cap['amount'];
+    }
     $txn=method_exists($order,'get_transaction_id') ? (string)$order->get_transaction_id() : '';
     if ($capture !== null && is_numeric($capture) && (float)$capture > 0 && $txn !== '') {
         $usd=number_format((float)$capture,2,'.','');
@@ -211,6 +215,99 @@ add_action('woocommerce_payment_complete', function($order_id){
     }
     $order->save();
 }, 99);
+
+/* GPT 44c7219 #5: ingest REAL PPCP capture evidence instead of relying
+ * on a filter nobody supplies. Two sources, both gateway-written:
+ * 1) PayPal Orders API capture/GET responses seen by WP HTTP layer
+ *    (purchase_units[].payments.captures[] COMPLETED amount+id).
+ * 2) PPCP fee/payout order meta (_ppcp_paypal_fees + payout) written
+ *    by the gateway webhook; gross = fee + payout when both USD.
+ * Estimate is never relabelled; unverified stays unverified. */
+function lyf_pp_parse_capture_response($body){
+    $d=is_string($body)?json_decode($body,true):$body;
+    if(!is_array($d) || empty($d['purchase_units']) || !is_array($d['purchase_units'])) return null;
+    foreach($d['purchase_units'] as $pu){
+        if(!is_array($pu)) continue;
+        $caps=isset($pu['payments']['captures'])&&is_array($pu['payments']['captures'])
+            ?$pu['payments']['captures']:array();
+        foreach($caps as $cap){
+            if(!is_array($cap) || ($cap['status']??'')!=='COMPLETED') continue;
+            $amt=$cap['amount']??null;
+            if(!is_array($amt) || ($amt['currency_code']??'')!=='USD'
+               || !isset($amt['value']) || !is_numeric($amt['value']) || (float)$amt['value']<=0) continue;
+            return array('amount'=>number_format((float)$amt['value'],2,'.',''),
+                'currency'=>'USD','capture_id'=>(string)($cap['id']??''),
+                'custom_id'=>(string)($pu['custom_id']??($cap['custom_id']??'')),
+                'invoice_id'=>(string)($pu['invoice_id']??''),
+                'paypal_order_id'=>(string)($d['id']??''));
+        }
+    }
+    return null;
+}
+function lyf_pp_record_capture($order,$cap){
+    if(!$order || !is_array($cap) || empty($cap['amount'])) return false;
+    if($order->get_meta('_lyf_paypal_charged_amount_usd')) return true; // idempotent
+    $txn=(string)($cap['capture_id']??'');
+    if($txn==='' && method_exists($order,'get_transaction_id')) $txn=(string)$order->get_transaction_id();
+    if($txn==='') return false;
+    $order->update_meta_data('_lyf_paypal_capture_amount_usd',$cap['amount']);
+    $order->update_meta_data('_lyf_paypal_charged_currency','USD');
+    $order->update_meta_data('_lyf_paypal_charged_amount_usd',$cap['amount']);
+    $order->update_meta_data('_lyf_paypal_charged_status','verified_capture');
+    $order->add_order_note(sprintf('PayPal capture verified from gateway data: charged USD %s, capture %s.',$cap['amount'],$txn));
+    $order->save();
+    $fresh=function_exists('wc_get_order')?wc_get_order($order->get_id()):null;
+    return $fresh && (string)$fresh->get_meta('_lyf_paypal_charged_amount_usd')===(string)$cap['amount'];
+}
+function lyf_pp_capture_from_fee_meta($order){
+    // PPCP webhook writes _ppcp_paypal_fees (array value/currency or
+    // scalar) and payout meta; gross only when BOTH present in USD.
+    $fee=$order->get_meta('_ppcp_paypal_fees');
+    $fee_val=null; $fee_cur='USD';
+    if(is_array($fee)){ $fee_val=$fee['value']??null; $fee_cur=$fee['currency_code']??($fee['currency']??'USD'); }
+    elseif(is_numeric($fee)) $fee_val=$fee;
+    $payout=null;
+    foreach(array('_ppcp_paypal_payout','_ppcp_paypal_net','_paypal_payout') as $k){
+        $v=$order->get_meta($k);
+        if(is_array($v) && isset($v['value']) && (($v['currency_code']??'USD')==='USD')){ $payout=$v['value']; break; }
+        if(is_numeric($v)){ $payout=$v; break; }
+    }
+    if($fee_val===null || $payout===null || $fee_cur!=='USD'
+       || !is_numeric($fee_val) || !is_numeric($payout)) return null;
+    $gross=round((float)$fee_val+(float)$payout,2);
+    if($gross<=0) return null;
+    return array('amount'=>number_format($gross,2,'.',''),'currency'=>'USD',
+        'capture_id'=>method_exists($order,'get_transaction_id')?(string)$order->get_transaction_id():'');
+}
+// Observe PPCP's own PayPal API responses (no extra API calls, no keys).
+add_action('http_api_debug',function($response,$context,$class,$args,$url){
+    if($context!=='response' || !is_string($url)) return;
+    if(strpos($url,'api-m.paypal.com/v2/checkout/orders')===false
+       && strpos($url,'api-m.sandbox.paypal.com/v2/checkout/orders')===false) return;
+    if(!function_exists('wp_remote_retrieve_body')) return;
+    $cap=lyf_pp_parse_capture_response(wp_remote_retrieve_body($response));
+    if(!$cap || !function_exists('wc_get_order')) return;
+    $order=null;
+    if($cap['custom_id']!=='' && is_numeric($cap['custom_id'])) $order=wc_get_order((int)$cap['custom_id']);
+    if(!$order && $cap['invoice_id']!==''
+       && preg_match('/(\d+)$/',$cap['invoice_id'],$m)) $order=wc_get_order((int)$m[1]);
+    if($order && $order->get_currency()==='KRW') lyf_pp_record_capture($order,$cap);
+},10,5);
+// Reconcile unverified orders from gateway fee/payout meta (webhook may
+// land after payment_complete): hourly, bounded, read-only otherwise.
+add_action('lyf_pp_capture_reconcile',function(){
+    if(!function_exists('wc_get_orders')) return;
+    $orders=wc_get_orders(array('limit'=>20,'status'=>array('processing','completed','on-hold'),
+        'meta_key'=>'_lyf_paypal_charged_status','meta_value'=>'unverified_no_capture_amount'));
+    foreach((array)$orders as $order){
+        $cap=lyf_pp_capture_from_fee_meta($order);
+        if($cap) lyf_pp_record_capture($order,$cap);
+    }
+});
+if(function_exists('wp_next_scheduled') && function_exists('wp_schedule_event')
+   && !wp_next_scheduled('lyf_pp_capture_reconcile'))
+    wp_schedule_event(time()+3600,'hourly','lyf_pp_capture_reconcile');
+
 // Checkout notice for Korean shoppers
 add_action('woocommerce_review_order_before_payment', function(){
     if (function_exists('get_woocommerce_currency') && get_woocommerce_currency()==='KRW'){

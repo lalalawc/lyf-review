@@ -91,3 +91,9 @@
 - ✅ #1购物车明文去除 #3串行保存 #4未增强不拦 #5capture证据 #6结账fail-closed #7全配置核对 #8预留保护 #9脚本自动回滚 #10分类回读 #11格式口径 #12清理回读 #13非KR清全字段 #16 CI模板补测试 #17 pycache清理 #18 README汇率 #19 verify HTTP断言
 - ✅代码/👤部署 #2 validation Function已入仓，须Shopify CLI部署+后台启用；#14 URL token残余风险（单次/哈希/POST/no-store）；#15 session清理cron复核已存在
 - ⏳ VM部署实测、主题发布、CI启用、真实capture、并发真机、Snippet#9、合规
+
+## GPT 44c7219 10项销账（代码待部署）
+- ✅代码 #1原生字段校验弃attributes #2 target单数形 #4补偿回读protected #5 capture响应+fee对账接入 #7 CI模板加Function测试
+- ✅文档/脚本 #3原生落库与权限保留口径 #8/#10 ACCEPTANCE-CHECKLIST #9 prod-hash-compare
+- 👤部署启用 #6 Function CLI部署+后台激活+绕过测；CI网页启用；VM部署php实跑；主题发布
+- ⏳ 真实PayPal capture/退款、并发抢最后一件、Snippet#9 DB diff、合规

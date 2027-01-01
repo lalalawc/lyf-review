@@ -39,6 +39,16 @@ jobs:
         run: php wp-scripts/frontend-guards-test.php
       - name: PCCC OTP tests
         run: php wp-scripts/pccc-otp-test.php
+      - name: Shopify validation Function logic test
+        run: node shopify-extensions/pccc-validation/test/run.test.mjs
+      - name: Shopify Function GraphQL sanity (native field, no attributes)
+        run: |
+          grep -q 'SHIPPING_CREDENTIAL_KR' shopify-extensions/pccc-validation/src/run.graphql
+          ! grep -q 'attribute(' shopify-extensions/pccc-validation/src/run.graphql
+          grep -q 'localizedField.SHIPPING_CREDENTIAL_KR' shopify-extensions/pccc-validation/src/run.js
+          # NOTE: real Function build needs Shopify CLI + app auth:
+          #   shopify app build / deploy -- cannot run in generic CI
+          #   without store credentials; logic test above is not a build.
       - name: Deploy sync check
         run: bash wp-scripts/check-deploy-sync.sh
       - name: JSON templates parse

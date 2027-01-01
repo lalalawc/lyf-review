@@ -744,36 +744,63 @@ function lyf_stock_res_protected($tok, $e) {
     return false;
 }
 function lyf_stock_bind_compensate($order_id,$token){
-    // Reliable compensation when bind retries fail: registry protects the
-    // reservation from expiry sweep for 2h + scheduled retry binds it.
-    $ok=lyf_stock_registry_update(function($v) use ($order_id,$token){
+    // GPT 44c7219 #4: compensation counts as protection ONLY when a
+    // mechanism is read-back verified. Registry, order meta and every
+    // group reservation extension are each verified; any failure is
+    // logged, shortens the retry to 60s, and never reported as success.
+    $registry_ok=lyf_stock_registry_update(function($v) use ($order_id,$token){
         $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200); return $v;
     });
-    if(function_exists('wc_get_order')){ $o=wc_get_order($order_id); if($o){ $o->update_meta_data('_lyf_res_bind_pending',$token); $o->save(); } }
-    // Even if the registry write failed, extend+bind the reservation
-    // itself under each group lock (verified) so expiry sweep cannot
-    // clear it while the order is unpaid/undeducted.
+    $meta_ok=false;
+    if(function_exists('wc_get_order')){
+        $o=wc_get_order($order_id);
+        if($o){ $o->update_meta_data('_lyf_res_bind_pending',$token); $o->save();
+            $fresh=wc_get_order($order_id);
+            $meta_ok=$fresh && (string)$fresh->get_meta('_lyf_res_bind_pending')===(string)$token; }
+    }
+    $groups_ok=true; $held=false;
     foreach(lyf_stock_groups() as $g){
-        $owner=lyf_stock_lock_acquire($g,5); if($owner===null) continue;
+        $owner=lyf_stock_lock_acquire($g,5);
+        if($owner===null){ $groups_ok=false;
+            error_log(sprintf('[lyf-stock] bind compensate group=%d lock FAILED order=%d',(int)$g[0],(int)$order_id)); continue; }
         try{
             $res=lyf_stock_res_load($g);
             if(isset($res[$token])){
+                $held=true;
                 $res[$token]['order_id']=(int)$order_id;
                 $res[$token]['expires']=time()+7200;
-                lyf_stock_res_save_verified($g,$res,$token,(int)$res[$token]['qty'],$res[$token]['expires']);
+                if(!lyf_stock_res_save_verified($g,$res,$token,(int)$res[$token]['qty'],$res[$token]['expires'])){
+                    $groups_ok=false;
+                    error_log(sprintf('[lyf-stock] bind compensate group=%d extension NOT verified order=%d',(int)$g[0],(int)$order_id));
+                }
             }
         } finally { lyf_stock_lock_release($g,$owner); }
     }
-    if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token)))
-        wp_schedule_single_event(time()+300,'lyf_stock_bind_retry',array((int)$order_id,$token));
-    error_log(sprintf('[lyf-stock] bind compensated order=%d registry=%s retry scheduled',(int)$order_id,$ok?'ok':'FAILED'));
-    return $ok;
+    // Protected iff registry verified, or (meta verified AND every held
+    // reservation extension verified). Sweep also honours order meta.
+    $protected=$registry_ok || ($meta_ok && $groups_ok);
+    $delay=$protected?300:60;
+    if(function_exists('wp_schedule_single_event')){
+        $next=wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token));
+        if(!$next) wp_schedule_single_event(time()+$delay,'lyf_stock_bind_retry',array((int)$order_id,$token));
+        elseif(!$protected && $next>time()+120){
+            wp_unschedule_event($next,'lyf_stock_bind_retry',array((int)$order_id,$token));
+            wp_schedule_single_event(time()+60,'lyf_stock_bind_retry',array((int)$order_id,$token));
+        }
+    }
+    error_log(sprintf('[lyf-stock] bind compensate order=%d held=%s registry=%s meta=%s groups=%s protected=%s retry=%ds',
+        (int)$order_id,$held?'yes':'no',$registry_ok?'ok':'FAILED',$meta_ok?'ok':'FAILED',
+        $groups_ok?'ok':'FAILED',$protected?'yes':'NO',$delay));
+    return $protected;
 }
 /** Clear pending for a token (locked) + order meta. Only after verified bind/release. */
 function lyf_stock_bind_pending_clear($order_id,$token){
     $ok=lyf_stock_registry_update(function($v) use ($token){ unset($v[$token]); return $v; });
     if($ok && function_exists('wc_get_order')){ $o=wc_get_order($order_id);
-        if($o && $o->get_meta('_lyf_res_bind_pending')===$token){ $o->delete_meta_data('_lyf_res_bind_pending'); $o->save(); } }
+        if($o && $o->get_meta('_lyf_res_bind_pending')===$token){ $o->delete_meta_data('_lyf_res_bind_pending'); $o->save();
+            $fresh=wc_get_order($order_id);
+            if($fresh && (string)$fresh->get_meta('_lyf_res_bind_pending')===(string)$token){
+                error_log(sprintf('[lyf-stock] bind pending meta delete NOT verified order=%d',(int)$order_id)); return false; } } }
     return $ok;
 }
 add_action('lyf_stock_bind_retry',function($order_id,$token){

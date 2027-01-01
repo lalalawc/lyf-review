@@ -1,19 +1,38 @@
-# Shopify PCCC Checkout Validation (GPT 8e483a2 #1/#2)
+# Shopify PCCC Checkout Validation (GPT 44c7219 #1/#2/#6)
 
-Server-side enforcement theme JS cannot provide. This is a Shopify
-Function (cart/checkout validation) ready to deploy with Shopify CLI
-into a custom app owned by the store; it is NOT live until deployed
-and activated in Shopify admin (Settings > Checkout > validation).
-Do not claim Express/direct-checkout is server-enforced before then.
+Server-side enforcement theme JS cannot provide. NOT live until deployed
+with Shopify CLI into a custom app and activated in Shopify admin
+(Settings > Checkout > Checkout Rules / validation). Do not claim
+Express/direct-checkout is server-enforced before then + bypass tests.
 
-Rule: if any delivery group shipping country is KR, cart attributes
-must be ship_country=KR and PCCC_provided=yes (set by the cart gate
-after format check; the full PCCC is never stored in cart attributes).
-Non-KR delivery is never blocked. This checks the REAL checkout
-shipping country, so declaring OTHER in the cart then entering a KR
-address at checkout is blocked server-side.
+Rule (rewritten 44c7219): at CHECKOUT_COMPLETION only, if any delivery
+group shipping country is KR, Shopify's native localized field
+SHIPPING_CREDENTIAL_KR (checkout "Additional information" PCCC field)
+must match P+12 digits. Cart attributes (ship_country/PCCC_provided)
+are buyer-forgeable via the Cart API and are NOT read or trusted --
+the previous attribute-based rule was bypassable and is removed.
+Earlier steps are not blocked (buyer has not reached the field yet).
+Validation functions run server-side incl. express checkout.
+Error target: $.cart.localizedField.SHIPPING_CREDENTIAL_KR (singular;
+plural form silently drops the message per Shopify support 2026-07-30).
+Format only; customs identity (name/phone/postcode match) unverified.
+Foreign nationals without a PCCC (passport per Shopify help) will be
+blocked by the format rule -- owner decision needed before enabling
+if passport orders must be accepted; do not silently widen the regex.
+
+Storage (#3): the native field value lands on the Shopify order
+(order details page, per Shopify help "Shipping to South Korea") in
+plaintext inside Shopify -- that is platform-native storage, not
+encrypted by us. Controls: restrict staff/API scopes that can read
+orders, use it only for the shipping label/customs, never copy it to
+notes/attributes/logs, review retention (delete/redact per Shopify
+privacy tools after delivery + dispute window). Cart/theme never
+store the full number.
 
 Deploy (owner/Shopify CLI, needs app + store auth):
   shopify app generate extension --template cart_checkout_validation
-  copy src/ + shopify.extension.toml, then shopify app deploy,
-  activate the validation in admin, test KR/OTHER/Express/direct URL.
+  copy src/ + shopify.extension.toml (api_version 2026-01),
+  shopify app deploy, activate validation with blockOnFailure=true,
+  then bypass-test: forged cart attributes, direct /checkout,
+  PayPal Express, Shop Pay, KR valid/invalid/empty PCCC, non-KR.
+Local logic test: node shopify-extensions/pccc-validation/test/run.test.mjs

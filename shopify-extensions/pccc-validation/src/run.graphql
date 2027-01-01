@@ -1,9 +1,16 @@
 query Input {
+  buyerJourney {
+    step
+  }
   cart {
-    shipCountry: attribute(key: "ship_country") { value }
-    pcccProvided: attribute(key: "PCCC_provided") { value }
+    localizedFields(keys: [SHIPPING_CREDENTIAL_KR]) {
+      key
+      value
+    }
     deliveryGroups {
-      deliveryAddress { countryCode }
+      deliveryAddress {
+        countryCode
+      }
     }
   }
 }
