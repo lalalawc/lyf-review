@@ -11,8 +11,9 @@ function lyf_pp_rate(){
     // Any failure falls back to last cached value, then 1450. Never 0.
     $override = (float) apply_filters('lyf_paypal_krw_usd_rate', 1450.0);
     if ($override > 0 && $override !== 1450.0) return $override;
+    if (function_exists('delete_transient')) delete_transient('lyf_pp_rate_krw'); // v1 spot*1.02 cache must never be read by v2 spot*0.98 code
     if (function_exists('get_transient')) {
-        $cached = (float) get_transient('lyf_pp_rate_krw');
+        $cached = (float) get_transient('lyf_pp_rate_krw_v2');
         if ($cached >= 900 && $cached <= 2200) return $cached;
         if (function_exists('wp_remote_get')) {
             $res = wp_remote_get('https://api.frankfurter.app/latest?from=USD&to=KRW', array('timeout' => 5));
@@ -21,7 +22,7 @@ function lyf_pp_rate(){
                 $krw = isset($body['rates']['KRW']) ? (float) $body['rates']['KRW'] : 0.0;
                 if ($krw >= 900 && $krw <= 2200) {
                     $rate = round($krw * 0.98, 2);
-                    set_transient('lyf_pp_rate_krw', $rate, 12 * HOUR_IN_SECONDS);
+                    set_transient('lyf_pp_rate_krw_v2', $rate, 12 * HOUR_IN_SECONDS);
                     return $rate;
                 }
             }

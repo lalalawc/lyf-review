@@ -388,15 +388,20 @@ function lyf_stock_reserve_cart() {
     $done = array(); // groups reserved in this call, for rollback on failure
     $rollback = function() use (&$done, $token) {
         foreach ($done as $d) {
+          $rolled=false;
+          for($attempt=0;$attempt<3 && !$rolled;$attempt++){
             $owner = lyf_stock_lock_acquire($d['g'], 5);
-            if ($owner === null) continue;
+            if ($owner === null) { usleep(200000); continue; }
             try {
                 $res = lyf_stock_res_load($d['g']);
                 if ($d['prev'] === null) { unset($res[$token]); $q = null; $exp = null; }
                 else { $res[$token] = $d['prev']; $q = (int)$d['prev']['qty']; $exp = isset($d['prev']['expires']) ? (int)$d['prev']['expires'] : null; }
-                if (!lyf_stock_res_save_verified($d['g'], $res, $token, $q, $exp))
-                    error_log('lyf stock rollback verify failed group ' . $d['g'][0]);
+                $rolled = lyf_stock_res_save_verified($d['g'], $res, $token, $q, $exp);
+                if (!$rolled) error_log('lyf stock rollback verify failed group ' . $d['g'][0]);
             } finally { lyf_stock_lock_release($d['g'], $owner); }
+            if (!$rolled) usleep(200000);
+          }
+          if (!$rolled) error_log('lyf stock rollback FAILED after retries group ' . $d['g'][0] . ' (reservation may linger until expiry sweep)');
         }
     };
     foreach ($sums as $first_id => $qty) {
@@ -411,7 +416,7 @@ function lyf_stock_reserve_cart() {
             $res = lyf_stock_res_load($g); $others = 0;
             $prev = isset($res[$token]) ? $res[$token] : null;
             foreach ($res as $tok => $e) {
-                if (!isset($e['expires']) || $e['expires'] < $now) { unset($res[$tok]); continue; }
+                if ((!isset($e['expires']) || $e['expires'] < $now) && empty($e['order_id']) && !lyf_stock_bind_pending($tok)) { unset($res[$tok]); continue; }
                 if ($tok !== $token) $others += (int)$e['qty'];
             }
             if ($qty > $shared - $others) {
@@ -431,6 +436,36 @@ function lyf_stock_reserve_cart() {
     }
     return true;
 }
+
+function lyf_stock_bind_pending($token=null){
+    $v=get_option('lyf_stock_bind_pending',array()); if(!is_array($v)) $v=array();
+    $now=time(); foreach($v as $t=>$e){ if(!isset($e['until'])||$e['until']<$now) unset($v[$t]); }
+    return $token===null ? $v : isset($v[$token]);
+}
+function lyf_stock_bind_compensate($order_id,$token){
+    // Reliable compensation when bind retries fail: registry protects the
+    // reservation from expiry sweep for 2h + scheduled retry binds it.
+    $v=lyf_stock_bind_pending(); $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200);
+    update_option('lyf_stock_bind_pending',$v,false);
+    if(function_exists('wp_cache_delete')) wp_cache_delete('lyf_stock_bind_pending','options');
+    $ok=lyf_stock_bind_pending($token);
+    if(function_exists('wc_get_order')){ $o=wc_get_order($order_id); if($o){ $o->update_meta_data('_lyf_res_bind_pending',$token); $o->save(); } }
+    if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token)))
+        wp_schedule_single_event(time()+300,'lyf_stock_bind_retry',array((int)$order_id,$token));
+    error_log(sprintf('[lyf-stock] bind compensated order=%d registry=%s retry scheduled',(int)$order_id,$ok?'ok':'FAILED'));
+    return $ok;
+}
+add_action('lyf_stock_bind_retry',function($order_id,$token){
+    // Retry bind with the original token; on success clear registry+meta.
+    foreach(lyf_stock_groups() as $g){
+        $owner=lyf_stock_lock_acquire($g,5); if($owner===null) continue;
+        try{ $res=lyf_stock_res_load($g);
+            if(isset($res[$token])){ $res[$token]['order_id']=(int)$order_id; $res[$token]['expires']=time()+7200;
+                lyf_stock_res_save_verified($g,$res,$token,(int)$res[$token]['qty'],(int)$res[$token]['expires']); }
+        } finally { lyf_stock_lock_release($g,$owner); }
+    }
+    $v=lyf_stock_bind_pending(); unset($v[$token]); update_option('lyf_stock_bind_pending',$v,false);
+},10,2);
 function lyf_stock_res_bind_order($order_id) {
     $token = lyf_stock_res_token();
     foreach (lyf_stock_groups() as $g) {
@@ -455,7 +490,8 @@ function lyf_stock_res_bind_order($order_id) {
             if (!$bound) usleep(200000);
         }
         if (!$bound) {
-            error_log(sprintf('[lyf-stock] bind_order failed group=%s order=%d token=%s after retries; reservation may expire early', $g, (int)$order_id, $token));
+            error_log(sprintf('[lyf-stock] bind_order failed group=%s order=%d after retries; compensating', $g, (int)$order_id));
+            lyf_stock_bind_compensate($order_id, $token); // registry+sweep protection+scheduled retry, never log-only
         }
     }
 }
@@ -526,12 +562,15 @@ add_action('lyf_stock_reconcile', function() {
     foreach (lyf_stock_groups() as $g) {
         // Same per-group lock as reserve: an unlocked read-modify-write
         // here could overwrite a reservation created concurrently.
-        $owner = lyf_stock_lock_acquire($g, 5);
-        if ($owner === null) continue; // next hourly run retries
+        $owner = null;
+        for ($attempt=0;$attempt<3 && $owner===null;$attempt++){ $owner=lyf_stock_lock_acquire($g,5); if($owner===null) usleep(200000); }
+        if ($owner === null) { error_log('lyf stock sweep lock failed group '.$g[0].'; scheduling retry');
+            if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_reconcile')) wp_schedule_single_event(time()+300,'lyf_stock_reconcile');
+            continue; }
         try {
             $res = lyf_stock_res_load($g); $changed = false;
             foreach ($res as $tok => $e) {
-                if (!isset($e['expires']) || $e['expires'] < $now) { unset($res[$tok]); $changed = true; }
+                if ((!isset($e['expires']) || $e['expires'] < $now) && empty($e['order_id']) && !lyf_stock_bind_pending($tok)) { unset($res[$tok]); $changed = true; }
             }
             if ($changed) update_option(lyf_stock_res_key($g), $res, false);
         } finally { lyf_stock_lock_release($g, $owner); }
