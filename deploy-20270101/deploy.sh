@@ -25,8 +25,12 @@ done
 # unverified WP dir just because wp-cli is missing.
 if command -v wp >/dev/null 2>&1; then
   SITEURL=$(wp --path="$WP" option get siteurl 2>/dev/null || echo "")
-  case "$SITEURL" in *store.littleyellowflower.com*) echo "siteurl ok: $SITEURL";;
-    *) echo "ERROR: siteurl '$SITEURL' is not store.littleyellowflower.com; refusing" >&2; exit 1;; esac
+  if [[ "$SITEURL" =~ ^https://store\.littleyellowflower\.com/?$ ]]; then
+    echo "siteurl ok: $SITEURL"
+  else
+    echo "ERROR: siteurl '$SITEURL' is not exactly https://store.littleyellowflower.com; refusing" >&2
+    exit 1
+  fi
 elif [ "${LYF_SKIP_SITEURL_CHECK:-}" = "1" ]; then
   echo "WARNING: wp-cli missing and LYF_SKIP_SITEURL_CHECK=1 set by operator; siteurl NOT verified for $WP" >&2
 else
