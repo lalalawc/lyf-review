@@ -350,7 +350,21 @@ function lyf_stock_res_token() {
         if (!$t) { $t = bin2hex(random_bytes(8)); WC()->session->set('lyf_res_token', $t); }
         return $t;
     }
-    return 'anon-' . md5(isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '');
+    // No WC session: per-visitor random cookie, NEVER IP (same-IP visitors
+    // would share/overwrite each other's reservation). Fail closed if we
+    // cannot persist identity: unique per-request token means reserve
+    // treats others fully, never excludes a stranger's hold as our own.
+    if (!empty($_COOKIE['lyf_res_tok']) && preg_match('/^[a-f0-9]{32}$/', $_COOKIE['lyf_res_tok']))
+        return 'anon-' . $_COOKIE['lyf_res_tok'];
+    $t = bin2hex(random_bytes(16));
+    if (!headers_sent()) setcookie('lyf_res_tok', $t, time()+86400, '/', '', is_ssl(), true);
+    return 'anon-' . $t;
+}
+function lyf_stock_res_save_verified($group, $res, $token, $qty) {
+    update_option(lyf_stock_res_key($group), $res, false);
+    $back = lyf_stock_res_load($group);
+    return isset($back[$token]) && (int)$back[$token]['qty'] === (int)$qty
+        && isset($back[$token]['expires']) && $back[$token]['expires'] >= time();
 }
 function lyf_stock_res_load($group) {
     if (function_exists('wp_cache_delete')) wp_cache_delete(lyf_stock_res_key($group), 'options');
@@ -405,7 +419,10 @@ function lyf_stock_reserve_cart() {
             }
             $res[$token] = array('qty' => $qty, 'expires' => $now + 900,
                 'order_id' => isset($res[$token]['order_id']) ? (int)$res[$token]['order_id'] : 0);
-            update_option(lyf_stock_res_key($g), $res, false);
+            if (!lyf_stock_res_save_verified($g, $res, $token, $qty)) {
+                lyf_stock_lock_release($g, $owner); $owner = null;
+                $rollback(); return false; // write failed: fail closed
+            }
             $done[] = array('g' => $g, 'prev' => $prev);
         } finally { if ($owner) lyf_stock_lock_release($g, $owner); }
     }

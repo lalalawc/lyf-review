@@ -5,7 +5,7 @@
 
 ## 1. collection.json 损坏 —— 本地无法重导出，未编造修复
 
-- 文件：`shopify-theme/templates/collection.json`，4368 字节，
+- 文件：`shopify-theme/templates/collection.json`，7215 字节，JSON 可正常解析（2027-01-01 复核，旧截断记录作废）
   sha256 `4d4c8b3a7e94bf78a969128f54a20a31402b6e6e7cf79c1983c11ef93b34d2bf`（整改前原样保留，未动）。
 - 损坏点：前 4350 字节是合法 UTF-8 JSON 前缀，截断在
   `sections.main.blocks["product-card"].blocks` 刚打开处；其后 18 字节为乱码
@@ -30,7 +30,7 @@
 
 ## 2. lyf-fast-checkout：pointerdown 误触 + 全局 busy 锁
 
-文件：`shopify-theme/assets/lyf-fast-checkout.js`（v4 → v6，整体重写，视觉与数量框样式不变）。
+文件：`shopify-theme/assets/lyf-fast-checkout.js`（v4 → v7（现行），整体重写，视觉与数量框样式不变）。
 
 旧问题：
 - `pointerdown` 即加购：手指在按钮上起滑滚动/拖动就误触加购并跳购物车；
