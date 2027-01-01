@@ -122,6 +122,31 @@ function lyf_stock_write_all($group, $qty) {
  * the authoritative computation rereads siblings under the lock).
  * $force_min is used by reconcile to reset to the minimum and re-baseline.
  */
+function lyf_stock_compute_new($vals, $map, $last) {
+    // First sync / no baseline: adopt minimum, never invent stock.
+    if (($last === null || $last === '' || !is_numeric($last)) && !is_array($map)) {
+        return min($vals);
+    }
+    $base = is_numeric($last) ? (int)$last : min($vals);
+    $deltas = array();
+    foreach ($vals as $id => $v) {
+        if (is_array($map) && isset($map[$id]) && is_numeric($map[$id])) $b = (int)$map[$id];
+        elseif (is_array($map)) $b = $v; // unknown sibling: no inferred delta
+        else $b = $base; // legacy scalar baseline
+        $deltas[] = $v - $b;
+    }
+    // Common bulk restock: every sibling moved up by the SAME delta to
+    // the SAME value (10,10,10 -> 15,15,15) is one shared adjustment,
+    // not three independent +5s. Only positive moves collapse; equal
+    // negative moves may be concurrent sales and are summed
+    // (conservative undersell, never oversell).
+    $uniq_v = array_unique(array_values($vals));
+    $uniq_d = array_unique($deltas);
+    if (count($vals) > 1 && count($uniq_v) === 1 && count($uniq_d) === 1 && $deltas[0] > 0) {
+        return (int)$uniq_v[0];
+    }
+    return $base + array_sum($deltas);
+}
 function lyf_stock_sync_to($product_id, $qty, $force_min = false) {
     static $syncing = false;
     if ($syncing) return;
@@ -155,14 +180,7 @@ function lyf_stock_sync_to($product_id, $qty, $force_min = false) {
             // oversell; hourly force-min reconcile re-baselines.
             $map = get_option(lyf_stock_last_key($g) . '_map', null);
             $last = get_option(lyf_stock_last_key($g), null);
-            $base = ($last === null || $last === '' || !is_numeric($last))
-                ? min($vals) : (int)$last;
-            $new = $base;
-            foreach ($vals as $id => $v) {
-                $b = (is_array($map) && isset($map[$id]) && is_numeric($map[$id]))
-                    ? (int)$map[$id] : $base;
-                $new += ($v - $b);
-            }
+            $new = lyf_stock_compute_new($vals, $map, $last);
         }
         lyf_stock_write_all($g, (int)$new);
         // Baselines last, after writes: crash before this only undersells.
