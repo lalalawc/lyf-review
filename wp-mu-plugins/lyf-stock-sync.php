@@ -438,33 +438,127 @@ function lyf_stock_reserve_cart() {
 }
 
 function lyf_stock_bind_pending($token=null){
+    if (function_exists('wp_cache_delete')) wp_cache_delete('lyf_stock_bind_pending','options');
     $v=get_option('lyf_stock_bind_pending',array()); if(!is_array($v)) $v=array();
     $now=time(); foreach($v as $t=>$e){ if(!isset($e['until'])||$e['until']<$now) unset($v[$t]); }
     return $token===null ? $v : isset($v[$token]);
 }
+/**
+ * Registry lock (GPT 261f06e P1): lyf_stock_bind_pending is a global
+ * option; unlocked read-modify-write lets concurrent orders overwrite
+ * each other's compensation records. All registry mutations go through
+ * this add_option claim lock (stale takeover via conditional delete,
+ * same pattern as the per-group lock).
+ */
+function lyf_stock_registry_lock_acquire($wait_seconds=5){
+    global $wpdb;
+    $key='lyf_stock_bind_pending_lock';
+    $owner=bin2hex(random_bytes(8)).'|'.time();
+    $deadline=microtime(true)+max(0,(float)$wait_seconds);
+    while(true){
+        if(add_option($key,$owner,'','no')) return $owner;
+        if(function_exists('wp_cache_delete')) wp_cache_delete($key,'options');
+        $cur=(string)get_option($key,'');
+        $parts=explode('|',$cur); $ts=isset($parts[1])?(int)$parts[1]:0;
+        if($cur!=='' && (!$ts || time()-$ts>30) && isset($wpdb) && $wpdb){
+            $n=$wpdb->delete($wpdb->options,array('option_name'=>$key,'option_value'=>$cur));
+            if($n===1 && function_exists('wp_cache_delete')) wp_cache_delete($key,'options');
+            if($n===1) continue;
+        }
+        if(microtime(true)>=$deadline) return null;
+        usleep(50000);
+    }
+}
+function lyf_stock_registry_lock_release($owner){
+    global $wpdb;
+    if(!$owner || !isset($wpdb) || !$wpdb) return;
+    $n=$wpdb->delete($wpdb->options,array('option_name'=>'lyf_stock_bind_pending_lock','option_value'=>$owner));
+    if($n && function_exists('wp_cache_delete')) wp_cache_delete('lyf_stock_bind_pending_lock','options');
+}
+/** Locked registry mutation: $fn(array $v) returns new array. Verified by read-back. */
+function lyf_stock_registry_update($fn){
+    $owner=lyf_stock_registry_lock_acquire(5);
+    if($owner===null){ error_log('[lyf-stock] bind registry lock failed; mutation NOT applied'); return false; }
+    try{
+        $v=lyf_stock_bind_pending();
+        $v=call_user_func($fn,$v);
+        update_option('lyf_stock_bind_pending',$v,false);
+        $back=lyf_stock_bind_pending();
+        // Compare token sets (order-insensitive): read-back must match.
+        $a=array_keys($v); $b=array_keys($back); sort($a); sort($b);
+        if($a!==$b){ error_log('[lyf-stock] bind registry read-back mismatch'); return false; }
+        return true;
+    } finally { lyf_stock_registry_lock_release($owner); }
+}
 function lyf_stock_bind_compensate($order_id,$token){
     // Reliable compensation when bind retries fail: registry protects the
     // reservation from expiry sweep for 2h + scheduled retry binds it.
-    $v=lyf_stock_bind_pending(); $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200);
-    update_option('lyf_stock_bind_pending',$v,false);
-    if(function_exists('wp_cache_delete')) wp_cache_delete('lyf_stock_bind_pending','options');
-    $ok=lyf_stock_bind_pending($token);
+    $ok=lyf_stock_registry_update(function($v) use ($order_id,$token){
+        $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200); return $v;
+    });
     if(function_exists('wc_get_order')){ $o=wc_get_order($order_id); if($o){ $o->update_meta_data('_lyf_res_bind_pending',$token); $o->save(); } }
     if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token)))
         wp_schedule_single_event(time()+300,'lyf_stock_bind_retry',array((int)$order_id,$token));
     error_log(sprintf('[lyf-stock] bind compensated order=%d registry=%s retry scheduled',(int)$order_id,$ok?'ok':'FAILED'));
     return $ok;
 }
+/** Clear pending for a token (locked) + order meta. Only after verified bind/release. */
+function lyf_stock_bind_pending_clear($order_id,$token){
+    $ok=lyf_stock_registry_update(function($v) use ($token){ unset($v[$token]); return $v; });
+    if($ok && function_exists('wc_get_order')){ $o=wc_get_order($order_id);
+        if($o && $o->get_meta('_lyf_res_bind_pending')===$token){ $o->delete_meta_data('_lyf_res_bind_pending'); $o->save(); } }
+    return $ok;
+}
 add_action('lyf_stock_bind_retry',function($order_id,$token){
-    // Retry bind with the original token; on success clear registry+meta.
-    foreach(lyf_stock_groups() as $g){
-        $owner=lyf_stock_lock_acquire($g,5); if($owner===null) continue;
-        try{ $res=lyf_stock_res_load($g);
-            if(isset($res[$token])){ $res[$token]['order_id']=(int)$order_id; $res[$token]['expires']=time()+7200;
-                lyf_stock_res_save_verified($g,$res,$token,(int)$res[$token]['qty'],(int)$res[$token]['expires']); }
-        } finally { lyf_stock_lock_release($g,$owner); }
+    // Order-state gate (GPT 261f06e P1): cancelled/failed orders must
+    // RELEASE the reservation, not keep extending its protection.
+    $status=null;
+    if(function_exists('wc_get_order')){ $o=wc_get_order($order_id); if($o) $status=$o->get_status(); }
+    if(in_array($status,array('cancelled','failed','refunded'),true)){
+        lyf_stock_res_release_order($order_id);
+        lyf_stock_bind_pending_clear($order_id,$token);
+        error_log(sprintf('[lyf-stock] bind retry order=%d status=%s: released reservation, cleared pending',(int)$order_id,$status));
+        return;
     }
-    $v=lyf_stock_bind_pending(); unset($v[$token]); update_option('lyf_stock_bind_pending',$v,false);
+    // Bind every group that holds this token's reservation. Pending is
+    // cleared ONLY when every such group is bound AND read-back verified
+    // (order_id + expires). Any lock/write/verify failure retains
+    // pending (extended) and reschedules -- never cleared early.
+    $all_ok=true;
+    foreach(lyf_stock_groups() as $g){
+        $group_ok=false;
+        for($attempt=0;$attempt<3 && !$group_ok;$attempt++){
+            $owner=lyf_stock_lock_acquire($g,5);
+            if($owner===null){ usleep(200000); continue; }
+            try{
+                $res=lyf_stock_res_load($g);
+                if(!isset($res[$token])){ $group_ok=true; break; } // nothing held here
+                $qty=(int)$res[$token]['qty']; $expires=time()+7200;
+                $res[$token]['order_id']=(int)$order_id;
+                $res[$token]['expires']=$expires;
+                if(lyf_stock_res_save_verified($g,$res,$token,$qty,$expires)){
+                    $check=lyf_stock_res_load($g);
+                    $group_ok=isset($check[$token])
+                        && (int)$check[$token]['order_id']===(int)$order_id
+                        && (int)$check[$token]['expires']===$expires;
+                }
+            } finally { lyf_stock_lock_release($g,$owner); }
+            if(!$group_ok) usleep(200000);
+        }
+        if(!$group_ok){ $all_ok=false;
+            error_log(sprintf('[lyf-stock] bind retry group=%d order=%d FAILED; pending retained',(int)$g[0],(int)$order_id)); }
+    }
+    if($all_ok){
+        lyf_stock_bind_pending_clear($order_id,$token);
+        error_log(sprintf('[lyf-stock] bind retry order=%d all groups bound+verified; pending cleared',(int)$order_id));
+    } else {
+        // Retain + extend protection and retry again in 5 minutes.
+        lyf_stock_registry_update(function($v) use ($order_id,$token){
+            $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200); return $v;
+        });
+        if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token)))
+            wp_schedule_single_event(time()+300,'lyf_stock_bind_retry',array((int)$order_id,$token));
+    }
 },10,2);
 function lyf_stock_res_bind_order($order_id) {
     $token = lyf_stock_res_token();
@@ -490,7 +584,7 @@ function lyf_stock_res_bind_order($order_id) {
             if (!$bound) usleep(200000);
         }
         if (!$bound) {
-            error_log(sprintf('[lyf-stock] bind_order failed group=%s order=%d after retries; compensating', $g, (int)$order_id));
+            error_log(sprintf('[lyf-stock] bind_order failed group=%d order=%d after retries; compensating', (int)$g[0], (int)$order_id));
             lyf_stock_bind_compensate($order_id, $token); // registry+sweep protection+scheduled retry, never log-only
         }
     }
@@ -519,9 +613,14 @@ function lyf_stock_res_release_order($order_id) {
             if (!$released) usleep(200000);
         }
         if (!$released) {
-            error_log(sprintf('[lyf-stock] release_order failed group=%s order=%d after retries', $g, (int)$order_id));
+            error_log(sprintf('[lyf-stock] release_order failed group=%d order=%d after retries', (int)$g[0], (int)$order_id));
         }
     }
+    // Reservation released: compensation protection no longer needed.
+    lyf_stock_registry_update(function($v) use ($order_id){
+        foreach($v as $t=>$e){ if(isset($e['order_id']) && (int)$e['order_id']===(int)$order_id) unset($v[$t]); }
+        return $v;
+    });
 }
 add_action('woocommerce_checkout_process', function() {
     if (!lyf_stock_reserve_cart()) {

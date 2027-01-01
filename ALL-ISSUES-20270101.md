@@ -53,3 +53,12 @@
 国际卡已接通≠可全面开售。顺序：部署本轮→CI绿→两店 Express 三场景
 实测→真卡小额付款/退款→并发真机→小范围试营业人工盯单→合规闭环后
 正式开售。真实韩国订单仍 0。
+
+## 2027-01-01 晚 GPT 261f06e 复审销账
+- 🟢 261f06e 已部署首尔 VM 实测（DEPLOY OK、14 mu diff 一致、各页 200）
+- ✅ bind-retry 提前清 pending→全组绑定回读后才清、失败保留重排；
+  注册表加锁防并发覆盖；取消/失败订单释放不清延长（待部署实测）
+- ✅ Shopify 国家切换 saved=false、saved 与已存 attribute 逐项核对
+  （待主题发布访客实测）；❌ 顶部 Express 服务器端仍须扩展/关加速
+- ✅ bind-retry 三场景测试入 stock-sync-test.php（待 CI/VM 实跑）
+- ❌ CI 本次尝试入仓 .github/workflows/ci.yml 被 GitHub 404 拒（token 无 workflow 权限，实证）；仍模板，须网页粘贴启用

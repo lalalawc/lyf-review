@@ -36,15 +36,21 @@
     <p id="lyf-pccc-err" style="display:none;color:#c00;margin:6px 0 0;">PCCC를 P+숫자 12자리로 입력해 주세요.</p>
     <script>
     (function(){
-      var input=document.getElementById('lyf-cart-pccc'); if(!input) return; var country=document.getElementById('lyf-ship-country'), block=document.getElementById('lyf-pccc-block'); function isKR(){return !country||country.value==='KR';} function sync(){block.style.display=isKR()?'':'none';} if(country)country.addEventListener('change',sync); sync();
-      var err=document.getElementById('lyf-pccc-err'), saved=/^P[0-9]{12}$/.test(input.value.trim().toUpperCase());
+      var input=document.getElementById('lyf-cart-pccc'); if(!input) return; var country=document.getElementById('lyf-ship-country'), block=document.getElementById('lyf-pccc-block'); function isKR(){return !country||country.value==='KR';} function sync(){block.style.display=isKR()?'':'none';} sync();
+      var err=document.getElementById('lyf-pccc-err');
       function val(){ return input.value.trim().toUpperCase(); }
       function valid(){ return !isKR() || /^P[0-9]{12}$/.test(val()); }
+      // saved is true ONLY if the CURRENT country+PCCC already match the
+      // saved cart attributes (GPT 261f06e P1: switching country must
+      // invalidate saved, else checkout skips saving ship_country/PCCC).
+      var savedCountry={{ cart.attributes['ship_country'] | json }}, savedPccc={{ cart.attributes['PCCC'] | json }};
+      var saved = !!country && savedCountry===country.value && (!isKR() || (valid() && val()===String(savedPccc||'').toUpperCase()));
+      if(country)country.addEventListener('change',function(){ saved=false; err.style.display='none'; sync(); });
       input.addEventListener('input',function(){ saved=false; err.style.display='none'; });
       function save(cb){
         fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json'},
           body:JSON.stringify({attributes:{PCCC:isKR()?val():'',ship_country:country?country.value:'KR'}})})
-          .then(function(r){ saved=r.ok; cb(r.ok); }).catch(function(){ cb(false); });
+          .then(function(r){ saved=r.ok; if(r.ok){ savedCountry=country?country.value:'KR'; savedPccc=isKR()?val():''; } cb(r.ok); }).catch(function(){ saved=false; cb(false); });
       }
       document.addEventListener('click',function(e){
         var t=e.target.closest('[name="checkout"], .cart__checkout-button, .shopify-payment-button, .additional-checkout-buttons, [data-shopify="payment-button"]');

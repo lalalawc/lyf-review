@@ -1,8 +1,39 @@
 <?php
 // Standalone: php wp-scripts/stock-sync-test.php
 define('ABSPATH', '/tmp/');
-function add_action() {}
+$GLOBALS['lyf_hooks'] = array(); $GLOBALS['lyf_opts'] = array();
+$GLOBALS['lyf_order_status'] = 'pending'; $GLOBALS['lyf_scheduled'] = array();
+function add_action($hook, $cb = null) { if ($cb) $GLOBALS['lyf_hooks'][$hook] = $cb; }
 function add_filter() {}
+function get_option($k, $d = false) { return array_key_exists($k, $GLOBALS['lyf_opts']) ? $GLOBALS['lyf_opts'][$k] : $d; }
+function update_option($k, $v, $a = null) { $GLOBALS['lyf_opts'][$k] = $v; return true; }
+function add_option($k, $v, $d = '', $a = null) {
+    if (array_key_exists($k, $GLOBALS['lyf_opts'])) return false;
+    $GLOBALS['lyf_opts'][$k] = $v; return true;
+}
+function wp_cache_delete($k, $g = '') { return true; }
+function wp_next_scheduled($h, $args = array()) { return false; }
+function wp_schedule_single_event($t, $h, $args = array()) { $GLOBALS['lyf_scheduled'][] = $h; return true; }
+function wp_schedule_event($t, $r, $h) { return true; }
+class LyfTestOrder {
+    public function get_status() { return $GLOBALS['lyf_order_status']; }
+    public function get_meta($k) { return ''; }
+    public function update_meta_data($k, $v) {}
+    public function delete_meta_data($k) {}
+    public function save() {}
+}
+function wc_get_order($id) { return new LyfTestOrder(); }
+class LyfTestWpdb {
+    public $options = 'wp_options'; public $postmeta = 'wp_postmeta';
+    public function delete($table, $where) {
+        $k = $where['option_name'];
+        if (isset($GLOBALS['lyf_opts'][$k]) && $GLOBALS['lyf_opts'][$k] === $where['option_value']) {
+            unset($GLOBALS['lyf_opts'][$k]); return 1;
+        }
+        return 0;
+    }
+}
+$GLOBALS['wpdb'] = new LyfTestWpdb();
 require dirname(__DIR__) . '/wp-mu-plugins/lyf-stock-sync.php';
 $map10 = array(10=>10,31=>10,32=>10);
 $cases = array(
@@ -32,4 +63,39 @@ foreach ($cases as $c) {
     if (!$ok) $fail++;
     echo ($ok ? 'PASS' : 'FAIL') . " {$c[4]}: got $got want {$c[3]}\n";
 }
+// --- Bind-retry compensation tests (GPT 261f06e P1) ---
+$retry = $GLOBALS['lyf_hooks']['lyf_stock_bind_retry'];
+function lyf_check($name, $cond) {
+    global $fail; if (!$cond) $fail++;
+    echo ($cond ? 'PASS' : 'FAIL') . " $name\n";
+}
+// 1) Success: reservation bound+verified, pending cleared.
+$GLOBALS['lyf_opts'] = array(
+    'lyf_stock_res_10' => array('tok1' => array('qty' => 1, 'expires' => time() + 60, 'order_id' => 0)),
+    'lyf_stock_bind_pending' => array('tok1' => array('order_id' => 501, 'until' => time() + 3600)),
+);
+$GLOBALS['lyf_order_status'] = 'pending';
+call_user_func($retry, 501, 'tok1');
+lyf_check('bind retry success binds order', (int)$GLOBALS['lyf_opts']['lyf_stock_res_10']['tok1']['order_id'] === 501);
+lyf_check('bind retry success clears pending', !isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['tok1']));
+// 2) Cancelled order: reservation released, pending cleared, not extended.
+$GLOBALS['lyf_opts'] = array(
+    'lyf_stock_res_10' => array('tok2' => array('qty' => 1, 'expires' => time() + 3600, 'order_id' => 502)),
+    'lyf_stock_bind_pending' => array('tok2' => array('order_id' => 502, 'until' => time() + 3600)),
+);
+$GLOBALS['lyf_order_status'] = 'cancelled';
+call_user_func($retry, 502, 'tok2');
+lyf_check('bind retry cancelled releases reservation', !isset($GLOBALS['lyf_opts']['lyf_stock_res_10']['tok2']));
+lyf_check('bind retry cancelled clears pending', !isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['tok2']));
+// 3) Lock failure: pending RETAINED (never cleared early) + rescheduled.
+$GLOBALS['lyf_opts'] = array(
+    'lyf_stock_lock_10' => 'otherowner|' . time(),
+    'lyf_stock_res_10' => array('tok3' => array('qty' => 1, 'expires' => time() + 60, 'order_id' => 0)),
+    'lyf_stock_bind_pending' => array('tok3' => array('order_id' => 503, 'until' => time() + 3600)),
+);
+$GLOBALS['lyf_order_status'] = 'pending'; $GLOBALS['lyf_scheduled'] = array();
+call_user_func($retry, 503, 'tok3');
+lyf_check('bind retry lock-fail retains pending', isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['tok3']));
+lyf_check('bind retry lock-fail reschedules', in_array('lyf_stock_bind_retry', $GLOBALS['lyf_scheduled'], true));
+lyf_check('bind retry lock-fail does not bind', (int)$GLOBALS['lyf_opts']['lyf_stock_res_10']['tok3']['order_id'] === 0);
 exit($fail ? 1 : 0);
