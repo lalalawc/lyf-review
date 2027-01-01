@@ -23,21 +23,64 @@ function lyf_pp_rate(){
                 $krw = isset($body['rates']['KRW']) ? (float) $body['rates']['KRW'] : 0.0;
                 if ($krw >= 900 && $krw <= 2200) {
                     $rate = round($krw * 0.98, 2);
-                    set_transient('lyf_pp_rate_krw_v2', $rate, 12 * HOUR_IN_SECONDS);
-                    return $memo=$rate;
+                    // Deviation guard (GPT bd41a5b P2-5): a >10% jump vs
+                    // last good rate is treated as bad data, not charged.
+                    $meta = function_exists('get_option') ? get_option('lyf_pp_rate_meta', null) : null;
+                    if (is_array($meta) && isset($meta['rate']) && (float)$meta['rate'] > 0
+                        && abs($rate - (float)$meta['rate']) / (float)$meta['rate'] > 0.10) {
+                        error_log(sprintf('[lyf-pp] FX deviation rejected fetched=%s last=%s', $rate, $meta['rate']));
+                    } else {
+                        set_transient('lyf_pp_rate_krw_v2', $rate, 12 * HOUR_IN_SECONDS);
+                        if (function_exists('update_option')) update_option('lyf_pp_rate_meta', array(
+                            'rate' => $rate, 'source' => 'frankfurter',
+                            'updated' => time()), false);
+                        return $memo=$rate;
+                    }
                 }
             }
         }
     }
-    if(function_exists('set_transient')) set_transient('lyf_pp_rate_krw_v2',1450.0,300);
+    // Fetch failed: last GOOD rate (with source/time meta) beats a
+    // blind 1450. 1450 remains display-only fallback; charging paths
+    // use lyf_pp_rate_or_fail() which pauses when no fresh good rate.
+    $meta = function_exists('get_option') ? get_option('lyf_pp_rate_meta', null) : null;
+    if (is_array($meta) && isset($meta['rate'])
+        && (float)$meta['rate'] >= 900 && (float)$meta['rate'] <= 2200) {
+        return $memo=(float)$meta['rate'];
+    }
     return $memo=1450.0;
 } // KRW per 1 USD, auto-updated (GPT full-repo P2)
+function lyf_pp_rate_or_fail(){
+    // Charging path (GPT bd41a5b P2-5): never charge on a blind 1450
+    // or a stale rate. Manual override or a frankfurter rate updated
+    // within 24h only; otherwise throw so PPCP create/patch pauses
+    // instead of silently mis-charging. Display paths keep lyf_pp_rate().
+    $override = (float) apply_filters('lyf_paypal_krw_usd_rate', 1450.0);
+    if ($override >= 900 && $override <= 2200 && $override !== 1450.0) return $override;
+    $rate = lyf_pp_rate(); // triggers fetch/cache when possible
+    $meta = function_exists('get_option') ? get_option('lyf_pp_rate_meta', null) : null;
+    if (is_array($meta) && isset($meta['rate'], $meta['updated'])
+        && (float)$meta['rate'] === (float)$rate
+        && time() - (int)$meta['updated'] <= 86400) return $rate;
+    // Fresh transient without meta (pre-meta deploy): accept once and
+    // stamp meta so the 24h clock starts now, not never.
+    if (function_exists('get_transient')) {
+        $cached = (float) get_transient('lyf_pp_rate_krw_v2');
+        if ($cached >= 900 && $cached <= 2200 && $cached === (float)$rate && $cached !== 1450.0) {
+            if (function_exists('update_option')) update_option('lyf_pp_rate_meta', array('rate' => $cached,
+                'source' => 'cache-adopted', 'updated' => time()), false);
+            return $rate;
+        }
+    }
+    error_log('[lyf-pp] FX rate stale/unavailable; pausing PayPal KRW->USD checkout');
+    throw new Exception('PayPal checkout is temporarily unavailable. Please try again later.');
+}
 function lyf_pp_convert_amount($krw){
     $krw = (float) $krw;
     if ($krw == 0.0) return '0.00'; // zero stays zero: free shipping,
     // zero discount, zero-price items and fully-discounted orders must
     // not become USD 0.01 charges (2027-01-01).
-    $usd = $krw / lyf_pp_rate();
+    $usd = $krw / lyf_pp_rate_or_fail();
     $rounded = round($usd, 2);
     if ($rounded == 0.0) {
         // Positive-but-tiny amounts keep PayPal's 0.01 minimum; negative
@@ -309,7 +352,18 @@ add_action('http_api_debug',function($response,$context,$class,$args,$url){
     if(strpos($url,'api-m.paypal.com/v2/checkout/orders')===false
        && strpos($url,'api-m.sandbox.paypal.com/v2/checkout/orders')===false) return;
     if(!function_exists('wp_remote_retrieve_body')) return;
-    $cap=lyf_pp_parse_capture_response(wp_remote_retrieve_body($response));
+    $raw_body=wp_remote_retrieve_body($response);
+    // P1 (GPT bd41a5b): PayPal create-order response carries the
+    // PayPal order id in THIS request, where the guard just reserved
+    // a per-attempt reservation. Record id -> attempt exactly, so
+    // later WC order creation binds that attempt, never "oldest".
+    $decoded=is_string($raw_body)?json_decode($raw_body,true):null;
+    if(is_array($decoded) && !empty($decoded['id'])
+       && in_array(($decoded['status']??''),array('CREATED','APPROVED','PAYER_ACTION_REQUIRED'),true)
+       && function_exists('lyf_stock_res_note_paypal_order')){
+        lyf_stock_res_note_paypal_order((string)$decoded['id']);
+    }
+    $cap=lyf_pp_parse_capture_response($raw_body);
     if(!$cap || !function_exists('wc_get_order')) return;
     $order=null;
     if($cap['custom_id']!=='' && is_numeric($cap['custom_id'])) $order=wc_get_order((int)$cap['custom_id']);
@@ -351,12 +405,44 @@ add_action('woocommerce_review_order_before_payment', function(){
  * 4) Order-creation backstop: PPCP KR order without encrypted
  *    PCCC meta takes it from session or is rejected.
  * ============================================================ */
-function lyf_pp_valid_pccc($v){
+function lyf_pp_passport_patterns(){
+    // Known passport formats by issuing country (GPT bd41a5b P2-4).
+    // FORMAT ONLY: never customs identity verification. Countries not
+    // listed fall back to the generic 6-20 alnum+digit+letter rule.
+    return array(
+        'KR' => '/^[A-Z][0-9]{8}$/',          // M12345678 style
+        'US' => '/^([0-9]{9}|[A-Z][0-9]{8})$/',
+        'JP' => '/^[A-Z]{2}[0-9]{7}$/',
+        'CN' => '/^[A-Z][0-9]{8}$/',          // E/G + 8 digits
+        'GB' => '/^[0-9]{9}$/',
+        'DE' => '/^[A-Z0-9]{9}$/',
+        'FR' => '/^[0-9]{2}[A-Z]{2}[0-9]{5}$/',
+        'AU' => '/^[A-Z][0-9]{7}$/',
+        'CA' => '/^[A-Z]{2}[0-9]{6}$/',
+        'VN' => '/^[A-Z][0-9]{7,8}$/',
+        'TH' => '/^[A-Z]{1,2}[0-9]{6,7}$/',
+        'PH' => '/^[A-Z][0-9]{7}[A-Z]?$/',
+        'ID' => '/^[A-Z][0-9]{7}$/',
+        'IN' => '/^[A-Z][0-9]{7}$/',
+        'RU' => '/^[0-9]{9}$/',
+        'UA' => '/^[A-Z]{2}[0-9]{6}$/',
+    );
+}
+function lyf_pp_valid_pccc($v, $country = ''){
     // PCCC (P+12 digits) or passport number for foreign recipients
     // without a PCCC (GPT 3dbd1f7 P1-2, two-store sync with Shopify).
     $v = strtoupper(trim((string)$v));
     if (preg_match('/^P[0-9]{12}$/', $v) === 1) return $v;
-    if (preg_match('/^[A-Z0-9]{6,20}$/', $v) === 1 && preg_match('/[0-9]/', $v)) return $v;
+    $country = strtoupper(trim((string)$country));
+    $patterns = lyf_pp_passport_patterns();
+    if ($country !== '' && isset($patterns[$country])) {
+        return preg_match($patterns[$country], $v) === 1 ? $v : '';
+    }
+    // Generic fallback tightened: must contain BOTH a letter and a
+    // digit (pure-digit strings are not passports in most issuers and
+    // were the loosest false-accepts), 6-20 chars.
+    if (preg_match('/^[A-Z0-9]{6,20}$/', $v) === 1
+        && preg_match('/[0-9]/', $v) && preg_match('/[A-Z]/', $v)) return $v;
     return '';
 }
 function lyf_pp_session_pccc(){
@@ -402,47 +488,40 @@ function lyf_pp_body_country($data){
     // Never the payer/billing country_code -- a US payer shipping to KR
     // must still hit the PCCC guard (GPT 22c0f21 P1).
     // Returns a 2-letter code, '' when the body states no shipping
-    // country at all, or 'UNKNOWN' when shipping is stated but the
-    // country cannot be parsed (GPT aa86352 P1-1: a PATCH op replacing
-    // .../shipping/address/country_code carries value "KR" as a STRING;
-    // the old array-only parse returned '' and fell back to the WC
-    // customer country, letting a KR shipment skip the PCCC check).
+    // country at all, or 'UNKNOWN' when shipping is stated but no
+    // explicit country can be parsed anywhere in the body.
+    // Multi-op PATCH (GPT bd41a5b P2-1): scan ALL ops; an explicit
+    // country_code anywhere wins (last one, PATCH sequential
+    // semantics) over earlier address_line/postal ops. Only when no
+    // op carries an explicit country does stated-shipping degrade
+    // to UNKNOWN -- never silently non-KR (GPT aa86352 P1-1).
     if (!is_array($data)) return '';
-    $saw_shipping = false;
+    $saw_shipping = false; $explicit = null;
     foreach ($data as $op) {
         if (!is_array($op) || !isset($op['path']) || !is_string($op['path'])
             || strpos($op['path'], 'shipping') === false) continue;
         $saw_shipping = true;
         $v = isset($op['value']) ? $op['value'] : null;
-        if (is_string($v)) {
-            // Scalar PATCH: only a path ending in /country_code carries
-            // the country itself; any other scalar shipping value is
-            // unparseable here -> UNKNOWN, never silently non-KR.
-            if (preg_match('#/country_code$#', $op['path']) === 1) {
-                return lyf_pp_norm_country($v);
-            }
-            return 'UNKNOWN';
-        }
-        if (is_array($v)) {
+        if (is_string($v) && preg_match('#/country_code$#', $op['path']) === 1) {
+            $explicit = lyf_pp_norm_country($v);
+        } elseif (is_array($v)) {
             $c = $v['address']['country_code'] ?? ($v['country_code'] ?? null);
-            if ($c !== null) return lyf_pp_norm_country($c);
-            // Shipping object without a country: stated but unknown.
-            return 'UNKNOWN';
+            if ($c !== null) $explicit = lyf_pp_norm_country($c);
         }
-        return 'UNKNOWN';
     }
+    if ($explicit !== null) return $explicit;
     if ($saw_shipping) return 'UNKNOWN';
     $units = isset($data['purchase_units']) && is_array($data['purchase_units'])
         ? $data['purchase_units'] : array($data);
     foreach ($units as $u) {
         if (!is_array($u) || !isset($u['shipping'])) continue;
         $saw_shipping = true;
-        if (!is_array($u['shipping'])) return 'UNKNOWN';
+        if (!is_array($u['shipping'])) continue;
         $c = $u['shipping']['address']['country_code']
             ?? ($u['shipping']['country_code'] ?? null);
-        if ($c !== null) return lyf_pp_norm_country($c);
-        return 'UNKNOWN'; // shipping stated, country missing
+        if ($c !== null) $explicit = lyf_pp_norm_country($c);
     }
+    if ($explicit !== null) return $explicit;
     return $saw_shipping ? 'UNKNOWN' : '';
 }
 function lyf_pp_is_kr_context($data = null){
@@ -535,7 +614,7 @@ add_action('wp_footer', function(){
         var v=$('#billing_pccc').val()||$('#lyf_cart_pccc').val()||'';
         return v.toString().trim().toUpperCase();
       }
-      function valid(v){ return /^P[0-9]{12}$/.test(v) || (/^[A-Z0-9]{6,20}$/.test(v) && /[0-9]/.test(v)); }
+      function valid(v){ return /^P[0-9]{12}$/.test(v) || (/^[A-Z0-9]{6,20}$/.test(v) && /[0-9]/.test(v) && /[A-Z]/.test(v)); }
       if ($('#lyf_cart_pccc').length===0 && $('#billing_pccc').length===0) {
         $('.ppc-button-wrapper, #ppc-button-ppcp-gateway, .wc-block-components-express-payment')
           .first().before('<p class="lyf-cart-pccc"><label>개인통관고유부호 (PCCC) / 여권번호 *<br>'+

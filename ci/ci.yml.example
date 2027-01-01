@@ -65,6 +65,14 @@ jobs:
           grep -q 'lyf_stock_res_find_reusable' wp-mu-plugins/lyf-stock-sync.php
           grep -q "lyf_stock_reserve_cart('claim')" wp-mu-plugins/lyf-stock-sync.php
           grep -q 'lyf_stock_res_rollback_entry' wp-mu-plugins/lyf-stock-sync.php
+          # GPT bd41a5b P1/P2: exact PayPal-order attempt association,
+          # lock renew, FX stale pause, deploy maintenance window
+          grep -q 'lyf_stock_res_note_paypal_order' wp-mu-plugins/lyf-stock-sync.php
+          grep -q 'lyf_stock_order_fingerprint' wp-mu-plugins/lyf-stock-sync.php
+          grep -q 'lyf_stock_lock_renew' wp-mu-plugins/lyf-stock-sync.php
+          grep -q 'lyf_pp_rate_or_fail' wp-mu-plugins/lyf-paypal-usd.php
+          grep -q 'lyf_pp_passport_patterns' wp-mu-plugins/lyf-paypal-usd.php
+          grep -q '.maintenance' deploy-20270101/deploy.sh
           # NOTE: real Function build needs Shopify CLI + app auth:
           #   shopify app build / deploy -- cannot run in generic CI
           #   without store credentials; logic test above is not a build.

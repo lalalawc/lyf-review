@@ -29,13 +29,36 @@ if (!defined('ABSPATH')) exit;
 
 function lyf_stock_groups() {
     // By product line: [KO, JA, EN]. KO is canonical for the initial sync.
-    return array(
+    // Configurable (GPT bd41a5b P2-6): option 'lyf_stock_groups_config'
+    // (array of int arrays, e.g. set via WP-CLI when products are
+    // rebuilt/replaced) or the lyf_stock_groups filter overrides the
+    // built-in defaults. Invalid shapes are ignored, never trusted.
+    static $memo = null; if ($memo !== null) return $memo;
+    $default = array(
         array(10, 31, 32), // Cream Cloud
         array(11, 33, 34), // Mist Blue
         array(12, 35, 36), // Honey Bubble
         array(13, 37, 38), // Soft Touch Mini Set
         array(14, 39, 40), // Yellow Flower Ritual Set
     );
+    $cfg = function_exists('get_option') ? get_option('lyf_stock_groups_config', null) : null;
+    if (function_exists('apply_filters')) $cfg = apply_filters('lyf_stock_groups', $cfg);
+    if (is_array($cfg) && $cfg) {
+        $clean = array(); $seen = array(); $valid = true;
+        foreach ($cfg as $g) {
+            if (!is_array($g) || count($g) < 2) { $valid = false; break; }
+            $row = array();
+            foreach ($g as $id) {
+                $id = (int)$id;
+                if ($id <= 0 || isset($seen[$id])) { $valid = false; break 2; }
+                $seen[$id] = true; $row[] = $id;
+            }
+            $clean[] = $row;
+        }
+        if ($valid && $clean) return $memo = $clean;
+        error_log('[lyf-stock] lyf_stock_groups_config invalid; using built-in defaults');
+    }
+    return $memo = $default;
 }
 function lyf_stock_group_for($product_id) {
     foreach (lyf_stock_groups() as $g) if (in_array((int)$product_id, $g, true)) return $g;
@@ -81,6 +104,32 @@ function lyf_stock_lock_acquire($group, $wait_seconds = 3) {
         if (microtime(true) >= $deadline) return null;
         usleep(50000);
     }
+}
+/**
+ * Renew a held lock (GPT bd41a5b P2-3): conditional update of the
+ * exact owner value refreshes its timestamp so a slow-but-alive
+ * holder is never stale-taken-over at 30s. Returns false if the
+ * lock is no longer ours (fencing: caller must stop writing).
+ */
+function lyf_stock_lock_renew($group, $owner) {
+    global $wpdb;
+    if (!$owner || !isset($wpdb) || !$wpdb || !method_exists($wpdb, 'update')) return false;
+    $parts = explode('|', (string)$owner);
+    $new = $parts[0] . '|' . time();
+    if ($new === $owner) {
+        // Same second: still ours ONLY if the stored value is ours.
+        if (function_exists('wp_cache_delete')) wp_cache_delete(lyf_stock_lock_key($group), 'options');
+        return (string)get_option(lyf_stock_lock_key($group), '') === (string)$owner
+            ? $owner : false;
+    }
+    $n = $wpdb->update($wpdb->options,
+        array('option_value' => $new),
+        array('option_name' => lyf_stock_lock_key($group), 'option_value' => $owner));
+    if ($n === 1 || $n === true) {
+        if (function_exists('wp_cache_delete')) wp_cache_delete(lyf_stock_lock_key($group), 'options');
+        return $new;
+    }
+    return false;
 }
 function lyf_stock_lock_release($group, $owner) {
     global $wpdb;
@@ -281,6 +330,19 @@ function lyf_stock_sync_to($product_id, $qty, $force_min = false) {
                 wp_schedule_single_event(time() + 60, 'lyf_stock_reconcile');
             }
         }
+        // Renew before the baseline write (P2-3): if the lock was
+        // stale-taken-over during a slow write_all, do not advance
+        // baselines under someone else's lock.
+        $renewed = lyf_stock_lock_renew($g, $owner);
+        if ($renewed === false) {
+            error_log(sprintf('[lyf-stock] lock lost before baseline write group=%d; baseline NOT advanced, reconcile queued', (int)$g[0]));
+            if (function_exists('wp_schedule_single_event')
+                && !wp_next_scheduled('lyf_stock_reconcile')) {
+                wp_schedule_single_event(time() + 60, 'lyf_stock_reconcile');
+            }
+            return;
+        }
+        $owner = $renewed;
         // Baselines last, after verified writes: crash before this only
         // undersells. Verify the baseline write itself by read-back; a
         // torn last/map pair is already handled by compute_new (min).
@@ -407,6 +469,18 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function(
  */
 function lyf_stock_ensure_managed() {
     $fixed = array(); $problems = array();
+    // Mapping sanity (GPT bd41a5b P2-6): duplicate SKUs across the
+    // shared-stock map mean a rebuilt/copied product silently joined
+    // the wrong group. Report, never auto-fix identity.
+    $sku_seen = array();
+    foreach (lyf_stock_groups() as $g) foreach ($g as $id) {
+        $sku = (string)get_post_meta((int)$id, '_sku', true);
+        if ($sku === '') continue;
+        if (isset($sku_seen[$sku]) && $sku_seen[$sku] !== (int)$id) {
+            $problems[] = 'duplicate SKU ' . $sku . ' on products '
+                . $sku_seen[$sku] . ' and ' . (int)$id;
+        } else $sku_seen[$sku] = (int)$id;
+    }
     foreach (lyf_stock_groups() as $g) {
         $valid = array();
         foreach ($g as $id) {
@@ -817,11 +891,16 @@ function lyf_stock_reserve_cart($mode = 'new') {
                 'claim_id' => $mode === 'claim' ? $claim_id
                     : (isset($prev['claim_id']) ? (string)$prev['claim_id'] : ''),
             );
+            // Current group joins rollback BEFORE verification (GPT
+            // bd41a5b P2-2): if the write landed but read-back failed,
+            // the entry must be rolled back too, not linger 15 min.
+            // Version CAS in rollback makes this safe when the write
+            // never landed (entry still at prev version / absent).
+            $done[] = array('g' => $g, 'prev' => $prev, 'version' => $version);
             if (!lyf_stock_res_save_verified($g, $res, $key, $qty, $now + 900, 0)) {
                 lyf_stock_lock_release($g, $owner); $owner = null;
                 $rollback(); return false; // write failed: fail closed
             }
-            $done[] = array('g' => $g, 'prev' => $prev, 'version' => $version);
         } finally { if ($owner) lyf_stock_lock_release($g, $owner); }
     }
     $GLOBALS['lyf_res_attempt_key'] = $key;
@@ -1042,7 +1121,97 @@ add_action('lyf_stock_bind_retry',function($order_id,$token){
         error_log(sprintf('[lyf-stock] bind retry order=%d bind/clear not fully verified; pending retained and retry scheduled',(int)$order_id));
     }
 },10,2);
-function lyf_stock_res_bind_order($order_id) {
+/**
+ * Exact PayPal-order <-> reservation-attempt association (GPT
+ * bd41a5b P1-1). At PPCP create, the guard reserves a per-attempt
+ * entry and the create RESPONSE (same request) carries the PayPal
+ * order id; lyf-paypal-usd records id -> attempt here. WC order
+ * creation later binds THAT attempt. Fingerprint matching against
+ * the WC order's actual items is the second line: an attempt whose
+ * quantities differ from the order is never bound to it.
+ */
+function lyf_stock_res_current_attempt() {
+    return !empty($GLOBALS['lyf_res_attempt_key'])
+        ? $GLOBALS['lyf_res_attempt_key'] : null;
+}
+function lyf_stock_pp_attempts_update($fn) {
+    $owner = lyf_stock_registry_lock_acquire(5);
+    if ($owner === null) { error_log('[lyf-stock] pp-attempt registry lock failed'); return false; }
+    try {
+        if (function_exists('wp_cache_delete')) wp_cache_delete('lyf_stock_pp_attempts', 'options');
+        $v = get_option('lyf_stock_pp_attempts', array());
+        if (!is_array($v)) $v = array();
+        $now = time();
+        foreach ($v as $k => $e) if (!isset($e['expires']) || $e['expires'] < $now) unset($v[$k]);
+        $v = call_user_func($fn, $v);
+        update_option('lyf_stock_pp_attempts', $v, false);
+        if (function_exists('wp_cache_delete')) wp_cache_delete('lyf_stock_pp_attempts', 'options');
+        $back = get_option('lyf_stock_pp_attempts', array());
+        $a = $v; $b = is_array($back) ? $back : array(); ksort($a); ksort($b);
+        return $a === $b;
+    } finally { lyf_stock_registry_lock_release($owner); }
+}
+function lyf_stock_res_note_paypal_order($paypal_order_id) {
+    $key = lyf_stock_res_current_attempt();
+    if (!$key || !$paypal_order_id) return false;
+    return lyf_stock_pp_attempts_update(function($v) use ($paypal_order_id, $key) {
+        $v[(string)$paypal_order_id] = array(
+            'key' => $key,
+            'token' => lyf_stock_res_token(),
+            'fingerprint' => isset($GLOBALS['lyf_res_attempt_fingerprint'])
+                ? $GLOBALS['lyf_res_attempt_fingerprint'] : '',
+            'expires' => time() + 7200);
+        return $v;
+    });
+}
+function lyf_stock_res_attempt_for_paypal($paypal_order_id) {
+    if (!$paypal_order_id) return null;
+    if (function_exists('wp_cache_delete')) wp_cache_delete('lyf_stock_pp_attempts', 'options');
+    $v = get_option('lyf_stock_pp_attempts', array());
+    if (!is_array($v) || !isset($v[(string)$paypal_order_id])) return null;
+    $e = $v[(string)$paypal_order_id];
+    if (!isset($e['expires']) || $e['expires'] < time()) return null;
+    return isset($e['key']) ? $e['key'] : null;
+}
+function lyf_stock_res_forget_paypal($paypal_order_id) {
+    if (!$paypal_order_id) return;
+    lyf_stock_pp_attempts_update(function($v) use ($paypal_order_id) {
+        unset($v[(string)$paypal_order_id]); return $v;
+    });
+}
+/** Group-quantity fingerprint of a WC order's items, or null if the
+ * order has no grouped items / items unavailable. */
+function lyf_stock_order_fingerprint($order_id) {
+    if (!function_exists('wc_get_order')) return null;
+    $order = wc_get_order($order_id);
+    if (!$order || !method_exists($order, 'get_items')) return null;
+    $sums = array();
+    foreach ((array)$order->get_items() as $item) {
+        $pid = is_object($item) && method_exists($item, 'get_product_id')
+            ? (int)$item->get_product_id() : (int)($item['product_id'] ?? 0);
+        $vid = is_object($item) && method_exists($item, 'get_variation_id')
+            ? (int)$item->get_variation_id() : (int)($item['variation_id'] ?? 0);
+        $qty = is_object($item) && method_exists($item, 'get_quantity')
+            ? (int)$item->get_quantity() : (int)($item['quantity'] ?? 0);
+        $eff = ($vid && lyf_stock_group_for($vid)) ? $vid : $pid;
+        $g = $eff ? lyf_stock_group_for($eff) : null;
+        if (!$g || $qty <= 0) continue;
+        $sums[$g[0]] = (isset($sums[$g[0]]) ? $sums[$g[0]] : 0) + $qty;
+    }
+    return $sums ? lyf_stock_res_fingerprint($sums) : null;
+}
+function lyf_stock_order_paypal_id($order_id) {
+    if (!function_exists('wc_get_order')) return '';
+    $order = wc_get_order($order_id);
+    if (!$order || !method_exists($order, 'get_meta')) return '';
+    foreach (array('_ppcp_paypal_order_id', '_paypal_order_id',
+                   '_ppcp_order_id', 'ppcp_paypal_order_id') as $k) {
+        $v = (string)$order->get_meta($k);
+        if ($v !== '') return $v;
+    }
+    return '';
+}
+function lyf_stock_res_bind_order($order_id, $paypal_order_id = null) {
     // Bind THIS checkout attempt's reservation (GPT aa86352 P1-2):
     // the attempt key reserved in this request, or -- when order
     // creation is a later request (Express approval) -- the oldest
@@ -1051,21 +1220,91 @@ function lyf_stock_res_bind_order($order_id) {
     // order is never overwritten; that order keeps its reservation
     // and this one goes to compensation + manual-review logging.
     $token = lyf_stock_res_token();
-    $key = !empty($GLOBALS['lyf_res_attempt_key'])
-        ? $GLOBALS['lyf_res_attempt_key'] : null;
+    if ($paypal_order_id === null) $paypal_order_id = lyf_stock_order_paypal_id($order_id);
+    $order_fp = lyf_stock_order_fingerprint($order_id);
+    // 1) Exact: PayPal order id recorded at create time.
+    // 2) This request's attempt (classic checkout).
+    // 3) Fingerprint match vs the order's actual items (reverse
+    //    authorisation order: tab B qty2 finishing before tab A
+    //    qty1 binds the qty2 attempt, never the oldest).
+    // No match among differing candidates: bind NOTHING, extend all
+    // candidates as protection and log for manual review -- guessing
+    // by creation time was the P1.
+    $key = lyf_stock_res_attempt_for_paypal($paypal_order_id);
+    if ($key === null && !empty($GLOBALS['lyf_res_attempt_key'])) {
+        $key = $GLOBALS['lyf_res_attempt_key'];
+    }
     if ($key === null) {
-        $best = null; $best_created = null;
+        $candidates = array(); // key => fingerprint
         foreach (lyf_stock_groups() as $g) {
             foreach (lyf_stock_res_load($g) as $k => $e) {
                 if (lyf_stock_res_owner($k, $e) !== (string)$token) continue;
                 if (!empty($e['order_id'])) continue;
-                $created = isset($e['created']) ? (int)$e['created'] : 0;
-                if ($best === null || $created < $best_created) {
-                    $best = $k; $best_created = $created;
+                if (!isset($candidates[$k])) {
+                    $candidates[$k] = isset($e['fingerprint']) ? $e['fingerprint'] : '';
                 }
             }
         }
-        $key = $best !== null ? $best : $token; // legacy token-keyed entry
+        if (count($candidates) === 1) {
+            $key = array_key_first($candidates);
+        } elseif ($candidates) {
+            $matches = array();
+            foreach ($candidates as $k => $fp) {
+                if ($order_fp !== null && $fp === $order_fp) $matches[] = $k;
+            }
+            if ($matches) {
+                // Identical quantities: any match protects equally.
+                $key = $matches[0];
+            } else {
+                error_log(sprintf('[lyf-stock] bind_order order=%d: %d unbound attempts, none matches order fingerprint; extending all as protection, NOT guessing',
+                    (int)$order_id, count($candidates)));
+                foreach (lyf_stock_groups() as $g) {
+                    $owner = lyf_stock_lock_acquire($g, 5);
+                    if ($owner === null) continue;
+                    try {
+                        $res = lyf_stock_res_load($g); $changed = false;
+                        foreach (array_keys($candidates) as $ck) {
+                            if (isset($res[$ck]) && empty($res[$ck]['order_id'])) {
+                                $res[$ck]['expires'] = time() + 7200; $changed = true;
+                            }
+                        }
+                        if ($changed) update_option(lyf_stock_res_key($g), $res, false);
+                    } finally { lyf_stock_lock_release($g, $owner); }
+                }
+                $GLOBALS['lyf_res_attempt_bound'] = true;
+                lyf_stock_res_token_rotate();
+                return;
+            }
+        } else {
+            $key = $token; // legacy token-keyed entry
+        }
+    }
+    // Exact/this-request key must still match the order's quantities
+    // when both fingerprints are known; a mismatch means the cart
+    // changed after create -- protect, do not mis-bind.
+    if ($order_fp !== null && $key !== $token) {
+        foreach (lyf_stock_groups() as $g) {
+            $res = lyf_stock_res_load($g);
+            if (isset($res[$key]) && isset($res[$key]['fingerprint'])
+                && $res[$key]['fingerprint'] !== '' && $res[$key]['fingerprint'] !== $order_fp) {
+                error_log(sprintf('[lyf-stock] bind_order order=%d attempt fingerprint mismatch; extending attempt as protection, NOT binding',
+                    (int)$order_id));
+                $owner = lyf_stock_lock_acquire($g, 5);
+                if ($owner !== null) {
+                    try {
+                        $res = lyf_stock_res_load($g);
+                        if (isset($res[$key]) && empty($res[$key]['order_id'])) {
+                            $res[$key]['expires'] = time() + 7200;
+                            update_option(lyf_stock_res_key($g), $res, false);
+                        }
+                    } finally { lyf_stock_lock_release($g, $owner); }
+                }
+                $GLOBALS['lyf_res_attempt_bound'] = true;
+                lyf_stock_res_token_rotate();
+                return;
+            }
+            if (isset($res[$key])) break;
+        }
     }
     foreach (lyf_stock_groups() as $g) {
         $bound = false;
@@ -1109,6 +1348,7 @@ function lyf_stock_res_bind_order($order_id) {
     $GLOBALS['lyf_res_attempt_fingerprint'] = null;
     $GLOBALS['lyf_res_attempt_created'] = false;
     $GLOBALS['lyf_res_claim_id'] = null;
+    if ($paypal_order_id) lyf_stock_res_forget_paypal($paypal_order_id);
     // Isolate this order's reservation from the session's next checkout.
     lyf_stock_res_token_rotate();
 }

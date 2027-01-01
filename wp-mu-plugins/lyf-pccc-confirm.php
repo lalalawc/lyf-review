@@ -24,7 +24,7 @@ $sc = ($ship_diff && !empty($_POST['shipping_country']))
 }
 if ($sc !== 'KR') return;
 $p = isset($_POST['billing_pccc']) ? strtoupper(trim(sanitize_text_field(wp_unslash($_POST['billing_pccc'])))) : '';
-if (!preg_match('/^P[0-9]{12}$/', $p) && !(preg_match('/^[A-Z0-9]{6,20}$/', $p) && preg_match('/[0-9]/', $p))) wc_add_notice("PCCC: P + 12 digits, or passport number. \u{AC1C}\u{C778}\u{D1B5}\u{AD00}\u{ACE0}\u{C720}\u{BD80}\u{D638}", 'error');
+if (!preg_match('/^P[0-9]{12}$/', $p) && !(preg_match('/^[A-Z0-9]{6,20}$/', $p) && preg_match('/[0-9]/', $p) && preg_match('/[A-Z]/', $p))) wc_add_notice("PCCC: P + 12 digits, or passport number. \u{AC1C}\u{C778}\u{D1B5}\u{AD00}\u{ACE0}\u{C720}\u{BD80}\u{D638}", 'error');
 elseif (!function_exists('lyf_pccc_key') || lyf_pccc_key() === null) wc_add_notice('PCCC secure storage unavailable. Please try again later.', 'error');
 });
 function lyf_pccc_send_confirm($order) {
@@ -88,7 +88,7 @@ function lyf_pccc_send_confirm_claimed($order, $claim_owned = null) {
    never receive a link whose hash the database does not hold. */
 if (!$order || !is_a($order, 'WC_Order')) return false;
 $pccc = function_exists('lyf_get_pccc_decrypted') ? strtoupper(trim((string) lyf_get_pccc_decrypted($order))) : '';
-if (!preg_match('/^P[0-9]{12}$/', $pccc) && !(preg_match('/^[A-Z0-9]{6,20}$/', $pccc) && preg_match('/[0-9]/', $pccc))) return false; // passport orders confirm too
+if (!preg_match('/^P[0-9]{12}$/', $pccc) && !(preg_match('/^[A-Z0-9]{6,20}$/', $pccc) && preg_match('/[0-9]/', $pccc) && preg_match('/[A-Z]/', $pccc))) return false; // passport orders confirm too
 if ($order->get_meta('_pccc_confirm_email_sent_at')) return false;
 if ($order->get_meta('pccc_confirmed') === 'yes') return false;
 /* Email send-state machine (_pccc_confirm_email_state), distinguishing:
@@ -602,7 +602,7 @@ woocommerce_register_additional_checkout_field([
 'sanitize_callback' => function ($v) { return strtoupper(trim((string) $v)); },
 'validate_callback' => function ($v) {
 $v = strtoupper(trim((string) $v));
-if ($v !== '' && !preg_match('/^P[0-9]{12}$/', $v) && !(preg_match('/^[A-Z0-9]{6,20}$/', $v) && preg_match('/[0-9]/', $v))) return new WP_Error('lyf_pccc_format', 'PCCC: P + 12 digits, or passport number.');
+if ($v !== '' && !preg_match('/^P[0-9]{12}$/', $v) && !(preg_match('/^[A-Z0-9]{6,20}$/', $v) && preg_match('/[0-9]/', $v) && preg_match('/[A-Z]/', $v))) return new WP_Error('lyf_pccc_format', 'PCCC: P + 12 digits, or passport number.');
 },
 ]);
 });

@@ -13,7 +13,8 @@
  * without a PCCC enter their passport in this field per Shopify help;
  * GPT 3dbd1f7 P1-2 -- a PCCC-only regex blocked them outright).
  * Passport format is country-varying, so accept 6-20 alphanumerics
- * containing at least one digit. Customs identity match unverified.
+ * containing at least one digit AND one letter (GPT bd41a5b P2-4;
+ * per-country patterns on WP side). Format only, identity unverified.
  * @param {{buyerJourney?:{step?:string},cart:{localizedFields?:Array<{key?:string,value?:string}>,
  *   deliveryGroups?:Array<{deliveryAddress?:{countryCode?:string}}>}}} input
  */
@@ -31,7 +32,7 @@ export function run(input) {
   const value = pccc && typeof pccc.value === "string"
     ? pccc.value.trim().toUpperCase() : "";
   if (/^P[0-9]{12}$/.test(value)) return { operations: [] };
-  if (/^[A-Z0-9]{6,20}$/.test(value) && /[0-9]/.test(value))
+  if (/^[A-Z0-9]{6,20}$/.test(value) && /[0-9]/.test(value) && /[A-Z]/.test(value))
     return { operations: [] }; // passport number (foreign buyer)
   return {
     operations: [

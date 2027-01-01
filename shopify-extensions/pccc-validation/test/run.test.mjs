@@ -27,8 +27,8 @@ check("checkout interaction not blocked", blocked({
 // enter their passport in the native field; must not be blocked.
 check("KR passport passes", blocked({ ...done, cart: { ...kr,
   localizedFields: [{ key: "SHIPPING_CREDENTIAL_KR", value: "M12345678" }] } }), false);
-check("KR numeric passport passes", blocked({ ...done, cart: { ...kr,
-  localizedFields: [{ key: "SHIPPING_CREDENTIAL_KR", value: "123456789" }] } }), false);
+check("KR numeric-only passport blocked (letter+digit, P2-4)", blocked({ ...done, cart: { ...kr,
+  localizedFields: [{ key: "SHIPPING_CREDENTIAL_KR", value: "123456789" }] } }), true);
 check("KR short junk blocked", blocked({ ...done, cart: { ...kr,
   localizedFields: [{ key: "SHIPPING_CREDENTIAL_KR", value: "ABC12" }] } }), true);
 check("KR letters-only blocked", blocked({ ...done, cart: { ...kr,

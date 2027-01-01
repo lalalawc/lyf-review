@@ -36,6 +36,10 @@ class LyfTestOrder {
         $GLOBALS['lyf_order_meta'][$this->id][$k] = $v;
     }
     public function delete_meta_data($k) { unset($GLOBALS['lyf_order_meta'][$this->id][$k]); }
+    public function get_items() {
+        return isset($GLOBALS['lyf_order_items'][$this->id])
+            ? $GLOBALS['lyf_order_items'][$this->id] : array();
+    }
     public function save() {}
 }
 function wc_get_order($id) { return new LyfTestOrder($id); }
@@ -53,6 +57,13 @@ class LyfTestWpdb {
     public function prepare($sql) {
         $this->last_args = array_slice(func_get_args(), 1);
         return $sql;
+    }
+    public function update($table, $data, $where) {
+        $k = $where['option_name'];
+        if (isset($GLOBALS['lyf_opts'][$k]) && $GLOBALS['lyf_opts'][$k] === $where['option_value']) {
+            $GLOBALS['lyf_opts'][$k] = $data['option_value']; return 1;
+        }
+        return 0;
     }
     public function query($sql) {
         // Emulate atomic LEAST on _stock: args are (qty, post_id).
@@ -392,5 +403,77 @@ $GLOBALS['lyf_res_attempt_key'] = 'keyY';
 lyf_stock_res_bind_order(903);
 lyf_check('bind does not steal other order reservation',
     (int)$GLOBALS['lyf_opts']['lyf_stock_res_10']['keyY']['order_id'] === 902);
+// Reverse authorisation (GPT bd41a5b P1-1): tab A reserves qty1,
+// tab B reserves qty2, B finishes FIRST. B's order must bind the
+// qty2 attempt (fingerprint), not the oldest (qty1).
+$GLOBALS['lyf_opts'] = array(); $GLOBALS['lyf_order_meta'] = array();
+$GLOBALS['lyf_order_items'] = array();
+$GLOBALS['lyf_postmeta'] = array(
+    10 => array('_stock' => 10), 31 => array('_stock' => 10), 32 => array('_stock' => 10));
+$GLOBALS['lyf_wc_obj']->session->set('lyf_res_token', 'sess-rev');
+$GLOBALS['lyf_res_token_cached'] = null;
+$GLOBALS['lyf_wc_obj']->cart->items = array(array('product_id' => 10, 'variation_id' => 0, 'quantity' => 1));
+lyf_stock_res_reset_request_state();
+lyf_check('rev tab A reserves qty1', lyf_stock_reserve_cart('new') === true);
+$rev_a = $GLOBALS['lyf_res_attempt_key'];
+$GLOBALS['lyf_wc_obj']->cart->items = array(array('product_id' => 10, 'variation_id' => 0, 'quantity' => 2));
+lyf_stock_res_reset_request_state();
+lyf_check('rev tab B reserves qty2', lyf_stock_reserve_cart('new') === true);
+$rev_b = $GLOBALS['lyf_res_attempt_key'];
+lyf_check('rev attempts distinct', $rev_a !== $rev_b);
+// Exact PayPal-order association recorded at create time.
+lyf_check('note paypal order attempt', lyf_stock_res_note_paypal_order('PPORDER-B') === true);
+lyf_check('attempt for paypal order exact', lyf_stock_res_attempt_for_paypal('PPORDER-B') === $rev_b);
+$GLOBALS['lyf_order_items'][1001] = array(array('product_id' => 10, 'variation_id' => 0, 'quantity' => 2));
+lyf_stock_res_reset_request_state();
+lyf_stock_res_bind_order(1001, 'PPORDER-B');
+lyf_check('rev B order binds qty2 attempt',
+    (int)$GLOBALS['lyf_opts']['lyf_stock_res_10'][$rev_b]['order_id'] === 1001);
+lyf_check('rev A attempt still unbound',
+    empty($GLOBALS['lyf_opts']['lyf_stock_res_10'][$rev_a]['order_id']));
+lyf_check('pp mapping forgotten after bind', lyf_stock_res_attempt_for_paypal('PPORDER-B') === null);
+// A finishes second, fingerprint-only path (no PayPal id known).
+$GLOBALS['lyf_wc_obj']->session->set('lyf_res_token', 'sess-rev');
+$GLOBALS['lyf_res_token_cached'] = null;
+$GLOBALS['lyf_order_items'][1002] = array(array('product_id' => 10, 'variation_id' => 0, 'quantity' => 1));
+lyf_stock_res_reset_request_state();
+lyf_stock_res_bind_order(1002);
+lyf_check('rev A order binds qty1 attempt',
+    (int)$GLOBALS['lyf_opts']['lyf_stock_res_10'][$rev_a]['order_id'] === 1002);
+// No fingerprint match: bind nothing, protect candidates.
+$GLOBALS['lyf_opts'] = array(); $GLOBALS['lyf_order_meta'] = array();
+$GLOBALS['lyf_wc_obj']->session->set('lyf_res_token', 'sess-nomatch');
+$GLOBALS['lyf_res_token_cached'] = null;
+$GLOBALS['lyf_wc_obj']->cart->items = array(array('product_id' => 10, 'variation_id' => 0, 'quantity' => 1));
+lyf_stock_res_reset_request_state();
+lyf_stock_reserve_cart('new'); $nm_a = $GLOBALS['lyf_res_attempt_key'];
+$GLOBALS['lyf_wc_obj']->cart->items = array(array('product_id' => 10, 'variation_id' => 0, 'quantity' => 3));
+lyf_stock_res_reset_request_state();
+lyf_stock_reserve_cart('new'); $nm_b = $GLOBALS['lyf_res_attempt_key'];
+$GLOBALS['lyf_order_items'][1003] = array(array('product_id' => 10, 'variation_id' => 0, 'quantity' => 2));
+lyf_stock_res_reset_request_state();
+lyf_stock_res_bind_order(1003);
+lyf_check('no-match binds nothing',
+    empty($GLOBALS['lyf_opts']['lyf_stock_res_10'][$nm_a]['order_id'])
+    && empty($GLOBALS['lyf_opts']['lyf_stock_res_10'][$nm_b]['order_id']));
+lyf_check('no-match extends protection',
+    $GLOBALS['lyf_opts']['lyf_stock_res_10'][$nm_a]['expires'] > time() + 3600);
+// Current-group rollback (P2-2): write verify failure leaves no entry.
+$GLOBALS['lyf_opts'] = array();
+$GLOBALS['lyf_wc_obj']->session->set('lyf_res_token', 'sess-rb');
+$GLOBALS['lyf_res_token_cached'] = null;
+$GLOBALS['lyf_wc_obj']->cart->items = array(array('product_id' => 10, 'variation_id' => 0, 'quantity' => 1));
+$GLOBALS['lyf_fail_res_write'] = true;
+lyf_stock_res_reset_request_state();
+lyf_check('verify-fail reserve refused', lyf_stock_reserve_cart('new') === false);
+$GLOBALS['lyf_fail_res_write'] = false;
+lyf_check('verify-fail leaves no reservation',
+    empty($GLOBALS['lyf_opts']['lyf_stock_res_10']));
+// Lock renew (P2-3): owner renews, stranger cannot.
+$GLOBALS['lyf_opts'] = array('lyf_stock_lock_10' => 'ownerX|' . (time() - 20));
+$renewed = lyf_stock_lock_renew(array(10, 31, 32), 'ownerX|' . (time() - 20));
+lyf_check('lock renew owner ok', is_string($renewed) && strpos($renewed, 'ownerX|') === 0);
+lyf_check('lock renew stranger refused',
+    lyf_stock_lock_renew(array(10, 31, 32), 'stranger|' . time()) === false);
 
 exit($fail ? 1 : 0);

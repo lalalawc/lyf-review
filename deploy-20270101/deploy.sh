@@ -66,7 +66,15 @@ echo "rolled back mu-plugins from $BK/mu-plugins-before (wp-config untouched)"
 ls -la "\$MU"
 EOF
 chmod 700 "$BK/rollback.sh"; echo "rollback command: bash $BK/rollback.sh"
-trap 'echo "DEPLOY FAILED, auto-rolling back" >&2; bash '"$BK"'/rollback.sh || echo "AUTO ROLLBACK FAILED, run manually: bash '"$BK"'/rollback.sh" >&2' ERR
+# Maintenance window (GPT bd41a5b P2-7): WP .maintenance makes every
+# visitor request stop before mu-plugins load, so the per-file swap
+# below is never observed as a mixed old/new plugin set. Removed on
+# success AND on failure/rollback via trap. Pre-existing .maintenance
+# (someone else's) aborts the deploy instead of being clobbered.
+[ -e "$WP/.maintenance" ] && { echo "ERROR: $WP/.maintenance already exists; refusing" >&2; exit 1; }
+printf '<?php $upgrading = %s;\n' "$(date +%s)" > "$WP/.maintenance"
+trap 'rm -f "'"$WP"'/.maintenance"; echo "DEPLOY FAILED, auto-rolling back" >&2; bash '"$BK"'/rollback.sh || echo "AUTO ROLLBACK FAILED, run manually: bash '"$BK"'/rollback.sh" >&2' ERR
+echo "maintenance window ON ($WP/.maintenance)" 
 STAGE="$MU/.lyf-stage-$TS"; mkdir -p "$STAGE"
 for f in $FILES; do cp "$SRC/$f" "$STAGE/$f"; php -l "$STAGE/$f"; done
 # Move stale/duplicate lyf-*.php (incl. old lyf-fix.php / lyf-store-custom.php
@@ -82,6 +90,9 @@ shopt -u nullglob
 for f in $FILES; do mv "$STAGE/$f" "$MU/$f"; done
 rmdir "$STAGE"
 for f in $FILES; do php -l "$MU/$f"; done
+# Swap complete and linted: end maintenance BEFORE smoke curls so
+# they test the real visitor path. Trap stays armed for rollback.
+rm -f "$WP/.maintenance"; echo "maintenance window OFF" 
 ls -la "$MU"
 FAIL=0
 for f in $FILES; do cmp -s "$SRC/$f" "$MU/$f" || { echo "HASH DIFF $f" >&2; bash "$BK/rollback.sh"; exit 1; }; done

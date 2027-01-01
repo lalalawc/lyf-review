@@ -193,7 +193,10 @@ if (!function_exists('lyf_is_valid_pccc')) {
         // passport, both stores must too). Format only either way.
         $v = strtoupper(trim((string) $value));
         if (preg_match('/^P\d{12}\z/', $v)) return true;
-        return (bool) (preg_match('/^[A-Z0-9]{6,20}\z/', $v) && preg_match('/[0-9]/', $v));
+        // Generic passport fallback (GPT bd41a5b P2-4): letter+digit
+        // both required; per-country patterns live in lyf-paypal-usd
+        // lyf_pp_valid_pccc($v,$country). Format only, never identity.
+        return (bool) (preg_match('/^[A-Z0-9]{6,20}\z/', $v) && preg_match('/[0-9]/', $v) && preg_match('/[A-Z]/', $v));
     }
 }
 

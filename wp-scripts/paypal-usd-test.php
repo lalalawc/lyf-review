@@ -7,6 +7,10 @@ function add_action() {}
 function add_filter($tag, $fn = null, $prio = 10, $args = 1) { $GLOBALS['__filters'][$tag] = $fn; }
 function apply_filters($tag, $val) { return $val; }
 function get_transient($k) { return false; }
+$GLOBALS['lyf_pp_opts'] = array('lyf_pp_rate_meta' => array(
+    'rate' => 1450.0, 'source' => 'test', 'updated' => time()));
+function get_option($k, $d = false) { return array_key_exists($k, $GLOBALS['lyf_pp_opts']) ? $GLOBALS['lyf_pp_opts'][$k] : $d; }
+function update_option($k, $v, $a = null) { $GLOBALS['lyf_pp_opts'][$k] = $v; return true; }
 function wp_remote_get($u, $a = array()) { return new WP_Error(); }
 function is_wp_error($t) { return $t instanceof WP_Error; }
 class WP_Error {}
@@ -290,5 +294,35 @@ check('create no shipping empty', lyf_pp_body_country(array(
 $GLOBALS['lyf_reserve_calls'] = 0;
 try { lyf_pp_express_guard($us); check('create guard reserves in new mode', $GLOBALS['lyf_reserve_mode'], 'new'); }
 catch (Exception $e) { check('create guard reserves in new mode', 'throw', 'new'); }
+// Multi-op PATCH (GPT bd41a5b P2-1): address op first must not mask
+// a later explicit country_code; last explicit country wins.
+$multi_us = array(
+    array('op' => 'replace', 'path' => '/purchase_units/@reference_id==default/shipping/address/address_line_1', 'value' => 'Main St 1'),
+    array('op' => 'replace', 'path' => '/purchase_units/@reference_id==default/shipping/address/country_code', 'value' => 'US'));
+check('multi-op patch US not masked', lyf_pp_body_country($multi_us), 'US');
+try { lyf_pp_express_guard_patch($multi_us); check('multi-op patch US passes', 'pass', 'pass'); }
+catch (Exception $e) { check('multi-op patch US passes', 'throw', 'pass'); }
+$multi_kr = $multi_us; $multi_kr[1]['value'] = 'KR';
+check('multi-op patch KR parsed', lyf_pp_body_country($multi_kr), 'KR');
+$multi_last = array($multi_us[1],
+    array('op' => 'replace', 'path' => '/purchase_units/@reference_id==default/shipping/address/country_code', 'value' => 'KR'));
+check('multi-op patch last country wins', lyf_pp_body_country($multi_last), 'KR');
+$multi_none = array($multi_us[0],
+    array('op' => 'replace', 'path' => '/purchase_units/@reference_id==default/shipping/address/postal_code', 'value' => '06123'));
+check('multi-op patch no country UNKNOWN', lyf_pp_body_country($multi_none), 'UNKNOWN');
+// Passport per-country patterns (P2-4), format only.
+check('KR passport pattern ok', lyf_pp_valid_pccc('M12345678', 'KR'), 'M12345678');
+check('KR passport pattern rejects numeric', lyf_pp_valid_pccc('123456789', 'KR'), '');
+check('US passport numeric ok', lyf_pp_valid_pccc('123456789', 'US'), '123456789');
+check('JP passport pattern ok', lyf_pp_valid_pccc('AB1234567', 'JP'), 'AB1234567');
+check('generic passport needs letter', lyf_pp_valid_pccc('123456789'), '');
+check('generic passport letter+digit ok', lyf_pp_valid_pccc('AB123456'), 'AB123456');
+// FX stale pause (P2-5): meta older than 24h -> charging throws,
+// display rate still returns last good.
+$GLOBALS['lyf_pp_opts']['lyf_pp_rate_meta']['updated'] = time() - 90000;
+try { lyf_pp_convert_amount(59900); check('stale FX pauses charging', 'no-throw', 'throw'); }
+catch (Exception $e) { check('stale FX pauses charging', 'throw', 'throw'); }
+check('stale FX display rate last good', lyf_pp_rate(), 1450.0);
+$GLOBALS['lyf_pp_opts']['lyf_pp_rate_meta']['updated'] = time();
 
 exit($fail ? 1 : 0);

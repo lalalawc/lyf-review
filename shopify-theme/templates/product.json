@@ -1,12 +1,4 @@
-/*
- * ------------------------------------------------------------
- * IMPORTANT: The contents of this file are auto-generated.
- *
- * This file may be updated by the Shopify admin theme editor
- * or related systems. Please exercise caution as any changes
- * made to this file may be overwritten.
- * ------------------------------------------------------------
- */{
+{
   "sections": {
     "main": {
       "type": "product-information",
@@ -218,7 +210,8 @@
               "settings": {
                 "stacking": true,
                 "text_color": "",
-                "show_pickup_availability": false, "show_physical_stores": false,
+                "show_pickup_availability": false,
+                "show_physical_stores": false,
                 "gift_card_form": true,
                 "recipient_button_style": "default",
                 "recipient_button_background": "{{ settings.color_palette.background }}",
@@ -459,20 +452,10 @@
         "padding-block-start": 48,
         "padding-block-end": 48
       }
-    },
-    "lyf_bundle": {
-      "type": "custom-liquid",
-      "settings": {
-        "custom_liquid": "<div style=\"border:1px solid #e5e5e5;border-radius:12px;padding:20px;margin:24px 0;\">\n  <h3 style=\"margin:0 0 8px;\">세트로 사면 더 좋아요</h3>\n  <p style=\"margin:0 0 8px;\">{% unless product.handle == \"soft-touch-mini-set\" %}소프트 터치 미니 세트 (2개입) — <a href=\"/products/soft-touch-mini-set\">₩34,900</a>{% endunless %}{% unless product.handle == \"yellow-flower-ritual-set\" %} · 노란꽃 리추얼 세트 (3종) — <a href=\"/products/yellow-flower-ritual-set\">₩59,900</a>{% endunless %}</p>\n  {% if product.handle == \"cream-cloud-squishy\" %}\n  <p style=\"margin:0;\">함께 구매하면 — <a href=\"/products/honey-bubble-sound-squishy\">허니 버블 사운드 스퀴시 ₩32,900</a></p>\n  {% elsif product.handle == \"honey-bubble-sound-squishy\" %}\n  <p style=\"margin:0;\">함께 구매하면 — <a href=\"/products/cream-cloud-squishy\">크림 클라우드 스퀴시 ₩29,900</a></p>\n  {% elsif product.handle == \"mist-blue-round-squishy\" %}\n  <p style=\"margin:0;\">함께 구매하면 — <a href=\"/products/cream-cloud-squishy\">크림 클라우드 스퀴시 ₩29,900</a> · <a href=\"/products/honey-bubble-sound-squishy\">허니 버블 사운드 스퀴시 ₩32,900</a></p>\n  {% endif %}\n</div>\n",
-        "section_width": "page-width",
-        "padding-block-start": 24,
-        "padding-block-end": 24
-      }
     }
   },
   "order": [
     "main",
-    "lyf_bundle",
     "product_recommendations_qggXJq"
   ]
 }
