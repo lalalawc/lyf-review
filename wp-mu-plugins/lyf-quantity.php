@@ -66,27 +66,45 @@ jQuery(function($){
   // now inert. Per-key busy flag drops double clicks / double binding.)
   if (!window.__lyfCdQtyBound) {
     window.__lyfCdQtyBound = 1;
-    var cdBusy = {};
+    var cdBusy = {}, cdQueued = {};
+    function cdApplyFragments(fragments, key) {
+      if (!fragments) return;
+      $.each(fragments, function(k, val){ $(k).replaceWith(val); });
+      // Preserve the shopper's latest desired qty while a queued
+      // request is still in flight (fragment carries the older qty).
+      if (key && cdQueued[key] !== undefined) {
+        $('.lyf-cd-qty[data-key="' + key + '"] input').val(cdQueued[key]);
+      }
+      // Fragments already carry drawer + header mini-cart; do NOT fire
+      // wc_fragment_refresh (that was a second full fragments request,
+      // ~1.4s, on every +/- click). Notify listeners locally instead.
+      $(document.body).trigger('lyf_cd_updated');
+    }
     function cdSetQty(key, v) {
-      if (!key || cdBusy[key]) return;
+      if (!key) return;
+      if (cdBusy[key]) { cdQueued[key] = v; return; } // rapid clicks queue latest, not dropped
       cdBusy[key] = 1;
-      var row = $('.lyf-cd-items li[data-key="' + key + '"]');
-      row.attr('data-lyf-busy', '1');
-      $.post(ajaxurl, {key: key, qty: v, nonce: nonce}, function(r){
-        if (r && r.success && r.data.fragments) {
-          $.each(r.data.fragments, function(k, val){ $(k).replaceWith(val); });
-          $(document.body).trigger('wc_fragment_refresh');
-        }
+      $('.lyf-cd-items li[data-key="' + key + '"]').attr('data-lyf-busy', '1');
+      var ok = false;
+      $.post(ajaxurl, {action: 'lyf_cart_qty', key: key, qty: v, nonce: nonce}, function(r){
+        if (r && r.success) { ok = true; cdApplyFragments(r.data.fragments, key); }
       }).fail(function(xhr){
         var r = xhr && xhr.responseJSON;
-        if (r && r.data && r.data.fragments) {
-          $.each(r.data.fragments, function(k, val){ $(k).replaceWith(val); });
-        } else {
-          $(document.body).trigger('wc_fragment_refresh');
-        }
+        if (r && r.data && r.data.fragments) cdApplyFragments(r.data.fragments, key);
+        else $(document.body).trigger('wc_fragment_refresh'); // only on hard failure
       }).always(function(){
         delete cdBusy[key];
         $('.lyf-cd-items li[data-key="' + key + '"]').removeAttr('data-lyf-busy');
+        if (cdQueued[key] !== undefined) {
+          var next = cdQueued[key]; delete cdQueued[key];
+          if (next !== v) { cdSetQty(key, next); return; }
+        }
+        // Drawer edited while on cart/checkout page: that page's table
+        // and totals are server/block rendered and would stay stale
+        // (old qty at checkout). Reload once the queue drains.
+        if (ok && ($('body').hasClass('woocommerce-cart') || $('body').hasClass('woocommerce-checkout'))) {
+          window.location.reload();
+        }
       });
     }
     $(document).on('click', '.lyf-cd .lyf-cd-qty button', function(){

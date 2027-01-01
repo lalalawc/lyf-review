@@ -40,8 +40,7 @@ jQuery(function($){
       inner.find('.lyf-pp-usd-note').text(ppNote);
     }
   }
-  $(document.body).on('added_to_cart wc_fragments_refreshed', function(){ setTimeout(tidyDrawer, 50); });
-  $(document).on('click', '.lyf-cd-qty button', function(){ setTimeout(tidyDrawer, 600); });
+  $(document.body).on('added_to_cart wc_fragments_refreshed lyf_cd_updated', function(){ setTimeout(tidyDrawer, 50); });
   tidyDrawer();
 });
 </script>
