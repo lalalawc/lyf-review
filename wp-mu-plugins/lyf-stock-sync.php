@@ -345,26 +345,28 @@ add_action('init', function() {
  */
 function lyf_stock_res_key($group) { return 'lyf_stock_res_' . (int)$group[0]; }
 function lyf_stock_res_token() {
+    static $cached = null;
+    if ($cached !== null) return $cached;
     if (function_exists('WC') && WC() && WC()->session) {
         $t = WC()->session->get('lyf_res_token');
         if (!$t) { $t = bin2hex(random_bytes(8)); WC()->session->set('lyf_res_token', $t); }
-        return $t;
+        return $cached = $t;
     }
-    // No WC session: per-visitor random cookie, NEVER IP (same-IP visitors
-    // would share/overwrite each other's reservation). Fail closed if we
-    // cannot persist identity: unique per-request token means reserve
-    // treats others fully, never excludes a stranger's hold as our own.
     if (!empty($_COOKIE['lyf_res_tok']) && preg_match('/^[a-f0-9]{32}$/', $_COOKIE['lyf_res_tok']))
-        return 'anon-' . $_COOKIE['lyf_res_tok'];
+        return $cached = 'anon-' . $_COOKIE['lyf_res_tok'];
     $t = bin2hex(random_bytes(16));
+    $_COOKIE['lyf_res_tok'] = $t; // same-request consistency: setcookie does not update $_COOKIE
     if (!headers_sent()) setcookie('lyf_res_tok', $t, time()+86400, '/', '', is_ssl(), true);
-    return 'anon-' . $t;
+    return $cached = 'anon-' . $t;
 }
-function lyf_stock_res_save_verified($group, $res, $token, $qty) {
+function lyf_stock_res_save_verified($group, $res, $token, $qty, $expires = null) {
     update_option(lyf_stock_res_key($group), $res, false);
     $back = lyf_stock_res_load($group);
+    if ($qty === null) return !isset($back[$token]); // removal verified
     return isset($back[$token]) && (int)$back[$token]['qty'] === (int)$qty
-        && isset($back[$token]['expires']) && $back[$token]['expires'] >= time();
+        && isset($back[$token]['expires'])
+        && ($expires === null ? $back[$token]['expires'] >= time()
+                              : (int)$back[$token]['expires'] === (int)$expires);
 }
 function lyf_stock_res_load($group) {
     if (function_exists('wp_cache_delete')) wp_cache_delete(lyf_stock_res_key($group), 'options');
@@ -390,9 +392,10 @@ function lyf_stock_reserve_cart() {
             if ($owner === null) continue;
             try {
                 $res = lyf_stock_res_load($d['g']);
-                if ($d['prev'] === null) unset($res[$token]);
-                else $res[$token] = $d['prev'];
-                update_option(lyf_stock_res_key($d['g']), $res, false);
+                if ($d['prev'] === null) { unset($res[$token]); $q = null; $exp = null; }
+                else { $res[$token] = $d['prev']; $q = (int)$d['prev']['qty']; $exp = isset($d['prev']['expires']) ? (int)$d['prev']['expires'] : null; }
+                if (!lyf_stock_res_save_verified($d['g'], $res, $token, $q, $exp))
+                    error_log('lyf stock rollback verify failed group ' . $d['g'][0]);
             } finally { lyf_stock_lock_release($d['g'], $owner); }
         }
     };
@@ -419,7 +422,7 @@ function lyf_stock_reserve_cart() {
             }
             $res[$token] = array('qty' => $qty, 'expires' => $now + 900,
                 'order_id' => isset($res[$token]['order_id']) ? (int)$res[$token]['order_id'] : 0);
-            if (!lyf_stock_res_save_verified($g, $res, $token, $qty)) {
+            if (!lyf_stock_res_save_verified($g, $res, $token, $qty, $now + 900)) {
                 lyf_stock_lock_release($g, $owner); $owner = null;
                 $rollback(); return false; // write failed: fail closed
             }

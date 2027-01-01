@@ -11,7 +11,7 @@ WP="${WP_DIR:-/var/www/wp-test}"
 MU="$WP/wp-content/mu-plugins"
 TS=$(date +%Y%m%d-%H%M%S)
 BK="${LYF_BACKUP_DIR:-/var/www/lyf-backups}/backups-deploy-$TS"
-mkdir -p "$(dirname "$BK")" 2>/dev/null || BK="$HOME/backups-deploy-$TS"
+mkdir -p "$(dirname "$BK")" || { echo "ERROR: backup dir $(dirname "$BK") not writable; set LYF_BACKUP_DIR" >&2; exit 1; }
 FILES="lyf-cart-drawer.php lyf-drawer-qty-clip-fix.php lyf-fix-20261227.php lyf-free-shipping-auto.php lyf-na-cm-fix.php lyf-notice.php lyf-paypal-usd.php lyf-pccc-confirm.php lyf-pccc-crypto.php lyf-quantity.php lyf-shop-redirect.php lyf-stock-sync.php lyf-store-custom-20261227.php lyf-visual-audit-fix.php"
 KEEP=" $FILES "
 [ -f "$WP/wp-config.php" ] || { echo "ERROR: $WP/wp-config.php not found" >&2; exit 1; }
