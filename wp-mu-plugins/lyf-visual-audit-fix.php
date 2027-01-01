@@ -8,7 +8,12 @@ if (!defined('ABSPATH')) exit;
 
 add_action('wp_footer', function () {
     if (is_admin()) return;
-    $rate = (float) apply_filters('lyf_paypal_krw_usd_rate', 1450.0);
+    // Use the exact runtime rate used by PayPal conversion, including its
+    // cached market rate and merchant buffer. The filter fallback is only
+    // for installations where the conversion plugin is not loaded.
+    $rate = function_exists('lyf_pp_rate')
+        ? (float) lyf_pp_rate()
+        : (float) apply_filters('lyf_paypal_krw_usd_rate', 1450.0);
     $is_krw = function_exists('get_woocommerce_currency') && get_woocommerce_currency() === 'KRW';
     ?>
 <style>
@@ -29,7 +34,7 @@ add_action('wp_footer', function () {
 </style>
 <script>
 jQuery(function($){
-  var ppNote = <?php echo $is_krw ? wp_json_encode('PayPal 결제 시 원화 금액이 고정 환율(1 USD = ' . number_format($rate) . ' KRW)로 USD로 환산되어 청구됩니다.') : 'null'; ?>;
+  var ppNote = <?php echo $is_krw ? wp_json_encode('PayPal 결제 시 원화 금액이 환율(1 USD ≈ ' . number_format($rate) . ' KRW)로 USD로 환산되어 청구됩니다.') : 'null'; ?>;
   function tidyDrawer(){
     var inner = $('#lyf-cd .lyf-cd-inner');
     if(!inner.length) return;
