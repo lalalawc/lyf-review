@@ -58,6 +58,13 @@ jobs:
           grep -q 'SHIPPING_CREDENTIAL_KR' shopify-extensions/pccc-validation/schema.graphql
           # GPT b5634805 P1-1: Express guard must reserve stock
           grep -q 'lyf_stock_reserve_cart' wp-mu-plugins/lyf-paypal-usd.php
+          # GPT aa86352 P1-1: PATCH scalar country_code + UNKNOWN fail-safe
+          grep -q 'lyf_pp_norm_country' wp-mu-plugins/lyf-paypal-usd.php
+          grep -q 'lyf_pp_express_guard_patch' wp-mu-plugins/lyf-paypal-usd.php
+          # GPT aa86352 P1-2: per-attempt reservations, claim mode hooks
+          grep -q 'lyf_stock_res_find_reusable' wp-mu-plugins/lyf-stock-sync.php
+          grep -q "lyf_stock_reserve_cart('claim')" wp-mu-plugins/lyf-stock-sync.php
+          grep -q 'lyf_stock_res_rollback_entry' wp-mu-plugins/lyf-stock-sync.php
           # NOTE: real Function build needs Shopify CLI + app auth:
           #   shopify app build / deploy -- cannot run in generic CI
           #   without store credentials; logic test above is not a build.

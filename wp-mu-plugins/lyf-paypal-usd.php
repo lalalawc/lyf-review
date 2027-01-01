@@ -390,28 +390,69 @@ function lyf_pp_posted_pccc(){
     }
     return '';
 }
+function lyf_pp_norm_country($c){
+    // '' = no country stated; 'UNKNOWN' = stated but not a 2-letter code.
+    if (!is_string($c)) return 'UNKNOWN';
+    $c = strtoupper(trim($c));
+    if ($c === '') return '';
+    return preg_match('/^[A-Z]{2}$/', $c) === 1 ? $c : 'UNKNOWN';
+}
 function lyf_pp_body_country($data){
     // Shipping country ONLY: purchase_units[].shipping.address.country_code.
     // Never the payer/billing country_code -- a US payer shipping to KR
     // must still hit the PCCC guard (GPT 22c0f21 P1).
+    // Returns a 2-letter code, '' when the body states no shipping
+    // country at all, or 'UNKNOWN' when shipping is stated but the
+    // country cannot be parsed (GPT aa86352 P1-1: a PATCH op replacing
+    // .../shipping/address/country_code carries value "KR" as a STRING;
+    // the old array-only parse returned '' and fell back to the WC
+    // customer country, letting a KR shipment skip the PCCC check).
     if (!is_array($data)) return '';
-    foreach($data as $op){ if(is_array($op)&&isset($op['path'],$op['value'])&&is_string($op['path'])&&strpos($op['path'],'shipping')!==false){ $v=$op['value']; $c=is_array($v)?($v['address']['country_code']??($v['country_code']??'')):''; if(is_string($c)&&$c!=='') return strtoupper($c);} }
+    $saw_shipping = false;
+    foreach ($data as $op) {
+        if (!is_array($op) || !isset($op['path']) || !is_string($op['path'])
+            || strpos($op['path'], 'shipping') === false) continue;
+        $saw_shipping = true;
+        $v = isset($op['value']) ? $op['value'] : null;
+        if (is_string($v)) {
+            // Scalar PATCH: only a path ending in /country_code carries
+            // the country itself; any other scalar shipping value is
+            // unparseable here -> UNKNOWN, never silently non-KR.
+            if (preg_match('#/country_code$#', $op['path']) === 1) {
+                return lyf_pp_norm_country($v);
+            }
+            return 'UNKNOWN';
+        }
+        if (is_array($v)) {
+            $c = $v['address']['country_code'] ?? ($v['country_code'] ?? null);
+            if ($c !== null) return lyf_pp_norm_country($c);
+            // Shipping object without a country: stated but unknown.
+            return 'UNKNOWN';
+        }
+        return 'UNKNOWN';
+    }
+    if ($saw_shipping) return 'UNKNOWN';
     $units = isset($data['purchase_units']) && is_array($data['purchase_units'])
         ? $data['purchase_units'] : array($data);
     foreach ($units as $u) {
-        if (!is_array($u)) continue;
-        $c = $u['shipping']['address']['country_code'] ?? '';
-        if (is_string($c) && $c !== '') return strtoupper($c);
-        // Nested patch shapes: shipping may sit one level down.
-        if (isset($u['shipping']) && is_array($u['shipping'])) {
-            $c = $u['shipping']['country_code'] ?? '';
-            if (is_string($c) && $c !== '') return strtoupper($c);
-        }
+        if (!is_array($u) || !isset($u['shipping'])) continue;
+        $saw_shipping = true;
+        if (!is_array($u['shipping'])) return 'UNKNOWN';
+        $c = $u['shipping']['address']['country_code']
+            ?? ($u['shipping']['country_code'] ?? null);
+        if ($c !== null) return lyf_pp_norm_country($c);
+        return 'UNKNOWN'; // shipping stated, country missing
     }
-    return '';
+    return $saw_shipping ? 'UNKNOWN' : '';
 }
 function lyf_pp_is_kr_context($data = null){
     $c = lyf_pp_body_country($data);
+    // Fail safe (GPT aa86352 P1-1): a stated-but-unparseable shipping
+    // country is treated as KR context, so the guard demands a PCCC
+    // instead of silently assuming non-KR. A body with NO shipping
+    // country at all (create before address capture) still falls back
+    // to the WC customer / store currency below.
+    if ($c === 'UNKNOWN') return true;
     if ($c !== '') return $c === 'KR';
     if (function_exists('WC') && WC() && WC()->customer) {
         $c = strtoupper((string) WC()->customer->get_shipping_country());
@@ -420,15 +461,18 @@ function lyf_pp_is_kr_context($data = null){
     }
     return function_exists('get_woocommerce_currency') && get_woocommerce_currency() === 'KRW';
 }
-function lyf_pp_express_guard($data){
+function lyf_pp_express_guard($data, $mode = 'create'){
     // PCCC first: a rejected guard must not leave a 15-min reservation
     // blocking other buyers. Then atomic stock reservation BEFORE the
     // PayPal order exists (GPT b5634805 P1-1): Express create/patch
     // previously bypassed lyf_stock_reserve_cart(), so two Express
     // buyers could both take the last unit. Fail closed if the stock
     // plugin is not loaded -- silently skipping reopens the race.
-    // Idempotent per reservation token, so create+patch+classic
-    // checkout re-entry reserve the same cart once.
+    // Per-attempt reservations (GPT aa86352 P1-2): 'create' starts a
+    // NEW attempt (a second tab's create counts the first tab's
+    // reservation as taken), 'patch' reuses the unbound attempt the
+    // create made. Same-request re-entry (both create filters) reuses
+    // the attempt already made in this request.
     if (lyf_pp_is_kr_context($data)
         && lyf_pp_session_pccc() === '' && lyf_pp_posted_pccc() === '') {
         throw new Exception('개인통관고유부호(PCCC)를 먼저 입력해 주세요. P로 시작하는 13자리 부호가 필요합니다.');
@@ -436,13 +480,14 @@ function lyf_pp_express_guard($data){
     if (!function_exists('lyf_stock_reserve_cart')) {
         throw new Exception('Sorry, checkout is temporarily unavailable. Please try again.');
     }
-    if (!lyf_stock_reserve_cart()) {
+    if (!lyf_stock_reserve_cart($mode === 'patch' ? 'reuse' : 'new')) {
         throw new Exception('Sorry, there is not enough stock available.');
     }
     return $data;
 }
+function lyf_pp_express_guard_patch($data){ return lyf_pp_express_guard($data, 'patch'); }
 add_filter('woocommerce_paypal_payments_create_order_request_body_data', 'lyf_pp_express_guard', 1);
-add_filter('woocommerce_paypal_payments_patch_order_request_body_data', 'lyf_pp_express_guard', 1);
+add_filter('woocommerce_paypal_payments_patch_order_request_body_data', 'lyf_pp_express_guard_patch', 1);
 add_filter('woocommerce_paypal_payments_create_order_request_data', 'lyf_pp_express_guard', 1);
 // Backstop at WC order creation (express + classic PPCP).
 add_action('woocommerce_checkout_create_order', function($order, $data){

@@ -20,7 +20,7 @@ function WC() { return $GLOBALS['lyf_wc']; }
 function lyf_pccc_encrypt($v) { return 'enc:' . $v; }
 function lyf_pccc_decrypt($v) { return strpos($v, 'enc:') === 0 ? substr($v, 4) : ''; }
 $GLOBALS['lyf_reserve_calls'] = 0; $GLOBALS['lyf_reserve_ok'] = true;
-function lyf_stock_reserve_cart() { $GLOBALS['lyf_reserve_calls']++; return $GLOBALS['lyf_reserve_ok']; }
+function lyf_stock_reserve_cart($mode = 'new') { $GLOBALS['lyf_reserve_calls']++; $GLOBALS['lyf_reserve_mode'] = $mode; return $GLOBALS['lyf_reserve_ok']; }
 require dirname(__DIR__) . '/wp-mu-plugins/lyf-paypal-usd.php';
 $fail = 0;
 function check($name, $got, $want) { global $fail; $ok = ($got === $want); if (!$ok) $fail++;
@@ -237,5 +237,58 @@ $kr = array('purchase_units' => array(array('shipping' => array('address' => arr
 try { lyf_pp_express_guard($kr); check('KR no PCCC blocked before reserve', 'no-throw', 'throw'); }
 catch (Exception $e) { check('KR no PCCC blocked before reserve', 'throw', 'throw'); }
 check('PCCC rejection left no reservation', $GLOBALS['lyf_reserve_calls'], 0);
+
+// PATCH country parsing (GPT aa86352 P1-1): scalar country_code value,
+// array value, unknown/missing country must never fall back to the WC
+// customer country and skip the PCCC check.
+class LyfTestCustomer {
+    public $ship = ''; public $bill = '';
+    public function get_shipping_country() { return $this->ship; }
+    public function get_billing_country() { return $this->bill; }
+}
+WC()->customer = new LyfTestCustomer();
+WC()->customer->ship = 'US'; WC()->customer->bill = 'US';
+lyf_pp_clear_session_pccc();
+$patch_kr = array(array('op' => 'replace',
+    'path' => '/purchase_units/@reference_id==default/shipping/address/country_code',
+    'value' => 'KR'));
+check('patch scalar KR parsed', lyf_pp_body_country($patch_kr), 'KR');
+try { lyf_pp_express_guard_patch($patch_kr); check('patch scalar KR blocked (US customer)', 'no-throw', 'throw'); }
+catch (Exception $e) { check('patch scalar KR blocked (US customer)', 'throw', 'throw'); }
+$patch_us = $patch_kr; $patch_us[0]['value'] = 'US';
+check('patch scalar US parsed', lyf_pp_body_country($patch_us), 'US');
+$GLOBALS['lyf_reserve_calls'] = 0;
+try { lyf_pp_express_guard_patch($patch_us); check('patch scalar US passes', 'pass', 'pass'); }
+catch (Exception $e) { check('patch scalar US passes', 'throw', 'pass'); }
+check('patch guard reserves in reuse mode', $GLOBALS['lyf_reserve_mode'], 'reuse');
+$patch_arr = array(array('op' => 'replace',
+    'path' => '/purchase_units/@reference_id==default/shipping',
+    'value' => array('address' => array('country_code' => 'KR'))));
+check('patch array KR parsed', lyf_pp_body_country($patch_arr), 'KR');
+try { lyf_pp_express_guard_patch($patch_arr); check('patch array KR blocked', 'no-throw', 'throw'); }
+catch (Exception $e) { check('patch array KR blocked', 'throw', 'throw'); }
+$patch_unknown = $patch_kr; $patch_unknown[0]['value'] = 'Korea';
+check('patch invalid country UNKNOWN', lyf_pp_body_country($patch_unknown), 'UNKNOWN');
+try { lyf_pp_express_guard_patch($patch_unknown); check('patch unknown country fail-safe blocked', 'no-throw', 'throw'); }
+catch (Exception $e) { check('patch unknown country fail-safe blocked', 'throw', 'throw'); }
+$patch_missing = array(array('op' => 'replace',
+    'path' => '/purchase_units/@reference_id==default/shipping',
+    'value' => array('address' => array('postal_code' => '06123'))));
+check('patch missing country UNKNOWN', lyf_pp_body_country($patch_missing), 'UNKNOWN');
+try { lyf_pp_express_guard_patch($patch_missing); check('patch missing country fail-safe blocked', 'no-throw', 'throw'); }
+catch (Exception $e) { check('patch missing country fail-safe blocked', 'throw', 'throw'); }
+$patch_scalar_addr = array(array('op' => 'replace',
+    'path' => '/purchase_units/@reference_id==default/shipping/address/address_line_1',
+    'value' => 'Teheran-ro 123'));
+check('patch scalar address UNKNOWN', lyf_pp_body_country($patch_scalar_addr), 'UNKNOWN');
+// Create body with shipping stated but no country: UNKNOWN, not fallback.
+check('create shipping no country UNKNOWN', lyf_pp_body_country(array(
+    'purchase_units' => array(array('shipping' => array('address' => array()))))), 'UNKNOWN');
+// No shipping stated at all: '' -> customer/currency fallback preserved.
+check('create no shipping empty', lyf_pp_body_country(array(
+    'purchase_units' => array(array('amount' => array())))), '');
+$GLOBALS['lyf_reserve_calls'] = 0;
+try { lyf_pp_express_guard($us); check('create guard reserves in new mode', $GLOBALS['lyf_reserve_mode'], 'new'); }
+catch (Exception $e) { check('create guard reserves in new mode', 'throw', 'new'); }
 
 exit($fail ? 1 : 0);

@@ -553,12 +553,14 @@ add_action('lyf_stock_reconcile', function() { lyf_stock_ensure_managed(); }, 5)
  * checkout validation we RESERVE under the same per-group DB lock:
  * available = shared_min - sum(active reservations by others); the
  * check-and-insert is serialised by the lock, so only one racer wins.
- * Reservation: token (session) => {qty, expires, order_id}. Classic
- * checkout reserves for 15 min; on order creation it is bound to the
- * order and extended; released when Woo actually reduces stock, or on
- * cancel/fail; expired entries are swept in reconcile. Re-running
- * checkout validation with the same session replaces its own entry
- * (idempotent), never double-counts itself.
+ * Reservation: attempt key (session token + per-attempt id) =>
+ * {qty, expires, order_id, owner, fingerprint, version, claim}.
+ * Per-attempt keys (GPT aa86352 P1-2): two tabs of one session hold
+ * separate entries and count each other as taken; only same-request
+ * re-entry, Express patch, and classic claim reuse an attempt.
+ * Checkout reserves for 15 min; on order creation the attempt is
+ * bound to the order and extended; released when Woo actually
+ * reduces stock, or on cancel/fail; expired entries are swept.
  */
 function lyf_stock_res_key($group) { return 'lyf_stock_res_' . (int)$group[0]; }
 function lyf_stock_res_token() {
@@ -615,9 +617,127 @@ function lyf_stock_res_load($group) {
     $v = get_option(lyf_stock_res_key($group), array());
     return is_array($v) ? $v : array();
 }
-/** Returns true if reserved (or nothing to reserve), false if insufficient. */
-function lyf_stock_reserve_cart() {
-    if (!function_exists('WC') || !WC() || !WC()->cart) return true;
+function lyf_stock_res_owner($key, $e) {
+    return isset($e['owner']) && $e['owner'] !== '' ? (string)$e['owner'] : (string)$key;
+}
+function lyf_stock_res_fingerprint($sums) {
+    ksort($sums);
+    return md5(json_encode($sums));
+}
+/** Per-request attempt state; reset simulates a fresh PHP request. */
+function lyf_stock_res_reset_request_state() {
+    $GLOBALS['lyf_res_attempt_key'] = null;
+    $GLOBALS['lyf_res_attempt_fingerprint'] = null;
+    $GLOBALS['lyf_res_attempt_created'] = false;
+    $GLOBALS['lyf_res_attempt_bound'] = false;
+    $GLOBALS['lyf_res_claim_id'] = null;
+    $GLOBALS['lyf_res_shutdown_registered'] = false;
+}
+/**
+ * Find an unbound, unclaimed (or stale-claimed) attempt owned by this
+ * session token covering exactly this cart, across every group.
+ * Legacy token-keyed entries have no fingerprint and are never reused;
+ * they count as taken until they expire (15 min after deploy).
+ */
+function lyf_stock_res_find_reusable($token, $sums, $groups, $fingerprint, $now) {
+    $first = null;
+    foreach ($sums as $first_id => $qty) { $first = $groups[$first_id]; break; }
+    if (!$first) return null;
+    foreach (lyf_stock_res_load($first) as $key => $e) {
+        if (lyf_stock_res_owner($key, $e) !== (string)$token) continue;
+        if (!empty($e['order_id'])) continue;
+        if (!isset($e['expires']) || $e['expires'] < $now) continue;
+        if (!isset($e['fingerprint']) || $e['fingerprint'] !== $fingerprint) continue;
+        if (!empty($e['claimed_at']) && $now - (int)$e['claimed_at'] < 180) continue;
+        $ok = true;
+        foreach ($sums as $first_id => $qty) {
+            $res = lyf_stock_res_load($groups[$first_id]);
+            if (!isset($res[$key]) || (int)$res[$key]['qty'] !== (int)$qty
+                || !empty($res[$key]['order_id'])) { $ok = false; break; }
+        }
+        if ($ok) return $key;
+    }
+    return null;
+}
+/**
+ * Roll back one group entry ONLY if it still carries the version this
+ * request wrote (GPT aa86352 P1-2): a newer request may have claimed
+ * or rebound the entry meanwhile, and restoring over it would erase
+ * that request's reservation.
+ */
+function lyf_stock_res_rollback_entry($g, $key, $prev, $written_version) {
+    for ($attempt = 0; $attempt < 3; $attempt++) {
+        $owner = lyf_stock_lock_acquire($g, 5);
+        if ($owner === null) { usleep(200000); continue; }
+        try {
+            $res = lyf_stock_res_load($g);
+            if (!isset($res[$key])) return $prev === null;
+            $cur_version = isset($res[$key]['version']) ? (int)$res[$key]['version'] : 0;
+            if ($cur_version !== (int)$written_version) {
+                error_log(sprintf('[lyf-stock] rollback skipped group=%d: entry version %d != written %d (newer request owns it)',
+                    (int)$g[0], $cur_version, (int)$written_version));
+                return false;
+            }
+            if ($prev === null) { unset($res[$key]); $q = null; $exp = null; }
+            else { $res[$key] = $prev; $q = (int)$prev['qty'];
+                   $exp = isset($prev['expires']) ? (int)$prev['expires'] : null; }
+            if (lyf_stock_res_save_verified($g, $res, $key, $q, $exp)) return true;
+            error_log('lyf stock rollback verify failed group ' . $g[0]);
+        } finally { lyf_stock_lock_release($g, $owner); }
+        usleep(200000);
+    }
+    error_log('lyf stock rollback FAILED after retries group ' . $g[0]
+        . ' (reservation may linger until expiry sweep)');
+    return false;
+}
+/**
+ * Request-end cleanup for classic/Store API claim mode: if no order
+ * bound the attempt in this request, release the claim; an attempt
+ * created by this request is deleted outright (validation failed, no
+ * order), a reused Express attempt only unclaims and stays reserved.
+ * Version/claim-id checked so a newer request's entry is untouched.
+ */
+function lyf_stock_res_shutdown() {
+    if (!empty($GLOBALS['lyf_res_attempt_bound'])) return;
+    $key = isset($GLOBALS['lyf_res_attempt_key']) ? $GLOBALS['lyf_res_attempt_key'] : null;
+    if (!$key) return;
+    $claim_id = isset($GLOBALS['lyf_res_claim_id']) ? $GLOBALS['lyf_res_claim_id'] : null;
+    $created = !empty($GLOBALS['lyf_res_attempt_created']);
+    foreach (lyf_stock_groups() as $g) {
+        $owner = lyf_stock_lock_acquire($g, 5);
+        if ($owner === null) continue;
+        try {
+            $res = lyf_stock_res_load($g);
+            if (!isset($res[$key]) || !empty($res[$key]['order_id'])) continue;
+            if ($claim_id !== null
+                && (!isset($res[$key]['claim_id']) || $res[$key]['claim_id'] !== $claim_id)) continue;
+            if ($created) unset($res[$key]);
+            else { $res[$key]['claimed_at'] = 0; $res[$key]['claim_id'] = '';
+                   $res[$key]['version'] = (isset($res[$key]['version']) ? (int)$res[$key]['version'] : 0) + 1; }
+            update_option(lyf_stock_res_key($g), $res, false);
+        } finally { lyf_stock_lock_release($g, $owner); }
+    }
+}
+/**
+ * Reserve the cart atomically. Modes (GPT aa86352 P1-2):
+ *  'new'   Express create: a NEW attempt id every request, so two
+ *          tabs of the same session hold separate reservations and
+ *          the second counts the first as taken.
+ *  'reuse' Express patch: reuse the unbound attempt create made.
+ *  'claim' Classic/Store API validation: reuse+claim an unclaimed
+ *          attempt (e.g. from Express) or create+claim a new one;
+ *          a fresh claim by another tab forces a new attempt.
+ * Same-request re-entry (both PPCP create filters, guard then
+ * checkout_process) reuses this request's attempt. Returns true if
+ * reserved (or no grouped items), false if insufficient/unavailable.
+ * Cart object missing = fail closed (GPT aa86352 P2-3), never the
+ * old silent return true.
+ */
+function lyf_stock_reserve_cart($mode = 'new') {
+    if (!function_exists('WC') || !WC() || !WC()->cart) {
+        error_log('[lyf-stock] reserve_cart: cart unavailable, failing closed');
+        return false;
+    }
     $sums = array(); $groups = array();
     foreach (WC()->cart->get_cart() as $item) {
         $eff = (!empty($item['variation_id']) && lyf_stock_group_for($item['variation_id']))
@@ -626,24 +746,31 @@ function lyf_stock_reserve_cart() {
         $groups[$g[0]] = $g;
         $sums[$g[0]] = (isset($sums[$g[0]]) ? $sums[$g[0]] : 0) + (int)$item['quantity'];
     }
+    if (!$sums) return true; // nothing grouped to reserve
     $token = lyf_stock_res_token(); $now = time();
-    $done = array(); // groups reserved in this call, for rollback on failure
-    $rollback = function() use (&$done, $token) {
+    $fingerprint = lyf_stock_res_fingerprint($sums);
+    $key = null; $created = false;
+    if (!empty($GLOBALS['lyf_res_attempt_key'])
+        && isset($GLOBALS['lyf_res_attempt_fingerprint'])
+        && $GLOBALS['lyf_res_attempt_fingerprint'] === $fingerprint
+        && empty($GLOBALS['lyf_res_attempt_bound'])) {
+        $key = $GLOBALS['lyf_res_attempt_key'];
+        $created = !empty($GLOBALS['lyf_res_attempt_created']);
+    } elseif ($mode === 'reuse' || $mode === 'claim') {
+        $key = lyf_stock_res_find_reusable($token, $sums, $groups, $fingerprint, $now);
+        if ($key === null) { $key = $token . '#' . bin2hex(random_bytes(6)); $created = true; }
+    } else {
+        $key = $token . '#' . bin2hex(random_bytes(6)); $created = true;
+    }
+    $claim_id = null;
+    if ($mode === 'claim') {
+        $claim_id = !empty($GLOBALS['lyf_res_claim_id'])
+            ? $GLOBALS['lyf_res_claim_id'] : bin2hex(random_bytes(6));
+    }
+    $done = array(); // groups reserved in this call, for rollback
+    $rollback = function() use (&$done, $key) {
         foreach ($done as $d) {
-          $rolled=false;
-          for($attempt=0;$attempt<3 && !$rolled;$attempt++){
-            $owner = lyf_stock_lock_acquire($d['g'], 5);
-            if ($owner === null) { usleep(200000); continue; }
-            try {
-                $res = lyf_stock_res_load($d['g']);
-                if ($d['prev'] === null) { unset($res[$token]); $q = null; $exp = null; }
-                else { $res[$token] = $d['prev']; $q = (int)$d['prev']['qty']; $exp = isset($d['prev']['expires']) ? (int)$d['prev']['expires'] : null; }
-                $rolled = lyf_stock_res_save_verified($d['g'], $res, $token, $q, $exp);
-                if (!$rolled) error_log('lyf stock rollback verify failed group ' . $d['g'][0]);
-            } finally { lyf_stock_lock_release($d['g'], $owner); }
-            if (!$rolled) usleep(200000);
-          }
-          if (!$rolled) error_log('lyf stock rollback FAILED after retries group ' . $d['g'][0] . ' (reservation may linger until expiry sweep)');
+            lyf_stock_res_rollback_entry($d['g'], $key, $d['prev'], $d['version']);
         }
     };
     foreach ($sums as $first_id => $qty) {
@@ -656,10 +783,22 @@ function lyf_stock_reserve_cart() {
             $shared = lyf_stock_shared_qty($first_id, true);
             if ($shared === null) { lyf_stock_lock_release($g,$owner); $owner=null; $rollback(); return false; }
             $res = lyf_stock_res_load($g); $others = 0;
-            $prev = isset($res[$token]) ? $res[$token] : null;
+            $prev = isset($res[$key]) ? $res[$key] : null;
+            if ($prev !== null) {
+                // Attempt already consumed by an order, owned by
+                // someone else, or freshly claimed by another tab:
+                // never overwrite it (that was the shared-token bug).
+                if (!empty($prev['order_id'])
+                    || lyf_stock_res_owner($key, $prev) !== (string)$token
+                    || (!empty($prev['claimed_at']) && $now - (int)$prev['claimed_at'] < 180
+                        && (!isset($prev['claim_id']) || $prev['claim_id'] !== $claim_id))) {
+                    lyf_stock_lock_release($g, $owner); $owner = null;
+                    $rollback(); return false;
+                }
+            }
             foreach ($res as $tok => $e) {
                 if ((!isset($e['expires']) || $e['expires'] < $now) && !lyf_stock_res_protected($tok, $e)) { unset($res[$tok]); continue; }
-                if ($tok !== $token) $others += (int)$e['qty'];
+                if ($tok !== $key) $others += (int)$e['qty'];
             }
             if ($qty > $shared - $others) {
                 update_option(lyf_stock_res_key($g), $res, false);
@@ -667,14 +806,34 @@ function lyf_stock_reserve_cart() {
                 $rollback();
                 return false;
             }
-            $res[$token] = array('qty' => $qty, 'expires' => $now + 900,
-                'order_id' => isset($res[$token]['order_id']) ? (int)$res[$token]['order_id'] : 0);
-            if (!lyf_stock_res_save_verified($g, $res, $token, $qty, $now + 900)) {
+            $version = ($prev !== null && isset($prev['version']) ? (int)$prev['version'] : 0) + 1;
+            $res[$key] = array(
+                'qty' => $qty, 'expires' => $now + 900, 'order_id' => 0,
+                'owner' => (string)$token, 'fingerprint' => $fingerprint,
+                'version' => $version,
+                'created' => ($prev !== null && isset($prev['created'])) ? (int)$prev['created'] : $now,
+                'claimed_at' => $mode === 'claim' ? $now
+                    : (isset($prev['claimed_at']) ? (int)$prev['claimed_at'] : 0),
+                'claim_id' => $mode === 'claim' ? $claim_id
+                    : (isset($prev['claim_id']) ? (string)$prev['claim_id'] : ''),
+            );
+            if (!lyf_stock_res_save_verified($g, $res, $key, $qty, $now + 900, 0)) {
                 lyf_stock_lock_release($g, $owner); $owner = null;
                 $rollback(); return false; // write failed: fail closed
             }
-            $done[] = array('g' => $g, 'prev' => $prev);
+            $done[] = array('g' => $g, 'prev' => $prev, 'version' => $version);
         } finally { if ($owner) lyf_stock_lock_release($g, $owner); }
+    }
+    $GLOBALS['lyf_res_attempt_key'] = $key;
+    $GLOBALS['lyf_res_attempt_fingerprint'] = $fingerprint;
+    $GLOBALS['lyf_res_attempt_created'] = $created;
+    $GLOBALS['lyf_res_attempt_bound'] = false;
+    if ($mode === 'claim') {
+        $GLOBALS['lyf_res_claim_id'] = $claim_id;
+        if (empty($GLOBALS['lyf_res_shutdown_registered'])) {
+            $GLOBALS['lyf_res_shutdown_registered'] = true;
+            register_shutdown_function('lyf_stock_res_shutdown');
+        }
     }
     return true;
 }
@@ -769,7 +928,14 @@ function lyf_stock_bind_compensate($order_id,$token){
             error_log(sprintf('[lyf-stock] bind compensate group=%d lock FAILED order=%d',(int)$g[0],(int)$order_id)); continue; }
         try{
             $res=lyf_stock_res_load($g);
-            if(isset($res[$token])){
+            if(isset($res[$token]) && !empty($res[$token]['order_id'])
+                && (int)$res[$token]['order_id']!==(int)$order_id){
+                // Attempt already bound to a different order (GPT
+                // aa86352 P1-2): never steal it; protection for THIS
+                // order is not verified by this entry.
+                $groups_ok=false;
+                error_log(sprintf('[lyf-stock] bind compensate group=%d attempt bound to order=%d, NOT stealing for order=%d',(int)$g[0],(int)$res[$token]['order_id'],(int)$order_id));
+            } elseif(isset($res[$token])){
                 $held=true;
                 $res[$token]['order_id']=(int)$order_id;
                 $res[$token]['expires']=time()+7200;
@@ -842,6 +1008,11 @@ add_action('lyf_stock_bind_retry',function($order_id,$token){
             try{
                 $res=lyf_stock_res_load($g);
                 if(!isset($res[$token])){ $group_ok=true; break; } // nothing held here
+                if(!empty($res[$token]['order_id'])
+                    && (int)$res[$token]['order_id']!==(int)$order_id){
+                    error_log(sprintf('[lyf-stock] bind retry group=%d attempt bound to order=%d, NOT stealing for order=%d',(int)$g[0],(int)$res[$token]['order_id'],(int)$order_id));
+                    break; // group_ok stays false; pending retained
+                }
                 $qty=(int)$res[$token]['qty']; $expires=time()+7200;
                 $res[$token]['order_id']=(int)$order_id;
                 $res[$token]['expires']=$expires;
@@ -872,7 +1043,30 @@ add_action('lyf_stock_bind_retry',function($order_id,$token){
     }
 },10,2);
 function lyf_stock_res_bind_order($order_id) {
+    // Bind THIS checkout attempt's reservation (GPT aa86352 P1-2):
+    // the attempt key reserved in this request, or -- when order
+    // creation is a later request (Express approval) -- the oldest
+    // unbound attempt owned by this session token, claimed atomically
+    // under each group lock. An entry already bound to a DIFFERENT
+    // order is never overwritten; that order keeps its reservation
+    // and this one goes to compensation + manual-review logging.
     $token = lyf_stock_res_token();
+    $key = !empty($GLOBALS['lyf_res_attempt_key'])
+        ? $GLOBALS['lyf_res_attempt_key'] : null;
+    if ($key === null) {
+        $best = null; $best_created = null;
+        foreach (lyf_stock_groups() as $g) {
+            foreach (lyf_stock_res_load($g) as $k => $e) {
+                if (lyf_stock_res_owner($k, $e) !== (string)$token) continue;
+                if (!empty($e['order_id'])) continue;
+                $created = isset($e['created']) ? (int)$e['created'] : 0;
+                if ($best === null || $created < $best_created) {
+                    $best = $k; $best_created = $created;
+                }
+            }
+        }
+        $key = $best !== null ? $best : $token; // legacy token-keyed entry
+    }
     foreach (lyf_stock_groups() as $g) {
         $bound = false;
         for ($attempt = 0; $attempt < 3 && !$bound; $attempt++) {
@@ -880,25 +1074,41 @@ function lyf_stock_res_bind_order($order_id) {
             if ($owner === null) { usleep(200000); continue; } // retry, never silent-skip
             try {
                 $res = lyf_stock_res_load($g);
-                if (!isset($res[$token])) { $bound = true; break; } // nothing to bind
-                $qty = (int)$res[$token]['qty'];
+                if (!isset($res[$key])) { $bound = true; break; } // nothing to bind
+                $existing = isset($res[$key]['order_id']) ? (int)$res[$key]['order_id'] : 0;
+                if ($existing === (int)$order_id) { $bound = true; break; }
+                if ($existing > 0) {
+                    error_log(sprintf('[lyf-stock] bind_order group=%d attempt already bound to order=%d, NOT stealing for order=%d',
+                        (int)$g[0], $existing, (int)$order_id));
+                    break; // bound stays false -> compensation below
+                }
+                $qty = (int)$res[$key]['qty'];
                 $expires = time() + 7200;
-                $res[$token]['order_id'] = (int)$order_id;
-                $res[$token]['expires'] = $expires;
-                // Verified write: read back token/qty/expires/order_id.
-                if (lyf_stock_res_save_verified($g, $res, $token, $qty, $expires)) {
+                $res[$key]['order_id'] = (int)$order_id;
+                $res[$key]['expires'] = $expires;
+                $res[$key]['claimed_at'] = 0;
+                $res[$key]['claim_id'] = '';
+                $res[$key]['version'] = (isset($res[$key]['version']) ? (int)$res[$key]['version'] : 0) + 1;
+                // Verified write: read back key/qty/expires/order_id.
+                if (lyf_stock_res_save_verified($g, $res, $key, $qty, $expires, (int)$order_id)) {
                     $check = lyf_stock_res_load($g);
-                    $bound = isset($check[$token])
-                        && (int)$check[$token]['order_id'] === (int)$order_id;
+                    $bound = isset($check[$key])
+                        && (int)$check[$key]['order_id'] === (int)$order_id;
                 }
             } finally { lyf_stock_lock_release($g, $owner); }
             if (!$bound) usleep(200000);
         }
         if (!$bound) {
             error_log(sprintf('[lyf-stock] bind_order failed group=%d order=%d after retries; compensating', (int)$g[0], (int)$order_id));
-            lyf_stock_bind_compensate($order_id, $token); // registry+sweep protection+scheduled retry, never log-only
+            lyf_stock_bind_compensate($order_id, $key); // registry+sweep protection+scheduled retry, never log-only
         }
     }
+    // This attempt is consumed; the next checkout starts fresh.
+    $GLOBALS['lyf_res_attempt_bound'] = true;
+    $GLOBALS['lyf_res_attempt_key'] = null;
+    $GLOBALS['lyf_res_attempt_fingerprint'] = null;
+    $GLOBALS['lyf_res_attempt_created'] = false;
+    $GLOBALS['lyf_res_claim_id'] = null;
     // Isolate this order's reservation from the session's next checkout.
     lyf_stock_res_token_rotate();
 }
@@ -977,7 +1187,7 @@ add_action('lyf_stock_res_release_retry', function($order_id) {
     lyf_stock_res_release_order($order_id);
 }, 10, 1);
 add_action('woocommerce_checkout_process', function() {
-    if (!lyf_stock_reserve_cart()) {
+    if (!lyf_stock_reserve_cart('claim')) {
         $msg = __('Sorry, there is not enough stock available.', 'woocommerce');
         if (function_exists('wc_add_notice')
             && (!function_exists('wc_has_notice') || !wc_has_notice($msg, 'error'))) {
@@ -986,7 +1196,7 @@ add_action('woocommerce_checkout_process', function() {
     }
 }, 15);
 add_action('woocommerce_store_api_checkout_update_order_from_request', function($order, $request) {
-    if (!lyf_stock_reserve_cart()) {
+    if (!lyf_stock_reserve_cart('claim')) {
         $msg = __('Sorry, there is not enough stock available.', 'woocommerce');
         if (class_exists('Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
             throw new Automattic\WooCommerce\StoreApi\Exceptions\RouteException(

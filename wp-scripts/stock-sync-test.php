@@ -318,4 +318,79 @@ $GLOBALS['lyf_fail_registry_write'] = false;
 $GLOBALS['lyf_fail_order_meta'] = false;
 $GLOBALS['lyf_fail_res_write'] = false;
 
+// 11) Per-attempt reservations (GPT aa86352 P1-2): same session, two
+// tabs racing for the last unit must NOT share one reservation slot.
+class LyfTestResSession { public $d = array();
+    public function get($k, $def = null) { return array_key_exists($k, $this->d) ? $this->d[$k] : $def; }
+    public function set($k, $v) { $this->d[$k] = $v; } }
+class LyfTestResCart { public $items = array();
+    public function get_cart() { return $this->items; } }
+class LyfTestResWC { public $session; public $cart;
+    public function __construct() { $this->session = new LyfTestResSession(); $this->cart = new LyfTestResCart(); } }
+$GLOBALS['lyf_wc_obj'] = new LyfTestResWC();
+function WC() { return isset($GLOBALS['lyf_wc_obj']) ? $GLOBALS['lyf_wc_obj'] : null; }
+function is_ssl() { return true; }
+$GLOBALS['lyf_wc_obj']->session->set('lyf_res_token', 'sess-shared');
+$GLOBALS['lyf_res_token_cached'] = null;
+$GLOBALS['lyf_wc_obj']->cart->items = array(array('product_id' => 10, 'variation_id' => 0, 'quantity' => 1));
+$GLOBALS['lyf_postmeta'] = array(
+    10 => array('_stock' => 1), 31 => array('_stock' => 1), 32 => array('_stock' => 1));
+$GLOBALS['lyf_opts'] = array(); $GLOBALS['lyf_order_meta'] = array();
+lyf_stock_res_reset_request_state();
+// Tab A Express create: new attempt wins the last unit.
+lyf_check('tab A create reserves last unit', lyf_stock_reserve_cart('new') === true);
+$key_a = $GLOBALS['lyf_res_attempt_key'];
+lyf_check('attempt key is per-attempt', strpos($key_a, 'sess-shared#') === 0);
+lyf_check('one reservation entry', count($GLOBALS['lyf_opts']['lyf_stock_res_10']) === 1);
+// Tab B (same session token, fresh request) Express create: counts
+// tab A's attempt as taken and is refused -- the old shared-token
+// code overwrote tab A's entry and let both through.
+lyf_stock_res_reset_request_state();
+lyf_check('tab B create refused last unit', lyf_stock_reserve_cart('new') === false);
+lyf_check('tab A entry not overwritten',
+    isset($GLOBALS['lyf_opts']['lyf_stock_res_10'][$key_a])
+    && count($GLOBALS['lyf_opts']['lyf_stock_res_10']) === 1);
+// Express patch reuses tab A's attempt instead of double-reserving.
+lyf_stock_res_reset_request_state();
+lyf_check('patch reuses attempt', lyf_stock_reserve_cart('reuse') === true);
+lyf_check('patch same attempt key', $GLOBALS['lyf_res_attempt_key'] === $key_a);
+lyf_check('patch still one entry', count($GLOBALS['lyf_opts']['lyf_stock_res_10']) === 1);
+// Classic checkout tab 1 claims the attempt; tab 2 cannot reuse a
+// freshly claimed attempt and its new attempt is refused.
+lyf_stock_res_reset_request_state();
+lyf_check('classic tab1 claims attempt', lyf_stock_reserve_cart('claim') === true);
+lyf_stock_res_reset_request_state();
+lyf_check('classic tab2 refused claimed last unit', lyf_stock_reserve_cart('claim') === false);
+// Order creation in a later request binds the oldest unbound attempt.
+lyf_stock_res_reset_request_state();
+lyf_stock_res_bind_order(901);
+lyf_check('bind claims attempt for order',
+    (int)$GLOBALS['lyf_opts']['lyf_stock_res_10'][$key_a]['order_id'] === 901);
+// Cart object missing: fail closed, never silent success (P2-3).
+$GLOBALS['lyf_wc_obj']->cart = null;
+lyf_stock_res_reset_request_state();
+lyf_check('missing cart fails closed', lyf_stock_reserve_cart('new') === false);
+$GLOBALS['lyf_wc_obj']->cart = new LyfTestResCart();
+$GLOBALS['lyf_wc_obj']->cart->items = array(array('product_id' => 10, 'variation_id' => 0, 'quantity' => 1));
+// Rollback version CAS: a newer request's entry is never overwritten.
+$GLOBALS['lyf_opts'] = array('lyf_stock_res_10' => array(
+    'keyX' => array('qty' => 1, 'expires' => time() + 900, 'order_id' => 0, 'version' => 5)));
+lyf_check('rollback stale version refused',
+    lyf_stock_res_rollback_entry(array(10, 31, 32), 'keyX', null, 3) === false);
+lyf_check('rollback stale version entry intact',
+    isset($GLOBALS['lyf_opts']['lyf_stock_res_10']['keyX']));
+lyf_check('rollback matching version removes',
+    lyf_stock_res_rollback_entry(array(10, 31, 32), 'keyX', null, 5) === true);
+lyf_check('rollback matching version entry gone',
+    !isset($GLOBALS['lyf_opts']['lyf_stock_res_10']['keyX']));
+// Bind never steals an attempt bound to a different order.
+$GLOBALS['lyf_opts'] = array('lyf_stock_res_10' => array(
+    'keyY' => array('qty' => 1, 'expires' => time() + 900, 'order_id' => 902, 'version' => 2)));
+$GLOBALS['lyf_order_meta'] = array(); $GLOBALS['lyf_scheduled'] = array();
+lyf_stock_res_reset_request_state();
+$GLOBALS['lyf_res_attempt_key'] = 'keyY';
+lyf_stock_res_bind_order(903);
+lyf_check('bind does not steal other order reservation',
+    (int)$GLOBALS['lyf_opts']['lyf_stock_res_10']['keyY']['order_id'] === 902);
+
 exit($fail ? 1 : 0);
