@@ -193,7 +193,11 @@ add_action('woocommerce_payment_complete', function($order_id){
     // relabel an estimate as charged.
     $capture = apply_filters('lyf_paypal_capture_amount_usd', null, $order);
     if ($capture === null) {
-        foreach (array('_lyf_paypal_capture_amount_usd','_ppcp_capture_amount','_paypal_capture_amount') as $k) {
+        // GPT 3dbd1f7 P1-3: only meta whose name proves USD (written by
+        // lyf_pp_record_capture from verified capture data) is trusted.
+        // _ppcp_capture_amount/_paypal_capture_amount scalars carry no
+        // currency proof and are NOT read.
+        foreach (array('_lyf_paypal_capture_amount_usd') as $k) {
             $v = $order->get_meta($k);
             if ($v !== '' && is_numeric($v)) { $capture = $v; break; }
         }
@@ -226,6 +230,7 @@ add_action('woocommerce_payment_complete', function($order_id){
 function lyf_pp_parse_capture_response($body){
     $d=is_string($body)?json_decode($body,true):$body;
     if(!is_array($d) || empty($d['purchase_units']) || !is_array($d['purchase_units'])) return null;
+    $total=0.0; $ids=array(); $custom=''; $invoice='';
     foreach($d['purchase_units'] as $pu){
         if(!is_array($pu)) continue;
         $caps=isset($pu['payments']['captures'])&&is_array($pu['payments']['captures'])
@@ -233,20 +238,37 @@ function lyf_pp_parse_capture_response($body){
         foreach($caps as $cap){
             if(!is_array($cap) || ($cap['status']??'')!=='COMPLETED') continue;
             $amt=$cap['amount']??null;
+            // Currency must be explicit USD and capture id present;
+            // anything else is not verified USD evidence (P1-3).
             if(!is_array($amt) || ($amt['currency_code']??'')!=='USD'
-               || !isset($amt['value']) || !is_numeric($amt['value']) || (float)$amt['value']<=0) continue;
-            return array('amount'=>number_format((float)$amt['value'],2,'.',''),
-                'currency'=>'USD','capture_id'=>(string)($cap['id']??''),
-                'custom_id'=>(string)($pu['custom_id']??($cap['custom_id']??'')),
-                'invoice_id'=>(string)($pu['invoice_id']??''),
-                'paypal_order_id'=>(string)($d['id']??''));
+               || !isset($amt['value']) || !is_numeric($amt['value']) || (float)$amt['value']<=0
+               || empty($cap['id'])) continue;
+            $total+=(float)$amt['value']; $ids[]=(string)$cap['id'];
+            if($custom==='') $custom=(string)($pu['custom_id']??($cap['custom_id']??''));
+            if($invoice==='') $invoice=(string)($pu['invoice_id']??'');
         }
     }
-    return null;
+    if($total<=0 || !$ids) return null;
+    return array('amount'=>number_format($total,2,'.',''),
+        'currency'=>'USD','capture_id'=>implode(',',$ids),
+        'custom_id'=>$custom,'invoice_id'=>$invoice,
+        'paypal_order_id'=>(string)($d['id']??''));
 }
 function lyf_pp_record_capture($order,$cap){
     if(!$order || !is_array($cap) || empty($cap['amount'])) return false;
-    if($order->get_meta('_lyf_paypal_charged_amount_usd')) return true; // idempotent
+    // Never record unverified currency/amount as USD charged (P1-3).
+    if(($cap['currency']??'')!=='USD' || !is_numeric($cap['amount'])
+       || (float)$cap['amount']<=0) return false;
+    $cap['amount']=number_format((float)$cap['amount'],2,'.','');
+    $existing=(string)$order->get_meta('_lyf_paypal_charged_amount_usd');
+    if($existing!==''){
+        // Idempotent for the same capture; a different amount is a
+        // conflict to reconcile manually, never silently overwritten.
+        if($existing===$cap['amount']) return true;
+        error_log(sprintf('[lyf-pp] capture amount conflict order=%d recorded=%s new=%s; keeping recorded',
+            (int)$order->get_id(),$existing,$cap['amount']));
+        return false;
+    }
     $txn=(string)($cap['capture_id']??'');
     if($txn==='' && method_exists($order,'get_transaction_id')) $txn=(string)$order->get_transaction_id();
     if($txn==='') return false;
@@ -260,21 +282,23 @@ function lyf_pp_record_capture($order,$cap){
     return $fresh && (string)$fresh->get_meta('_lyf_paypal_charged_amount_usd')===(string)$cap['amount'];
 }
 function lyf_pp_capture_from_fee_meta($order){
-    // PPCP webhook writes _ppcp_paypal_fees (array value/currency or
-    // scalar) and payout meta; gross only when BOTH present in USD.
+    // PPCP webhook writes _ppcp_paypal_fees + payout meta; gross =
+    // fee + payout ONLY when BOTH carry explicit USD currency.
+    // GPT 3dbd1f7 P1-3: a bare number proves no currency -- scalar
+    // fee/payout and arrays without currency_code/currency are
+    // rejected and the order stays unverified.
     $fee=$order->get_meta('_ppcp_paypal_fees');
-    $fee_val=null; $fee_cur='USD';
-    if(is_array($fee)){ $fee_val=$fee['value']??null; $fee_cur=$fee['currency_code']??($fee['currency']??'USD'); }
-    elseif(is_numeric($fee)) $fee_val=$fee;
+    if(!is_array($fee) || !isset($fee['value']) || !is_numeric($fee['value'])) return null;
+    $fee_cur=$fee['currency_code']??($fee['currency']??null);
+    if($fee_cur!=='USD') return null;
     $payout=null;
     foreach(array('_ppcp_paypal_payout','_ppcp_paypal_net','_paypal_payout') as $k){
         $v=$order->get_meta($k);
-        if(is_array($v) && isset($v['value']) && (($v['currency_code']??'USD')==='USD')){ $payout=$v['value']; break; }
-        if(is_numeric($v)){ $payout=$v; break; }
+        if(is_array($v) && isset($v['value']) && is_numeric($v['value'])
+           && (($v['currency_code']??($v['currency']??null))==='USD')){ $payout=$v['value']; break; }
     }
-    if($fee_val===null || $payout===null || $fee_cur!=='USD'
-       || !is_numeric($fee_val) || !is_numeric($payout)) return null;
-    $gross=round((float)$fee_val+(float)$payout,2);
+    if($payout===null) return null;
+    $gross=round((float)$fee['value']+(float)$payout,2);
     if($gross<=0) return null;
     return array('amount'=>number_format($gross,2,'.',''),'currency'=>'USD',
         'capture_id'=>method_exists($order,'get_transaction_id')?(string)$order->get_transaction_id():'');
@@ -328,8 +352,12 @@ add_action('woocommerce_review_order_before_payment', function(){
  *    PCCC meta takes it from session or is rejected.
  * ============================================================ */
 function lyf_pp_valid_pccc($v){
+    // PCCC (P+12 digits) or passport number for foreign recipients
+    // without a PCCC (GPT 3dbd1f7 P1-2, two-store sync with Shopify).
     $v = strtoupper(trim((string)$v));
-    return preg_match('/^P[0-9]{12}$/', $v) === 1 ? $v : '';
+    if (preg_match('/^P[0-9]{12}$/', $v) === 1) return $v;
+    if (preg_match('/^[A-Z0-9]{6,20}$/', $v) === 1 && preg_match('/[0-9]/', $v)) return $v;
+    return '';
 }
 function lyf_pp_session_pccc(){
     if (!function_exists('WC') || !WC() || !WC()->session) return '';
@@ -449,11 +477,11 @@ add_action('wp_footer', function(){
         var v=$('#billing_pccc').val()||$('#lyf_cart_pccc').val()||'';
         return v.toString().trim().toUpperCase();
       }
-      function valid(v){ return /^P[0-9]{12}$/.test(v); }
+      function valid(v){ return /^P[0-9]{12}$/.test(v) || (/^[A-Z0-9]{6,20}$/.test(v) && /[0-9]/.test(v)); }
       if ($('#lyf_cart_pccc').length===0 && $('#billing_pccc').length===0) {
         $('.ppc-button-wrapper, #ppc-button-ppcp-gateway, .wc-block-components-express-payment')
-          .first().before('<p class="lyf-cart-pccc"><label>개인통관고유부호 (PCCC) *<br>'+
-            '<input type="text" id="lyf_cart_pccc" maxlength="13" placeholder="P123456789012" '+
+          .first().before('<p class="lyf-cart-pccc"><label>개인통관고유부호 (PCCC) / 여권번호 *<br>'+
+            '<input type="text" id="lyf_cart_pccc" maxlength="20" placeholder="P123456789012" '+
             'style="width:100%;padding:10px"></label></p>');
       }
       $(document).on('input', '#billing_pccc, #lyf_cart_pccc', function(){ saved=false; });
@@ -464,7 +492,7 @@ add_action('wp_footer', function(){
         var v=pcccVal();
         if(!valid(v)){
           e.preventDefault(); e.stopPropagation();
-          alert('개인통관고유부호(PCCC)를 먼저 입력해 주세요. P로 시작하는 13자리입니다.');
+          alert('개인통관고유부호(PCCC, P+숫자 12자리) 또는 여권번호를 먼저 입력해 주세요.');
           ($('#billing_pccc').length?$('#billing_pccc'):$('#lyf_cart_pccc')).focus();
           return;
         }

@@ -597,14 +597,18 @@ function lyf_stock_res_token_rotate() {
     if (!headers_sent()) setcookie('lyf_res_tok', $t, time()+86400, '/', '', is_ssl(), true);
     return $GLOBALS['lyf_res_token_cached'] = 'anon-' . $t;
 }
-function lyf_stock_res_save_verified($group, $res, $token, $qty, $expires = null) {
+function lyf_stock_res_save_verified($group, $res, $token, $qty, $expires = null, $order_id = null) {
     update_option(lyf_stock_res_key($group), $res, false);
     $back = lyf_stock_res_load($group);
     if ($qty === null) return !isset($back[$token]); // removal verified
+    // order_id verified too when binding (GPT 3dbd1f7 P2-4 adjacent):
+    // qty+expires alone could pass with a stale/unbound entry.
     return isset($back[$token]) && (int)$back[$token]['qty'] === (int)$qty
         && isset($back[$token]['expires'])
         && ($expires === null ? $back[$token]['expires'] >= time()
-                              : (int)$back[$token]['expires'] === (int)$expires);
+                              : (int)$back[$token]['expires'] === (int)$expires)
+        && ($order_id === null
+            || (isset($back[$token]['order_id']) && (int)$back[$token]['order_id'] === (int)$order_id));
 }
 function lyf_stock_res_load($group) {
     if (function_exists('wp_cache_delete')) wp_cache_delete(lyf_stock_res_key($group), 'options');
@@ -769,7 +773,7 @@ function lyf_stock_bind_compensate($order_id,$token){
                 $held=true;
                 $res[$token]['order_id']=(int)$order_id;
                 $res[$token]['expires']=time()+7200;
-                if(!lyf_stock_res_save_verified($g,$res,$token,(int)$res[$token]['qty'],$res[$token]['expires'])){
+                if(!lyf_stock_res_save_verified($g,$res,$token,(int)$res[$token]['qty'],$res[$token]['expires'],(int)$order_id)){
                     $groups_ok=false;
                     error_log(sprintf('[lyf-stock] bind compensate group=%d extension NOT verified order=%d',(int)$g[0],(int)$order_id));
                 }
@@ -841,7 +845,7 @@ add_action('lyf_stock_bind_retry',function($order_id,$token){
                 $qty=(int)$res[$token]['qty']; $expires=time()+7200;
                 $res[$token]['order_id']=(int)$order_id;
                 $res[$token]['expires']=$expires;
-                if(lyf_stock_res_save_verified($g,$res,$token,$qty,$expires)){
+                if(lyf_stock_res_save_verified($g,$res,$token,$qty,$expires,(int)$order_id)){
                     $check=lyf_stock_res_load($g);
                     $group_ok=isset($check[$token])
                         && (int)$check[$token]['order_id']===(int)$order_id

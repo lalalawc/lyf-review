@@ -97,3 +97,9 @@
 - ✅文档/脚本 #3原生落库与权限保留口径 #8/#10 ACCEPTANCE-CHECKLIST #9 prod-hash-compare
 - 👤部署启用 #6 Function CLI部署+后台激活+绕过测；CI网页启用；VM部署php实跑；主题发布
 - ⏳ 真实PayPal capture/退款、并发抢最后一件、Snippet#9 DB diff、合规
+
+## GPT 3dbd1f7 销账（代码待部署）
+- ✅ P1-1 src/index.js 入口+模板别名；P1-2 护照两店放行；P1-3 PayPal
+  币种显式 USD 才 verified；P2-1/P2-2 购物车去重复收集/自选国家；
+  P2-3/P2-4 capture+compensate 失败注入测试入仓；P2-5 pycache 删除
+- 👤 P2-6 CI 网页启用；P2-7 VM/主题/Function/PayPal/并发真实验收

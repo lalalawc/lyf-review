@@ -23,6 +23,18 @@ check("cart step not blocked", blocked({ buyerJourney: { step: "CART_INTERACTION
   cart: { ...kr } }), false);
 check("checkout interaction not blocked", blocked({
   buyerJourney: { step: "CHECKOUT_INTERACTION" }, cart: { ...kr } }), false);
+// Passport numbers (GPT 3dbd1f7 P1-2): foreign buyers without a PCCC
+// enter their passport in the native field; must not be blocked.
+check("KR passport passes", blocked({ ...done, cart: { ...kr,
+  localizedFields: [{ key: "SHIPPING_CREDENTIAL_KR", value: "M12345678" }] } }), false);
+check("KR numeric passport passes", blocked({ ...done, cart: { ...kr,
+  localizedFields: [{ key: "SHIPPING_CREDENTIAL_KR", value: "123456789" }] } }), false);
+check("KR short junk blocked", blocked({ ...done, cart: { ...kr,
+  localizedFields: [{ key: "SHIPPING_CREDENTIAL_KR", value: "ABC12" }] } }), true);
+check("KR letters-only blocked", blocked({ ...done, cart: { ...kr,
+  localizedFields: [{ key: "SHIPPING_CREDENTIAL_KR", value: "ABCDEFGH" }] } }), true);
+check("KR empty blocked", blocked({ ...done, cart: { ...kr,
+  localizedFields: [{ key: "SHIPPING_CREDENTIAL_KR", value: "  " }] } }), true);
 const err = run({ ...done, cart: { ...kr } }).operations[0].validationAdd.errors[0];
 check("error target singular localizedField", err.target,
   "$.cart.localizedField.SHIPPING_CREDENTIAL_KR");

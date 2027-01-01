@@ -1,0 +1,16 @@
+query Input {
+  buyerJourney {
+    step
+  }
+  cart {
+    localizedFields(keys: [SHIPPING_CREDENTIAL_KR]) {
+      key
+      value
+    }
+    deliveryGroups {
+      deliveryAddress {
+        countryCode
+      }
+    }
+  }
+}

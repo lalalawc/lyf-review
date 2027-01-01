@@ -93,7 +93,7 @@ if (!function_exists('lyf_t')) {
             'pccc_desc' => array(
                 'ko' => '해외직구 통관에 필요합니다. P로 시작하는 13자리, 수령인 본인 명의로 이름·휴대폰·우편번호와 일치해야 합니다. 이 화면은 형식만 확인하며 관세청 본인 일치 검증이 아닙니다.',
                 'ja' => '韓国向け通関に必要です。Pで始まる13桁の符号をご入力ください。',
-                'en' => 'Required for Korea customs. 13 characters starting with P, in the recipient name matching phone/postcode. Format check only; not customs identity verification.',
+                'en' => 'Required for Korea customs. PCCC: 13 characters starting with P, in the recipient name matching phone/postcode. Foreign recipients without a PCCC: enter passport number. Format check only; not customs identity verification.',
             ),
             'auth_label' => array(
                 'ko' => '관세청 일회성 인증번호 (해당 시)',
@@ -111,9 +111,9 @@ if (!function_exists('lyf_t')) {
                 'en' => 'Please enter your Personal Customs Clearance Code (PCCC).',
             ),
             'pccc_format_err' => array(
-                'ko' => '개인통관고유부호는 P로 시작하는 13자리(P+숫자 12자리)로 입력해 주세요.',
-                'ja' => 'PCCCはPで始まる13桁（P+数字12桁）でご入力ください。',
-                'en' => 'PCCC must start with P followed by 12 digits (13 characters total).',
+                'ko' => '개인통관고유부호(P+숫자 12자리) 또는 여권번호를 입력해 주세요.',
+                'ja' => 'PCCC（P+数字12桁）またはパスポート番号をご入力ください。',
+                'en' => 'Enter your PCCC (P followed by 12 digits) or your passport number.',
             ),
             'pccc_email_label' => array(
                 'ko' => '개인통관고유부호',
@@ -188,7 +188,12 @@ if (!function_exists('lyf_get_shipping_country')) {
 
 if (!function_exists('lyf_is_valid_pccc')) {
     function lyf_is_valid_pccc($value) {
-        return (bool) preg_match('/^P\d{12}\z/', (string) $value);
+        // PCCC (P+12 digits) or passport number for foreign recipients
+        // without a PCCC (GPT 3dbd1f7 P1-2; Shopify native field accepts
+        // passport, both stores must too). Format only either way.
+        $v = strtoupper(trim((string) $value));
+        if (preg_match('/^P\d{12}\z/', $v)) return true;
+        return (bool) (preg_match('/^[A-Z0-9]{6,20}\z/', $v) && preg_match('/[0-9]/', $v));
     }
 }
 
@@ -308,7 +313,7 @@ add_filter('woocommerce_checkout_fields', function ($fields) {
         'required'          => false, // 서버 검증에서 KR일 때만 강제
         'class'             => array('form-row-wide', 'lyf-kr-only'),
         'priority'          => 95,
-        'maxlength'         => 13,
+        'maxlength'         => 20,
         'custom_attributes' => array(
             'autocapitalize' => 'characters',
             'spellcheck'     => 'false',

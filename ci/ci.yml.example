@@ -46,9 +46,16 @@ jobs:
           grep -q 'SHIPPING_CREDENTIAL_KR' shopify-extensions/pccc-validation/src/run.graphql
           ! grep -q 'attribute(' shopify-extensions/pccc-validation/src/run.graphql
           grep -q 'localizedField.SHIPPING_CREDENTIAL_KR' shopify-extensions/pccc-validation/src/run.js
+          # GPT 3dbd1f7 P1-1: CLI auto-build entry must exist
+          test -f shopify-extensions/pccc-validation/src/index.js
+          grep -q 'export { run }' shopify-extensions/pccc-validation/src/index.js
           # NOTE: real Function build needs Shopify CLI + app auth:
           #   shopify app build / deploy -- cannot run in generic CI
           #   without store credentials; logic test above is not a build.
+      - name: No tracked Python bytecode (GPT 3dbd1f7 P2-5)
+        run: |
+          if git ls-files | grep -E '__pycache__|\.pyc$'; then
+            echo 'tracked .pyc found'; exit 1; fi
       - name: Deploy sync check
         run: bash wp-scripts/check-deploy-sync.sh
       - name: JSON templates parse

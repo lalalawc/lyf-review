@@ -8,6 +8,7 @@ function add_filter() {}
 function get_option($k, $d = false) { return array_key_exists($k, $GLOBALS['lyf_opts']) ? $GLOBALS['lyf_opts'][$k] : $d; }
 function update_option($k, $v, $a = null) {
     if ($k === 'lyf_stock_bind_pending' && !empty($GLOBALS['lyf_fail_registry_write'])) return false;
+    if (strpos($k, 'lyf_stock_res_') === 0 && !empty($GLOBALS['lyf_fail_res_write'])) return false;
     $GLOBALS['lyf_opts'][$k] = $v; return true;
 }
 function add_option($k, $v, $d = '', $a = null) {
@@ -16,16 +17,29 @@ function add_option($k, $v, $d = '', $a = null) {
 }
 function wp_cache_delete($k, $g = '') { return true; }
 function wp_next_scheduled($h, $args = array()) { return false; }
-function wp_schedule_single_event($t, $h, $args = array()) { $GLOBALS['lyf_scheduled'][] = $h; return true; }
+function wp_schedule_single_event($t, $h, $args = array()) {
+    $GLOBALS['lyf_scheduled'][] = $h;
+    $GLOBALS['lyf_scheduled_at'][] = array($h, $t, $args);
+    return true;
+}
 function wp_schedule_event($t, $r, $h) { return true; }
 class LyfTestOrder {
+    public $id;
+    public function __construct($id = 0) { $this->id = (int)$id; }
     public function get_status() { return $GLOBALS['lyf_order_status']; }
-    public function get_meta($k) { return ''; }
-    public function update_meta_data($k, $v) {}
-    public function delete_meta_data($k) {}
+    public function get_meta($k) {
+        return isset($GLOBALS['lyf_order_meta'][$this->id][$k])
+            ? $GLOBALS['lyf_order_meta'][$this->id][$k] : '';
+    }
+    public function update_meta_data($k, $v) {
+        if (!empty($GLOBALS['lyf_fail_order_meta'])) return;
+        $GLOBALS['lyf_order_meta'][$this->id][$k] = $v;
+    }
+    public function delete_meta_data($k) { unset($GLOBALS['lyf_order_meta'][$this->id][$k]); }
     public function save() {}
 }
-function wc_get_order($id) { return new LyfTestOrder(); }
+function wc_get_order($id) { return new LyfTestOrder($id); }
+function wp_unschedule_event($t, $h, $args = array()) { return true; }
 class LyfTestWpdb {
     public $options = 'wp_options'; public $postmeta = 'wp_postmeta';
     public $last_args = array();
@@ -230,4 +244,78 @@ $GLOBALS['lyf_opts'] = array(
 lyf_check('release by registry token succeeds', lyf_stock_res_release_order(701) === true);
 lyf_check('unbound reservation released', !isset($GLOBALS['lyf_opts']['lyf_stock_res_10']['tokX']));
 lyf_check('registry cleared after release', !isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['tokX']));
+
+// 10) Bind-compensate failure injection (GPT 3dbd1f7 P2-4):
+// protected only when a mechanism is read-back verified.
+function lyf_comp_setup($oid, $tok) {
+    $GLOBALS['lyf_opts'] = array(
+        'lyf_stock_res_10' => array($tok => array(
+            'qty' => 1, 'expires' => time() + 60, 'order_id' => 0)));
+    $GLOBALS['lyf_order_meta'] = array();
+    $GLOBALS['lyf_scheduled'] = array(); $GLOBALS['lyf_scheduled_at'] = array();
+    $GLOBALS['lyf_fail_registry_write'] = false;
+    $GLOBALS['lyf_fail_order_meta'] = false;
+    $GLOBALS['lyf_fail_res_write'] = false;
+    $GLOBALS['lyf_order_status'] = 'pending';
+}
+function lyf_retry_delay($oid, $tok) {
+    foreach ($GLOBALS['lyf_scheduled_at'] as $s) {
+        if ($s[0] === 'lyf_stock_bind_retry' && $s[2] === array($oid, $tok)) {
+            return $s[1] - time();
+        }
+    }
+    return null;
+}
+// a) All mechanisms work: protected, reservation bound+extended, 300s retry.
+lyf_comp_setup(801, 'tokC1');
+lyf_check('compensate all-ok protected', lyf_stock_bind_compensate(801, 'tokC1') === true);
+lyf_check('compensate binds reservation order',
+    (int)$GLOBALS['lyf_opts']['lyf_stock_res_10']['tokC1']['order_id'] === 801);
+lyf_check('compensate extends reservation',
+    $GLOBALS['lyf_opts']['lyf_stock_res_10']['tokC1']['expires'] > time() + 3600);
+$d = lyf_retry_delay(801, 'tokC1');
+lyf_check('compensate protected retry ~300s', $d !== null && $d > 240 && $d <= 300);
+// b) Registry write fails, meta+extension verified: still protected.
+lyf_comp_setup(802, 'tokC2');
+$GLOBALS['lyf_fail_registry_write'] = true;
+lyf_check('compensate registry-fail meta+ext protected',
+    lyf_stock_bind_compensate(802, 'tokC2') === true);
+lyf_check('compensate registry-fail meta recorded',
+    $GLOBALS['lyf_order_meta'][802]['_lyf_res_bind_pending'] === 'tokC2');
+// c) Registry + order meta both fail: NOT protected, 60s retry.
+lyf_comp_setup(803, 'tokC3');
+$GLOBALS['lyf_fail_registry_write'] = true;
+$GLOBALS['lyf_fail_order_meta'] = true;
+lyf_check('compensate registry+meta fail unprotected',
+    lyf_stock_bind_compensate(803, 'tokC3') === false);
+$d = lyf_retry_delay(803, 'tokC3');
+lyf_check('compensate unprotected retry ~60s', $d !== null && $d > 0 && $d <= 60);
+// d) Reservation extension write fails + registry fails: meta alone
+// does not protect (groups unverified) -> unprotected, 60s retry.
+lyf_comp_setup(804, 'tokC4');
+$GLOBALS['lyf_fail_registry_write'] = true;
+$GLOBALS['lyf_fail_res_write'] = true;
+lyf_check('compensate extension-fail unprotected',
+    lyf_stock_bind_compensate(804, 'tokC4') === false);
+lyf_check('compensate extension-fail keeps old expiry',
+    $GLOBALS['lyf_opts']['lyf_stock_res_10']['tokC4']['expires'] <= time() + 120);
+// e) Group lock held by another owner + registry fails: unprotected.
+lyf_comp_setup(805, 'tokC5');
+$GLOBALS['lyf_opts']['lyf_stock_lock_10'] = 'otherowner|' . time();
+$GLOBALS['lyf_fail_registry_write'] = true;
+lyf_check('compensate lock-fail unprotected',
+    lyf_stock_bind_compensate(805, 'tokC5') === false);
+// f) Everything fails at once: unprotected, retry still scheduled.
+lyf_comp_setup(806, 'tokC6');
+$GLOBALS['lyf_fail_registry_write'] = true;
+$GLOBALS['lyf_fail_order_meta'] = true;
+$GLOBALS['lyf_fail_res_write'] = true;
+lyf_check('compensate all-fail unprotected',
+    lyf_stock_bind_compensate(806, 'tokC6') === false);
+lyf_check('compensate all-fail retry scheduled',
+    lyf_retry_delay(806, 'tokC6') !== null);
+$GLOBALS['lyf_fail_registry_write'] = false;
+$GLOBALS['lyf_fail_order_meta'] = false;
+$GLOBALS['lyf_fail_res_write'] = false;
+
 exit($fail ? 1 : 0);

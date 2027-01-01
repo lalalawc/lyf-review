@@ -13,60 +13,24 @@
       <div style="height:100%;width:{{ lyf_pct }}%;background:#111;border-radius:4px;"></div>
     </div>
     {%- comment -%}
-      PCCC gate (GPT 22c0f21 P2): single container, single PCCC block.
-      Required ONLY for KR shipping (localization country); non-KR
-      buyers are never blocked. Submit/click save the cart attribute
-      first and only proceed after the save succeeds. Checkout-page
-      top Express still needs admin accelerated-checkout control or a
-      checkout validation extension -- ALL-ISSUES, not faked here.
+      PCCC notice only (GPT 3dbd1f7 P2-1/P2-2): the cart no longer
+      collects PCCC or a self-declared shipping country. Collecting it
+      here forced buyers to type it twice (cart + Shopify's native
+      checkout field) and the manual KR/OTHER selector could mis-block
+      non-KR buyers or wave KR buyers through. The native checkout
+      field (SHIPPING_CREDENTIAL_KR, PCCC or passport for foreign
+      buyers) + the checkout validation Function are the single
+      collection/enforcement point. Legacy forgeable/plaintext cart
+      attributes are cleared once below.
     {%- endcomment -%}
-    {%- comment -%} Cart cannot know final shipping country; localization is market context, NOT shipping country. Buyer declares shipping country here; PCCC enforced only for KR. Final server-side enforcement needs checkout validation extension / accelerated-checkout control (ALL-ISSUES). {%- endcomment -%}
-    <p style="margin:12px 0 4px;"><strong>배송 국가 / Shipping country</strong></p>
-    <select id="lyf-ship-country" style="width:100%;padding:10px;border:1px solid #ccc;border-radius:8px">
-      <option value="KR" selected>대한민국 (Korea)</option>
-      <option value="OTHER">Other country</option>
-    </select>
-    <div id="lyf-pccc-block">
-    <p style="margin:12px 0 4px;"><strong>개인통관고유부호(PCCC) *</strong></p>
-    <p style="margin:0 0 8px;">한국 배송 시 필수입니다. P로 시작하는 13자리(P+숫자 12자리), 수령인 본인 명의여야 하며 이름·휴대폰·우편번호와 일치해야 합니다. 이 화면에서는 형식만 확인하고 번호를 저장하지 않습니다. 결제 페이지 추가 정보란에 같은 번호를 다시 입력해 주세요. (형식 확인은 관세청 본인 일치 검증이 아닙니다.)
+    <p style="margin:12px 0 0;"><strong>개인통관고유부호(PCCC) 안내</strong><br>
+      한국 배송 주문은 결제 페이지 추가 정보란에 개인통관고유부호(PCCC, P+숫자 12자리)를 입력해 주세요. PCCC가 없는 외국인 수령인은 여권번호를 입력해 주세요. 수령인 본인 명의여야 하며 이름·휴대폰·우편번호와 일치해야 합니다. (형식 확인은 관세청 본인 일치 검증이 아닙니다.)
       <a href="/pages/pccc-guide">발급 방법 보기</a></p>
-        {%- comment -%} GPT 44c7219 #1: cart attributes are buyer-forgeable and are NOT written or trusted (no PCCC, no PCCC_provided, no ship_country). This block is UX/format guidance only; server enforcement is the checkout validation Function reading Shopify's native SHIPPING_CREDENTIAL_KR field. Legacy attributes are cleared once below. {%- endcomment -%}
-    <input type="text" id="lyf-cart-pccc" maxlength="13" placeholder="P123456789012" autocomplete="off" autocapitalize="characters" spellcheck="false"
-      style="width:100%;padding:10px;border:1px solid #ccc;border-radius:8px;text-transform:uppercase">
-    <p id="lyf-pccc-err" style="display:none;color:#c00;margin:6px 0 0;">PCCC를 P+숫자 12자리로 입력해 주세요.</p>
+    {% if cart.attributes['PCCC'] != blank or cart.attributes['PCCC_provided'] != blank or cart.attributes['ship_country'] != blank %}
     <script>
-    (function(){
-      var input=document.getElementById('lyf-cart-pccc'); if(!input) return; var country=document.getElementById('lyf-ship-country'), block=document.getElementById('lyf-pccc-block'); function isKR(){return !country||country.value==='KR';} function sync(){block.style.display=isKR()?'':'none';} sync();
-      var err=document.getElementById('lyf-pccc-err');
-      function val(){ return input.value.trim().toUpperCase(); }
-      function valid(){ return !isKR() || /^P[0-9]{12}$/.test(val()); }
-      // Local format gate only: nothing is saved to cart attributes.
-      // Clear any legacy forgeable/plaintext attributes once.
-      {% if cart.attributes['PCCC'] != blank or cart.attributes['PCCC_provided'] != blank or cart.attributes['ship_country'] != blank %}
       fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({attributes:{PCCC:'',PCCC_provided:'',ship_country:''}})}).catch(function(){});
-      {% endif %}
-      if(country)country.addEventListener('change',function(){ err.style.display='none'; sync(); });
-      input.addEventListener('input',function(){ err.style.display='none'; });
-      document.addEventListener('click',function(e){
-        var t=e.target.closest('[name="checkout"], .cart__checkout-button, .shopify-payment-button, .additional-checkout-buttons, [data-shopify="payment-button"]');
-        if(!t) return;
-        if(!valid()){ e.preventDefault(); e.stopPropagation(); err.style.display='block'; input.focus(); }
-      },true);
-      document.addEventListener('submit',function(e){
-        // Narrow gate (GPT 629e78f #4): intercept ONLY a checkout submit.
-        // Quantity update / remove submits share the /cart form and also
-        // contain a checkout button, so form contents prove nothing --
-        // the submitter must be the checkout button itself. A submit
-        // with no submitter (Enter in a quantity field) is not checkout.
-        var f=e.target, sub=e.submitter;
-        if(!sub || sub.name!=='checkout') return;
-        var action=''; try{ action=new URL(f.action,location.href).pathname; }catch(_){ return; }
-        if(action!=='/cart' && action!=='/checkout') return;
-        if(!valid()){ e.preventDefault(); err.style.display='block'; input.focus(); }
-      },true);
-    })();
     </script>
-    </div>
+    {% endif %}
   </div>
 {% endunless %}

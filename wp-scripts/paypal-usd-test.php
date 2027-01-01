@@ -132,4 +132,92 @@ try {
     ), 59900, 0));
     check('irreconcilable items blocked', 'no-throw', 'throw');
 } catch (Exception $e) { check('irreconcilable items blocked', 'throw', 'throw'); }
+
+// --- Capture ingestion (GPT 3dbd1f7 P1-3/P2-3): currency must be
+// explicit USD everywhere; unknown currency stays unverified. ---
+class LyfTestOrder {
+    public $meta = array(); public $id; public $txn = '';
+    public function __construct($id) { $this->id = $id; }
+    public function get_id() { return $this->id; }
+    public function get_meta($k) { return isset($this->meta[$k]) ? $this->meta[$k] : ''; }
+    public function update_meta_data($k, $v) { $this->meta[$k] = $v; }
+    public function add_order_note($n) {}
+    public function save() {}
+    public function get_transaction_id() { return $this->txn; }
+    public function get_currency() { return 'KRW'; }
+}
+$GLOBALS['lyf_orders'] = array();
+function wc_get_order($id) {
+    return isset($GLOBALS['lyf_orders'][$id]) ? $GLOBALS['lyf_orders'][$id] : null;
+}
+function lyf_cap_body($caps, $custom = '9001') {
+    return json_encode(array('id' => 'PPORDER1', 'purchase_units' => array(array(
+        'custom_id' => $custom,
+        'payments' => array('captures' => $caps)))));
+}
+$cap = lyf_pp_parse_capture_response(lyf_cap_body(array(array(
+    'id' => 'CAP1', 'status' => 'COMPLETED',
+    'amount' => array('currency_code' => 'USD', 'value' => '41.30')))));
+check('capture USD parsed', $cap['amount'], '41.30');
+check('capture id parsed', $cap['capture_id'], 'CAP1');
+check('capture custom_id parsed', $cap['custom_id'], '9001');
+// Multiple completed captures sum; pending/voided never count.
+$cap = lyf_pp_parse_capture_response(lyf_cap_body(array(
+    array('id' => 'CAP1', 'status' => 'COMPLETED',
+          'amount' => array('currency_code' => 'USD', 'value' => '10.00')),
+    array('id' => 'CAP2', 'status' => 'COMPLETED',
+          'amount' => array('currency_code' => 'USD', 'value' => '5.25')),
+    array('id' => 'CAP3', 'status' => 'PENDING',
+          'amount' => array('currency_code' => 'USD', 'value' => '99.00')))));
+check('captures summed, pending ignored', $cap['amount'], '15.25');
+check('capture KRW rejected', lyf_pp_parse_capture_response(lyf_cap_body(array(array(
+    'id' => 'CAP1', 'status' => 'COMPLETED',
+    'amount' => array('currency_code' => 'KRW', 'value' => '59900'))))), null);
+check('capture no currency rejected', lyf_pp_parse_capture_response(lyf_cap_body(array(array(
+    'id' => 'CAP1', 'status' => 'COMPLETED',
+    'amount' => array('value' => '41.30'))))), null);
+check('capture no id rejected', lyf_pp_parse_capture_response(lyf_cap_body(array(array(
+    'status' => 'COMPLETED',
+    'amount' => array('currency_code' => 'USD', 'value' => '41.30'))))), null);
+check('capture garbage body rejected', lyf_pp_parse_capture_response('not json'), null);
+// Record: verified only with USD + txn; idempotent same, conflict kept.
+$o = new LyfTestOrder(9001); $GLOBALS['lyf_orders'][9001] = $o;
+check('record capture ok', lyf_pp_record_capture($o, array(
+    'amount' => '41.30', 'currency' => 'USD', 'capture_id' => 'CAP1')), true);
+check('recorded charged USD', $o->get_meta('_lyf_paypal_charged_amount_usd'), '41.30');
+check('record same capture idempotent', lyf_pp_record_capture($o, array(
+    'amount' => '41.30', 'currency' => 'USD', 'capture_id' => 'CAP1')), true);
+check('record conflicting amount refused', lyf_pp_record_capture($o, array(
+    'amount' => '99.99', 'currency' => 'USD', 'capture_id' => 'CAP9')), false);
+check('conflict keeps recorded amount', $o->get_meta('_lyf_paypal_charged_amount_usd'), '41.30');
+$o2 = new LyfTestOrder(9002); $GLOBALS['lyf_orders'][9002] = $o2;
+check('record KRW refused', lyf_pp_record_capture($o2, array(
+    'amount' => '59900', 'currency' => 'KRW', 'capture_id' => 'CAP1')), false);
+check('record no currency refused', lyf_pp_record_capture($o2, array(
+    'amount' => '41.30', 'capture_id' => 'CAP1')), false);
+check('record no txn refused', lyf_pp_record_capture($o2, array(
+    'amount' => '41.30', 'currency' => 'USD', 'capture_id' => '')), false);
+check('refused records leave charged empty', $o2->get_meta('_lyf_paypal_charged_amount_usd'), '');
+// Fee/payout meta: explicit USD on BOTH sides or nothing (P1-3).
+$o3 = new LyfTestOrder(9003); $o3->txn = 'TXN3';
+$o3->meta['_ppcp_paypal_fees'] = array('value' => '1.30', 'currency_code' => 'USD');
+$o3->meta['_ppcp_paypal_payout'] = array('value' => '40.00', 'currency_code' => 'USD');
+$fee = lyf_pp_capture_from_fee_meta($o3);
+check('fee+payout USD gross', $fee['amount'], '41.30');
+$o3->meta['_ppcp_paypal_fees'] = '1.30'; // scalar: no currency proof
+check('scalar fee rejected', lyf_pp_capture_from_fee_meta($o3), null);
+$o3->meta['_ppcp_paypal_fees'] = array('value' => '1.30'); // no currency field
+check('fee without currency rejected', lyf_pp_capture_from_fee_meta($o3), null);
+$o3->meta['_ppcp_paypal_fees'] = array('value' => '1.30', 'currency_code' => 'USD');
+$o3->meta['_ppcp_paypal_payout'] = '40.00'; // scalar payout
+check('scalar payout rejected', lyf_pp_capture_from_fee_meta($o3), null);
+$o3->meta['_ppcp_paypal_payout'] = array('value' => '58000', 'currency_code' => 'KRW');
+check('KRW payout rejected', lyf_pp_capture_from_fee_meta($o3), null);
+unset($o3->meta['_ppcp_paypal_payout']);
+check('missing payout rejected', lyf_pp_capture_from_fee_meta($o3), null);
+// Passport credential (P1-2) in WP express guard validator.
+check('passport accepted', lyf_pp_valid_pccc('m12345678'), 'M12345678');
+check('short junk rejected', lyf_pp_valid_pccc('ABC12'), '');
+check('letters-only rejected', lyf_pp_valid_pccc('ABCDEFGH'), '');
+
 exit($fail ? 1 : 0);

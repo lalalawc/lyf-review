@@ -8,7 +8,10 @@ Express/direct-checkout is server-enforced before then + bypass tests.
 Rule (rewritten 44c7219): at CHECKOUT_COMPLETION only, if any delivery
 group shipping country is KR, Shopify's native localized field
 SHIPPING_CREDENTIAL_KR (checkout "Additional information" PCCC field)
-must match P+12 digits. Cart attributes (ship_country/PCCC_provided)
+must match P+12 digits, or a passport number (6-20 alphanumerics
+with a digit) for foreign nationals without a PCCC -- Shopify help
+says they enter their passport in this field, and a PCCC-only rule
+blocked them (GPT 3dbd1f7 P1-2). Cart attributes (ship_country/PCCC_provided)
 are buyer-forgeable via the Cart API and are NOT read or trusted --
 the previous attribute-based rule was bypassable and is removed.
 Earlier steps are not blocked (buyer has not reached the field yet).
@@ -16,9 +19,11 @@ Validation functions run server-side incl. express checkout.
 Error target: $.cart.localizedField.SHIPPING_CREDENTIAL_KR (singular;
 plural form silently drops the message per Shopify support 2026-07-30).
 Format only; customs identity (name/phone/postcode match) unverified.
-Foreign nationals without a PCCC (passport per Shopify help) will be
-blocked by the format rule -- owner decision needed before enabling
-if passport orders must be accepted; do not silently widen the regex.
+Entry point: src/index.js re-exports run from src/run.js (Shopify
+CLI auto-build requires src/index.js/.ts; GPT 3dbd1f7 P1-1). Canonical
+template aliases src/cart_validations_generate_run.js/.graphql point
+at the same single implementation. Real build still needs Shopify
+CLI + app auth (shopify app build/deploy); logic tests are not a build.
 
 Storage (#3): the native field value lands on the Shopify order
 (order details page, per Shopify help "Shipping to South Korea") in
@@ -31,8 +36,8 @@ store the full number.
 
 Deploy (owner/Shopify CLI, needs app + store auth):
   shopify app generate extension --template cart_checkout_validation
-  copy src/ + shopify.extension.toml (api_version 2026-01),
+  copy src/ (incl. index.js) + shopify.extension.toml (api_version 2026-01),
   shopify app deploy, activate validation with blockOnFailure=true,
   then bypass-test: forged cart attributes, direct /checkout,
-  PayPal Express, Shop Pay, KR valid/invalid/empty PCCC, non-KR.
+  PayPal Express, Shop Pay, KR valid/invalid/empty PCCC, KR passport, non-KR.
 Local logic test: node shopify-extensions/pccc-validation/test/run.test.mjs
