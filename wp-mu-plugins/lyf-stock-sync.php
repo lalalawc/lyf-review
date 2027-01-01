@@ -145,32 +145,31 @@ function lyf_stock_sync_to($product_id, $qty, $force_min = false) {
         if ($force_min) {
             $new = min($vals);
         } else {
+            // Per-sibling baselines (GPT ce8c138 P1): a single shared
+            // baseline cannot tell "KO and JA each sold 1" (10->9,9,10,
+            // truth 8) from a shared move, and the old all-agree /
+            // all-moved branches collapsed it to 9 (oversell). Now
+            // every sibling's delta vs ITS OWN baseline is summed:
+            // new = base + sum(value_i - baseline_i). Ambiguous bulk
+            // edits of all siblings undersell (conservative), never
+            // oversell; hourly force-min reconcile re-baselines.
+            $map = get_option(lyf_stock_last_key($g) . '_map', null);
             $last = get_option(lyf_stock_last_key($g), null);
-            if ($last === null || $last === '' || !is_numeric($last)) {
-                // First sync / no baseline: baseline at the minimum, then
-                // the triggering product's deviation is its delta (covers
-                // first manual restock 10 -> 100 with siblings still 10).
-                $last = min($vals);
-            }
-            $last = (int)$last;
-            if (count(array_unique($vals)) === 1) {
-                // Every sibling already agrees: that value is the truth
-                // regardless of a stale baseline.
-                $new = (int)reset($vals);
-            } elseif (min($vals) > $last || max($vals) < $last) {
-                // Every sibling moved the same way past the baseline
-                // (e.g. direct DB/import edit of all versions, then a
-                // sale): delta-summing would multiply-count the shared
-                // move. Re-baseline conservatively at the minimum.
-                $new = min($vals);
-            } else {
-                $new = $last;
-                foreach ($vals as $v) $new += ($v - $last);
+            $base = ($last === null || $last === '' || !is_numeric($last))
+                ? min($vals) : (int)$last;
+            $new = $base;
+            foreach ($vals as $id => $v) {
+                $b = (is_array($map) && isset($map[$id]) && is_numeric($map[$id]))
+                    ? (int)$map[$id] : $base;
+                $new += ($v - $b);
             }
         }
         lyf_stock_write_all($g, (int)$new);
-        // Baseline last, after writes: crash before this only undersells.
+        // Baselines last, after writes: crash before this only undersells.
         update_option(lyf_stock_last_key($g), (int)$new, false);
+        $map = array();
+        foreach ($g as $id) $map[$id] = (int)$new;
+        update_option(lyf_stock_last_key($g) . '_map', $map, false);
     } finally {
         $syncing = false;
         lyf_stock_lock_release($g, $owner);

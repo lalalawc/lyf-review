@@ -48,7 +48,7 @@ echo "rolled back mu-plugins from $BK/mu-plugins-before (wp-config untouched)"
 ls -la "\$MU"
 EOF
 chmod 700 "$BK/rollback.sh"; echo "rollback command: bash $BK/rollback.sh"
-trap 'echo "DEPLOY FAILED. Rollback: bash '"$BK"'/rollback.sh" >&2' ERR
+trap 'echo "DEPLOY FAILED, auto-rolling back" >&2; bash '"$BK"'/rollback.sh || echo "AUTO ROLLBACK FAILED, run manually: bash '"$BK"'/rollback.sh" >&2' ERR
 STAGE="$MU/.lyf-stage-$TS"; mkdir -p "$STAGE"
 for f in $FILES; do cp "$SRC/$f" "$STAGE/$f"; php -l "$STAGE/$f"; done
 # Move stale/duplicate lyf-*.php (incl. old lyf-fix.php / lyf-store-custom.php
@@ -70,5 +70,5 @@ for url in "https://store.littleyellowflower.com/" "https://store.littleyellowfl
   code=$(curl -sL --max-time 25 -o /dev/null -w "%{http_code}" "$url?lyf_deploy=$TS" || echo 000)
   echo "curl $url -> $code"; [ "$code" = 200 ] || FAIL=1
 done
-[ "$FAIL" = 0 ] || { echo "SMOKE FAIL. Rollback: bash $BK/rollback.sh" >&2; exit 1; }
+[ "$FAIL" = 0 ] || { echo "SMOKE FAIL, auto-rolling back" >&2; bash "$BK/rollback.sh"; exit 1; }
 echo "DEPLOY OK backup=$BK"
