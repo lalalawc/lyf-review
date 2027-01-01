@@ -19,6 +19,8 @@ $GLOBALS['lyf_wc'] = new LyfTestWC();
 function WC() { return $GLOBALS['lyf_wc']; }
 function lyf_pccc_encrypt($v) { return 'enc:' . $v; }
 function lyf_pccc_decrypt($v) { return strpos($v, 'enc:') === 0 ? substr($v, 4) : ''; }
+$GLOBALS['lyf_reserve_calls'] = 0; $GLOBALS['lyf_reserve_ok'] = true;
+function lyf_stock_reserve_cart() { $GLOBALS['lyf_reserve_calls']++; return $GLOBALS['lyf_reserve_ok']; }
 require dirname(__DIR__) . '/wp-mu-plugins/lyf-paypal-usd.php';
 $fail = 0;
 function check($name, $got, $want) { global $fail; $ok = ($got === $want); if (!$ok) $fail++;
@@ -219,5 +221,21 @@ check('missing payout rejected', lyf_pp_capture_from_fee_meta($o3), null);
 check('passport accepted', lyf_pp_valid_pccc('m12345678'), 'M12345678');
 check('short junk rejected', lyf_pp_valid_pccc('ABC12'), '');
 check('letters-only rejected', lyf_pp_valid_pccc('ABCDEFGH'), '');
+
+// Express stock reservation (GPT b5634805 P1-1): guard must reserve
+// before PayPal order creation; insufficient stock throws; a PCCC
+// rejection must NOT reserve (no 15-min block left behind).
+$us = array('purchase_units' => array(array('shipping' => array('address' => array('country_code' => 'US')))));
+$GLOBALS['lyf_reserve_calls'] = 0; $GLOBALS['lyf_reserve_ok'] = true;
+try { lyf_pp_express_guard($us); check('express reserve called', $GLOBALS['lyf_reserve_calls'], 1); }
+catch (Exception $e) { check('express reserve called', 'throw', 1); }
+$GLOBALS['lyf_reserve_ok'] = false;
+try { lyf_pp_express_guard($us); check('express insufficient stock blocked', 'no-throw', 'throw'); }
+catch (Exception $e) { check('express insufficient stock blocked', 'throw', 'throw'); }
+$GLOBALS['lyf_reserve_ok'] = true; $GLOBALS['lyf_reserve_calls'] = 0;
+$kr = array('purchase_units' => array(array('shipping' => array('address' => array('country_code' => 'KR')))));
+try { lyf_pp_express_guard($kr); check('KR no PCCC blocked before reserve', 'no-throw', 'throw'); }
+catch (Exception $e) { check('KR no PCCC blocked before reserve', 'throw', 'throw'); }
+check('PCCC rejection left no reservation', $GLOBALS['lyf_reserve_calls'], 0);
 
 exit($fail ? 1 : 0);

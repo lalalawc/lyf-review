@@ -49,6 +49,15 @@ jobs:
           # GPT 3dbd1f7 P1-1: CLI auto-build entry must exist
           test -f shopify-extensions/pccc-validation/src/index.js
           grep -q 'export { run }' shopify-extensions/pccc-validation/src/index.js
+          # GPT b5634805 P1-2: build deps must exist (package.json with
+          # @shopify/shopify_function + codegen config, schema.graphql)
+          test -f shopify-extensions/pccc-validation/package.json
+          test -f shopify-extensions/pccc-validation/schema.graphql
+          grep -q '@shopify/shopify_function' shopify-extensions/pccc-validation/package.json
+          grep -q '"codegen"' shopify-extensions/pccc-validation/package.json
+          grep -q 'SHIPPING_CREDENTIAL_KR' shopify-extensions/pccc-validation/schema.graphql
+          # GPT b5634805 P1-1: Express guard must reserve stock
+          grep -q 'lyf_stock_reserve_cart' wp-mu-plugins/lyf-paypal-usd.php
           # NOTE: real Function build needs Shopify CLI + app auth:
           #   shopify app build / deploy -- cannot run in generic CI
           #   without store credentials; logic test above is not a build.

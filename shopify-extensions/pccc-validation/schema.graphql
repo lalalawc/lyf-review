@@ -1,0 +1,68 @@
+# Cart and Checkout Validation Function API schema (api_version 2026-01),
+# subset covering this extension's input query and result shape.
+# `shopify app function typegen` regenerates types from this file;
+# refresh it from the CLI scaffold when bumping api_version.
+schema {
+  query: Input
+}
+
+type Input {
+  buyerJourney: BuyerJourney!
+  cart: Cart!
+}
+
+type BuyerJourney {
+  step: BuyerJourneyStep
+}
+
+enum BuyerJourneyStep {
+  CART_INTERACTION
+  CHECKOUT_INTERACTION
+  CHECKOUT_COMPLETION
+}
+
+type Cart {
+  localizedFields(keys: [LocalizedFieldKey!]): [LocalizedField!]!
+  deliveryGroups: [CartDeliveryGroup!]!
+}
+
+enum LocalizedFieldKey {
+  SHIPPING_CREDENTIAL_KR
+}
+
+type LocalizedField {
+  key: LocalizedFieldKey!
+  value: String
+}
+
+type CartDeliveryGroup {
+  deliveryAddress: CartDeliveryAddress
+}
+
+type CartDeliveryAddress {
+  countryCode: CountryCode
+}
+
+enum CountryCode {
+  KR
+  US
+  JP
+  CN
+}
+
+type CartValidationsGenerateRunResult {
+  operations: [CartValidationOperation!]!
+}
+
+type CartValidationOperation {
+  validationAdd: ValidationAddOperation
+}
+
+type ValidationAddOperation {
+  errors: [ValidationError!]!
+}
+
+type ValidationError {
+  message: String!
+  target: String!
+}

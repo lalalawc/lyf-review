@@ -421,10 +421,23 @@ function lyf_pp_is_kr_context($data = null){
     return function_exists('get_woocommerce_currency') && get_woocommerce_currency() === 'KRW';
 }
 function lyf_pp_express_guard($data){
-    if(function_exists('lyf_stock_reserve_cart') && !lyf_stock_reserve_cart()) throw new Exception('Sorry, there is not enough stock available.');
+    // PCCC first: a rejected guard must not leave a 15-min reservation
+    // blocking other buyers. Then atomic stock reservation BEFORE the
+    // PayPal order exists (GPT b5634805 P1-1): Express create/patch
+    // previously bypassed lyf_stock_reserve_cart(), so two Express
+    // buyers could both take the last unit. Fail closed if the stock
+    // plugin is not loaded -- silently skipping reopens the race.
+    // Idempotent per reservation token, so create+patch+classic
+    // checkout re-entry reserve the same cart once.
     if (lyf_pp_is_kr_context($data)
         && lyf_pp_session_pccc() === '' && lyf_pp_posted_pccc() === '') {
         throw new Exception('개인통관고유부호(PCCC)를 먼저 입력해 주세요. P로 시작하는 13자리 부호가 필요합니다.');
+    }
+    if (!function_exists('lyf_stock_reserve_cart')) {
+        throw new Exception('Sorry, checkout is temporarily unavailable. Please try again.');
+    }
+    if (!lyf_stock_reserve_cart()) {
+        throw new Exception('Sorry, there is not enough stock available.');
     }
     return $data;
 }

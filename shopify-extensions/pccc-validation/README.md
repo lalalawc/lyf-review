@@ -22,8 +22,14 @@ Format only; customs identity (name/phone/postcode match) unverified.
 Entry point: src/index.js re-exports run from src/run.js (Shopify
 CLI auto-build requires src/index.js/.ts; GPT 3dbd1f7 P1-1). Canonical
 template aliases src/cart_validations_generate_run.js/.graphql point
-at the same single implementation. Real build still needs Shopify
-CLI + app auth (shopify app build/deploy); logic tests are not a build.
+at the same single implementation. Build deps (GPT b5634805 P1-2):
+package.json (@shopify/shopify_function ~2.0.0 + graphql-codegen
+config) and schema.graphql are now in-repo. Verified 2027-01-01 with
+@shopify/cli 5.2.10 in a scratch app: `npm install` in this directory,
+then `shopify app function build --path extensions/pccc-validation`
+-> "Function built successfully", dist/function.wasm generated.
+Deploy/activation still needs the real app + store auth
+(shopify app deploy + admin activation, blockOnFailure=true).
 
 Storage (#3): the native field value lands on the Shopify order
 (order details page, per Shopify help "Shipping to South Korea") in
