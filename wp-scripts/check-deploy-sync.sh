@@ -13,8 +13,13 @@ python3 - "$@" <<'PY'
 import hashlib, json, pathlib, re, sys
 src = pathlib.Path('.')
 manifest = src / 'SHA256SUMS'
+SKIP_DIRS = {'.git', '.github', '__pycache__', 'node_modules'}
 def files():
-    return sorted(p for p in src.rglob('*') if p.is_file() and p.name != 'SHA256SUMS')
+    # Exclude VCS/CI internals: in a GitHub Actions checkout .git exists
+    # and must not be treated as repo files (GPT 21ece76).
+    return sorted(p for p in src.rglob('*') if p.is_file()
+                  and p.name != 'SHA256SUMS'
+                  and not (set(p.parts) & SKIP_DIRS))
 def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 if '--write' in sys.argv[1:]:

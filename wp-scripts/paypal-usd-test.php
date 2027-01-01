@@ -10,6 +10,15 @@ function get_transient($k) { return false; }
 function wp_remote_get($u, $a = array()) { return new WP_Error(); }
 function is_wp_error($t) { return $t instanceof WP_Error; }
 class WP_Error {}
+class LyfTestSession { public $d = array();
+    public function get($k, $def = null) { return array_key_exists($k, $this->d) ? $this->d[$k] : $def; }
+    public function set($k, $v) { $this->d[$k] = $v; } }
+class LyfTestWC { public $session; public $customer = null;
+    public function __construct() { $this->session = new LyfTestSession(); } }
+$GLOBALS['lyf_wc'] = new LyfTestWC();
+function WC() { return $GLOBALS['lyf_wc']; }
+function lyf_pccc_encrypt($v) { return 'enc:' . $v; }
+function lyf_pccc_decrypt($v) { return strpos($v, 'enc:') === 0 ? substr($v, 4) : ''; }
 require dirname(__DIR__) . '/wp-mu-plugins/lyf-paypal-usd.php';
 $fail = 0;
 function check($name, $got, $want) { global $fail; $ok = ($got === $want); if (!$ok) $fail++;
@@ -49,4 +58,17 @@ try { lyf_pp_express_guard($mixed); check('KR payer US ship passes', 'pass', 'pa
 catch (Exception $e) { check('KR payer US ship passes', 'throw', 'pass'); }
 // FX buffer direction: merchant-protective rate = spot*0.98 charges MORE USD.
 check('buffer charges more USD', round(59900 / (1450 * 0.98), 2) > round(59900 / 1450, 2), true);
+// Session PCCC lifecycle (GPT 21ece76 P1): fresh entry usable, cleared
+// after order, expired/legacy entry never reused for next recipient.
+WC()->session->set('lyf_pccc_enc', lyf_pccc_encrypt('P123456789012'));
+WC()->session->set('lyf_pccc_enc_at', time());
+check('fresh session pccc usable', lyf_pp_session_pccc(), 'P123456789012');
+lyf_pp_clear_session_pccc();
+check('cleared session pccc gone', lyf_pp_session_pccc(), '');
+WC()->session->set('lyf_pccc_enc', lyf_pccc_encrypt('P123456789012'));
+WC()->session->set('lyf_pccc_enc_at', time() - 1801);
+check('expired session pccc rejected', lyf_pp_session_pccc(), '');
+WC()->session->set('lyf_pccc_enc', lyf_pccc_encrypt('P123456789012'));
+WC()->session->set('lyf_pccc_enc_at', null);
+check('legacy no-timestamp pccc rejected', lyf_pp_session_pccc(), '');
 exit($fail ? 1 : 0);

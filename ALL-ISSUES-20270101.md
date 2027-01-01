@@ -67,3 +67,11 @@
 - 🟢 6ff6437 已部署首尔 VM 实测
 - ✅ PR#1 库存补丁合入 main（registry 完整回读、clear/release 失败保留+重试、取消单双验证才清）；待部署+php测试实跑
 - ⏳ CI 启用、并发抢最后一件、PayPal 真实建单/capture/退款、Shopify Express 服务器端 PCCC、Snippet #9 核对
+
+## 2027-01-01 晚 GPT 21ece76 复审销账
+- 🟢 21ece76 已部署首尔 VM 实测（DEPLOY OK、14 mu diff/sha256 一致、php 测试全 PASS、各页 200）
+- ✅ WP PCCC session 订单后清除+30min TTL+旧值拒绝（待部署实测）
+- ✅ 库存 token 绑定后轮换，两笔待付款订单独立预留+回归测试（待部署实测）
+- ✅ check-deploy-sync 排除 .git（本地模拟验证 PASS）
+- ✅ Shopify PCCC 不再明文回填、掩码提示、KR 每次重输（待主题发布）；❌ attribute 明文与顶部 Express 服务器端仍须扩展/关加速，待 tan 定
+- ⏳ CI 启用、并发真机、PayPal 真实交易、Snippet #9、合规项

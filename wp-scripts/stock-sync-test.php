@@ -113,4 +113,24 @@ call_user_func($retry, 504, 'tok4');
 lyf_check('bind retry registry-write failure retains pending', isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['tok4']));
 lyf_check('bind retry registry-write failure reschedules', in_array('lyf_stock_bind_retry', $GLOBALS['lyf_scheduled'], true));
 $GLOBALS['lyf_fail_registry_write'] = false;
+// 5) Token rotation (GPT 21ece76 P1): same session, two pending orders
+// must hold SEPARATE reservations; binding order 1 rotates the token so
+// checkout 2 cannot overwrite order 1's reservation.
+$_COOKIE['lyf_res_tok'] = str_repeat('a', 32);
+$GLOBALS['lyf_res_token_cached'] = null;
+$tok_a = lyf_stock_res_token();
+$GLOBALS['lyf_opts'] = array('lyf_stock_res_10' => array(
+    $tok_a => array('qty' => 1, 'expires' => time() + 900, 'order_id' => 0)));
+lyf_stock_res_bind_order(601);
+$tok_b = lyf_stock_res_token();
+lyf_check('bind rotates token', $tok_b !== $tok_a);
+lyf_check('order1 reservation stays bound', (int)$GLOBALS['lyf_opts']['lyf_stock_res_10'][$tok_a]['order_id'] === 601);
+// Second checkout reserves under the new token; order 1 entry untouched.
+$res = $GLOBALS['lyf_opts']['lyf_stock_res_10'];
+$res[$tok_b] = array('qty' => 1, 'expires' => time() + 900, 'order_id' => 0);
+$GLOBALS['lyf_opts']['lyf_stock_res_10'] = $res;
+lyf_stock_res_bind_order(602);
+$res = $GLOBALS['lyf_opts']['lyf_stock_res_10'];
+lyf_check('two pending orders separate reservations',
+    (int)$res[$tok_a]['order_id'] === 601 && (int)$res[$tok_b]['order_id'] === 602);
 exit($fail ? 1 : 0);

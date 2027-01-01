@@ -122,8 +122,24 @@ function lyf_pp_session_pccc(){
     if (!function_exists('WC') || !WC() || !WC()->session) return '';
     $enc = (string) WC()->session->get('lyf_pccc_enc', '');
     if ($enc === '' || !function_exists('lyf_pccc_decrypt')) return '';
+    // TTL (GPT 21ece76 P1): a PCCC saved for one recipient must not be
+    // silently reused by a later checkout in the same browser. Entries
+    // without a timestamp (pre-fix) are treated as expired.
+    $saved_at = (int) WC()->session->get('lyf_pccc_enc_at', 0);
+    if ($saved_at <= 0 || time() - $saved_at > 1800) { lyf_pp_clear_session_pccc(); return ''; }
     return lyf_pp_valid_pccc(lyf_pccc_decrypt($enc));
 }
+function lyf_pp_clear_session_pccc(){
+    if (!function_exists('WC') || !WC() || !WC()->session) return;
+    WC()->session->set('lyf_pccc_enc', null);
+    WC()->session->set('lyf_pccc_enc_at', null);
+}
+// Clear once the order exists (PCCC is then encrypted on the order meta);
+// a failed/rejected checkout keeps the session value for retry. Also
+// clear when the cart is emptied so a new recipient starts clean.
+add_action('woocommerce_checkout_order_created', 'lyf_pp_clear_session_pccc', 30);
+add_action('woocommerce_store_api_checkout_order_processed', 'lyf_pp_clear_session_pccc', 30);
+add_action('woocommerce_cart_emptied', 'lyf_pp_clear_session_pccc', 30);
 function lyf_pp_posted_pccc(){
     foreach (array('billing_pccc','lyf_pccc','pccc') as $k) {
         if (isset($_POST[$k])) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- PPCP request, validated by format only
@@ -201,6 +217,7 @@ function lyf_pp_ajax_save_pccc(){
     $enc = lyf_pccc_encrypt($pccc);
     if (!$enc) wp_send_json_error(array('message' => 'PCCC secure storage unavailable.'), 500);
     WC()->session->set('lyf_pccc_enc', $enc);
+    WC()->session->set('lyf_pccc_enc_at', time());
     wp_send_json_success();
 }
 // Cart PCCC field + express-button gate (cart & checkout, KRW only).

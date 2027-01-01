@@ -345,19 +345,40 @@ add_action('init', function() {
  */
 function lyf_stock_res_key($group) { return 'lyf_stock_res_' . (int)$group[0]; }
 function lyf_stock_res_token() {
-    static $cached = null;
-    if ($cached !== null) return $cached;
+    if (!empty($GLOBALS['lyf_res_token_cached'])) return $GLOBALS['lyf_res_token_cached'];
+    $cached = null;
     if (function_exists('WC') && WC() && WC()->session) {
         $t = WC()->session->get('lyf_res_token');
         if (!$t) { $t = bin2hex(random_bytes(8)); WC()->session->set('lyf_res_token', $t); }
-        return $cached = $t;
+        return $GLOBALS['lyf_res_token_cached'] = $t;
     }
     if (!empty($_COOKIE['lyf_res_tok']) && preg_match('/^[a-f0-9]{32}$/', $_COOKIE['lyf_res_tok']))
-        return $cached = 'anon-' . $_COOKIE['lyf_res_tok'];
+        return $GLOBALS['lyf_res_token_cached'] = 'anon-' . $_COOKIE['lyf_res_tok'];
     $t = bin2hex(random_bytes(16));
     $_COOKIE['lyf_res_tok'] = $t; // same-request consistency: setcookie does not update $_COOKIE
     if (!headers_sent()) setcookie('lyf_res_tok', $t, time()+86400, '/', '', is_ssl(), true);
-    return $cached = 'anon-' . $t;
+    return $GLOBALS['lyf_res_token_cached'] = 'anon-' . $t;
+}
+/**
+ * Rotate the reservation token after an order binds it (GPT 21ece76 P1).
+ * Without rotation the same session's next checkout reuses the token and
+ * reserve_cart() replaces the first (still unpaid) order's reservation,
+ * so two orders share one reservation slot -> oversell. The old entry
+ * stays bound to its order under the old token; the session/cookie now
+ * carries a fresh token for the next cart. Bind-retry compensation uses
+ * the old token explicitly, so rotation never breaks it.
+ */
+function lyf_stock_res_token_rotate() {
+    $GLOBALS['lyf_res_token_cached'] = null;
+    if (function_exists('WC') && WC() && WC()->session) {
+        $t = bin2hex(random_bytes(8));
+        WC()->session->set('lyf_res_token', $t);
+        return $GLOBALS['lyf_res_token_cached'] = $t;
+    }
+    $t = bin2hex(random_bytes(16));
+    $_COOKIE['lyf_res_tok'] = $t;
+    if (!headers_sent()) setcookie('lyf_res_tok', $t, time()+86400, '/', '', is_ssl(), true);
+    return $GLOBALS['lyf_res_token_cached'] = 'anon-' . $t;
 }
 function lyf_stock_res_save_verified($group, $res, $token, $qty, $expires = null) {
     update_option(lyf_stock_res_key($group), $res, false);
@@ -604,6 +625,8 @@ function lyf_stock_res_bind_order($order_id) {
             lyf_stock_bind_compensate($order_id, $token); // registry+sweep protection+scheduled retry, never log-only
         }
     }
+    // Isolate this order's reservation from the session's next checkout.
+    lyf_stock_res_token_rotate();
 }
 function lyf_stock_schedule_release_retry($order_id) {
     if(function_exists('wp_schedule_single_event')
