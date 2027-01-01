@@ -13,7 +13,7 @@
  * 전제: WooCommerce 클래식 결제(쇼트코드 [woocommerce_checkout]) 사용 권장. 블록 결제는 별도 Store API 필드 연동 필요.
  * 주의:
  *  - 실제 결제 게이트웨이 플러그인 설치 후 lyf_country_gateway_map 필터 또는 아래 매핑을 실제 ID로 교체할 것.
- *  - KRW 배송비는 추측값으로 덮어쓰지 않고 WooCommerce 배송 구역(30,000원 무료배송) 설정을 따름.
+ *  - KRW 배송비는 추측값으로 덮어쓰지 않고 WooCommerce 배송 구역(49,900원 무료배송) 설정을 따름.
  *  - wp-config.php에서 재정의 가능한 상수:
  *      LYF_CUSTOMS_AUTH_RETENTION_DAYS (기본 30)
  *      LYF_PCCC_RETENTION_DAYS (기본 180)
@@ -243,7 +243,7 @@ if (!function_exists('lyf_free_shipping_thresholds')) {
      */
     function lyf_free_shipping_thresholds() {
         return (array) apply_filters('lyf_free_shipping_thresholds', array(
-            'KRW' => 30000,
+            'KRW' => 49900,
             'JPY' => 6000,
             'USD' => 50,
         ));

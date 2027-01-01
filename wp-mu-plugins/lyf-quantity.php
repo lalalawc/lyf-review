@@ -1,0 +1,81 @@
+<?php
+/* Plugin Name: LYF Quantity Selectors */
+if (!defined('ABSPATH')) exit;
+
+// Drawer quantity update endpoint
+add_action('wp_ajax_lyf_cart_qty', 'lyf_cart_qty');
+add_action('wp_ajax_nopriv_lyf_cart_qty', 'lyf_cart_qty');
+function lyf_cart_qty(){
+    if (!isset($_POST['nonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['nonce'])), 'lyf_cart_qty')) wp_send_json_error(array('msg'=>'nonce'), 403);
+    if (!function_exists('WC') || !WC()->cart) wp_send_json_error(array('msg'=>'no cart'), 400);
+    $key = isset($_POST['key']) ? sanitize_text_field(wp_unslash($_POST['key'])) : '';
+    $qty = isset($_POST['qty']) ? max(0, intval($_POST['qty'])) : 1;
+    if ($key === '' || !isset(WC()->cart->get_cart()[$key])) wp_send_json_error(array('msg'=>'bad key'), 400);
+    WC()->cart->set_quantity($key, $qty, true);
+    $fragments = apply_filters('woocommerce_add_to_cart_fragments', array());
+    wp_send_json_success(array('fragments' => $fragments, 'count' => WC()->cart->get_cart_contents_count()));
+}
+
+add_action('wp_footer', function(){
+    if (is_admin()) return;
+    $nonce = wp_create_nonce('lyf_cart_qty');
+    ?>
+<style>
+.lyf-qty{display:inline-flex!important;align-items:center;gap:0;border:1px solid #bbb;border-radius:999px;overflow:hidden;background:#fff!important;color:#222!important;vertical-align:middle;opacity:1!important;visibility:visible!important}
+.lyf-qty button{width:38px;height:40px;border:0;background:#f3f3f3!important;color:#222!important;font-size:20px;font-weight:700;cursor:pointer;line-height:1;opacity:1!important;pointer-events:auto!important;position:relative;z-index:2;padding:0!important;text-shadow:none!important}
+.lyf-qty input{width:46px;height:40px;border:0;text-align:center;font-size:16px;color:#222!important;background:#fff!important;opacity:1!important;-moz-appearance:textfield;appearance:textfield;padding:0!important}
+.lyf-qty input::-webkit-outer-spin-button,.lyf-qty input::-webkit-inner-spin-button{-webkit-appearance:none}
+.lyf-loop-qty{margin:8px 0}
+form.cart .quantity{display:none}
+.lyf-cd-qty{display:inline-flex;align-items:center;border:1px solid #ddd;border-radius:999px;overflow:hidden}
+.lyf-cd-qty button{width:32px;height:32px;border:0;background:#f3f3f3!important;color:#222!important;font-size:18px;font-weight:700;cursor:pointer;opacity:1!important;pointer-events:auto!important;padding:0!important}
+.lyf-cd-qty input{width:36px;height:30px;border:0;text-align:center;color:#222!important;background:#fff}
+</style>
+<script>
+jQuery(function($){
+  var nonce = <?php echo wp_json_encode($nonce); ?>; var ajaxurl = <?php echo wp_json_encode(admin_url('admin-ajax.php')); ?>;
+  function qtyHtml(cls, val){ return '<span class="lyf-qty '+cls+'"><button type="button" class="lyf-qty-minus" aria-label="-">−</button><input type="number" min="1" max="99" value="'+(val||1)+'"><button type="button" class="lyf-qty-plus" aria-label="+">+</button></span>'; }
+  // Loop cards: insert selector before each ajax add-to-cart button (skip on-card overlay duplicate)
+  $('.woocommerce ul.products li.product, .wc-block-grid__product').each(function(){
+    var card=$(this), btn=card.find('a.add_to_cart_button.ajax_add_to_cart').not('.ast-on-card-button').first();
+    if(!btn.length || card.find('.lyf-loop-qty').length) return;
+    btn.before('<div class="lyf-loop-qty">'+qtyHtml('',1)+'</div>');
+  });
+  // Single product: mirror native quantity input
+  $('form.cart').each(function(){
+    var f=$(this), native=f.find('input[name=quantity]').first();
+    if(!native.length || f.find('.lyf-single-qty').length) return;
+    native.closest('.quantity').before(qtyHtml('lyf-single-qty', parseInt(native.val())||1));
+  });
+  $(document).on('click','.lyf-qty-plus,.lyf-qty-minus',function(){
+    var wrap=$(this).closest('.lyf-qty'), input=wrap.find('input'), v=parseInt(input.val())||1;
+    v += $(this).hasClass('lyf-qty-plus') ? 1 : -1;
+    v = Math.max(1, Math.min(99, v));
+    input.val(v).trigger('change');
+  });
+  $(document).on('change','.lyf-qty input',function(){
+    var wrap=$(this).closest('.lyf-qty'), v=Math.max(1,Math.min(99,parseInt($(this).val())||1));
+    $(this).val(v);
+    if(wrap.hasClass('lyf-single-qty')){ wrap.closest('form.cart').find('input[name=quantity]').val(v); }
+    else { var card=wrap.closest('li.product,.wc-block-grid__product'); card.find('a.add_to_cart_button').attr('data-quantity', v); }
+  });
+  // Drawer quantity +/- (delegated, survives fragment replacement)
+  $(document).on('click','.lyf-cd-qty button',function(){
+    var wrap=$(this).closest('.lyf-cd-qty'), input=wrap.find('input'), v=parseInt(input.val())||1;
+    v += $(this).hasClass('lyf-cd-plus') ? 1 : -1;
+    v = Math.max(0, Math.min(99, v));
+    input.val(v);
+    $.post(ajaxurl, {key: wrap.data('key'), qty: v, nonce: nonce}, function(r){
+      if(r && r.success && r.data.fragments){ $.each(r.data.fragments,function(k,val){ $(k).replaceWith(val); }); }
+    });
+  });
+  $(document).on('change','.lyf-cd-qty input',function(){
+    var wrap=$(this).closest('.lyf-cd-qty'), v=Math.max(0,Math.min(99,parseInt($(this).val())||0));
+    $.post(ajaxurl, {key: wrap.data('key'), qty: v, nonce: nonce}, function(r){
+      if(r && r.success && r.data.fragments){ $.each(r.data.fragments,function(k,val){ $(k).replaceWith(val); }); }
+    });
+  });
+});
+</script>
+    <?php
+});

@@ -1,0 +1,17 @@
+{% unless cart.empty? %}
+  {% assign lyf_threshold = 4990000 %}
+  {% assign lyf_remaining = lyf_threshold | minus: cart.total_price %}
+  {% assign lyf_pct = cart.total_price | times: 100 | divided_by: lyf_threshold %}
+  {% if lyf_pct > 100 %}{% assign lyf_pct = 100 %}{% endif %}
+  <div class="lyf-cart-notices" style="border:1px solid #e5e5e5;border-radius:12px;padding:16px;margin:16px 0;">
+    {% if lyf_remaining > 0 %}
+      <p style="margin:0 0 8px;">무료배송까지 {{ lyf_remaining | money }} 남았어요</p>
+    {% else %}
+      <p style="margin:0 0 8px;">₩49,900 이상 무료배송이 적용됩니다</p>
+    {% endif %}
+    <div style="height:8px;background:#eee;border-radius:4px;overflow:hidden;">
+      <div style="height:100%;width:{{ lyf_pct }}%;background:#111;border-radius:4px;"></div>
+    </div>
+    <p style="margin:12px 0 0;">한국 배송 시 개인통관고유부호(PCCC)가 필요합니다 — <a href="/pages/pccc-guide">발급 방법 보기</a></p>
+  </div>
+{% endunless %}
