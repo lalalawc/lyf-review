@@ -45,6 +45,23 @@ if (file_put_contents($backup_file, json_encode($snapshot, JSON_UNESCAPED_UNICOD
 }
 @chmod($backup_file, 0600);
 echo "backup $backup_file\n";
+function lyf_na_rollback($snapshot, $backup_file) {
+    $fail = 0;
+    foreach ($snapshot as $sp) {
+        foreach (array('_length','_width','_height') as $k) {
+            if ($sp[$k] === '' || $sp[$k] === null) delete_post_meta($sp['id'], $k);
+            else update_post_meta($sp['id'], $k, $sp[$k]);
+            if ((string)get_post_meta($sp['id'], $k, true) !== (string)($sp[$k] ?? '')) $fail++;
+        }
+        $cur = get_post($sp['id']);
+        if ($cur && ($cur->post_content !== $sp['post_content'] || $cur->post_excerpt !== $sp['post_excerpt'])) {
+            $r = wp_update_post(array('ID'=>$sp['id'],'post_content'=>$sp['post_content'],'post_excerpt'=>$sp['post_excerpt']), true);
+            clean_post_cache($sp['id']);
+            if (is_wp_error($r) || get_post($sp['id'])->post_content !== $sp['post_content']) $fail++;
+        }
+    }
+    echo $fail ? "ROLLBACK INCOMPLETE ($fail), restore from $backup_file\n" : "ROLLBACK OK\n";
+}
 
 $pattern = '/(크기|Size|サイズ)\s*:\s*(?:N\/A|該当なし|해당\s*없음|없음)\s*cm\s*\/\s*/u';
 $fail = 0;
@@ -57,8 +74,7 @@ foreach ($ids as $id) {
             delete_post_meta($id, $key);
             $back = get_post_meta($id, $key, true);
             if ($back !== '' && $back !== null) {
-                echo "FAIL id=$id $key still '$back' after delete, stopping (backup: $backup_file)\n";
-                exit(1);
+                echo "FAIL id=$id $key still '$back' after delete, rolling back\n"; lyf_na_rollback($snapshot, $backup_file); exit(1);
             }
             $changed[] = "$key='$v' cleared";
         }
@@ -73,14 +89,12 @@ foreach ($ids as $id) {
             'post_excerpt' => $excerpt,
         ), true);
         if (is_wp_error($r)) {
-            echo "FAIL id=$id content " . $r->get_error_message() . ", stopping (backup: $backup_file)\n";
-            exit(1);
+            echo "FAIL id=$id content " . $r->get_error_message() . ", rolling back\n"; lyf_na_rollback($snapshot, $backup_file); exit(1);
         }
         clean_post_cache($id);
         $back = get_post($id);
         if (!$back || $back->post_content !== $content || $back->post_excerpt !== $excerpt) {
-            echo "FAIL id=$id readback mismatch, stopping (backup: $backup_file)\n";
-            exit(1);
+            echo "FAIL id=$id readback mismatch, rolling back\n"; lyf_na_rollback($snapshot, $backup_file); exit(1);
         }
         $changed[] = 'content cleaned';
     }

@@ -232,7 +232,10 @@
   }, true);
 
   document.addEventListener('submit', function (e) {
-    if (e.target.closest && e.target.closest('quick-add-component')) {
+    // GPT 8e483a2 #4: only block forms this script actually enhanced
+    // (lyf-add-v4 button present). Unenhanced cards keep native quick-add.
+    if (e.target.querySelector && e.target.querySelector('button.lyf-add-v4')
+        && e.target.closest && e.target.closest('quick-add-component')) {
       e.preventDefault();
       e.stopPropagation();
     }

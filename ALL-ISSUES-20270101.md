@@ -86,3 +86,8 @@
 - ✅ Shopify/脚本：保存竞态、结账表单收窄、空车清attribute、deploy密钥校验、草稿不擅自发布、apply回读回滚、一次性脚本备份统一、续期文案统一、CI模板补全、#8 active=false、历史文档统一（待主题发布/VM实跑）
 - ❌ Shopify PCCC明文+Express服务器端：👤 Checkout Validation扩展或关accelerated checkout，tan定
 - ⏳ CI启用、PayPal真实交易、并发真机、Snippet#9、合规项
+
+## GPT 8e483a2 19项销账（代码待部署）
+- ✅ #1购物车明文去除 #3串行保存 #4未增强不拦 #5capture证据 #6结账fail-closed #7全配置核对 #8预留保护 #9脚本自动回滚 #10分类回读 #11格式口径 #12清理回读 #13非KR清全字段 #16 CI模板补测试 #17 pycache清理 #18 README汇率 #19 verify HTTP断言
+- ✅代码/👤部署 #2 validation Function已入仓，须Shopify CLI部署+后台启用；#14 URL token残余风险（单次/哈希/POST/no-store）；#15 session清理cron复核已存在
+- ⏳ VM部署实测、主题发布、CI启用、真实capture、并发真机、Snippet#9、合规

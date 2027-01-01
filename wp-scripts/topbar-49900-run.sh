@@ -15,7 +15,7 @@ wp db export "$BK/db.sql" --path=$SITE >/dev/null || { echo "ERROR db export fai
 [ -s "$BK/db.sql" ] || { echo "ERROR db backup empty, aborting" >&2; exit 1; }
 echo "backup $BK"
 # On any later failure restore mu-plugins from backup (DB: import $BK/db.sql manually)
-trap 'echo "FAILED, restoring mu-plugins from $BK" >&2; cp -a "$BK/mu-plugins/." "$SITE/wp-content/mu-plugins/" || echo "RESTORE FAILED, manual: cp -a $BK/mu-plugins/. $SITE/wp-content/mu-plugins/" >&2' ERR
+trap 'echo "FAILED, restoring mu-plugins + DB from $BK" >&2; cp -a "$BK/mu-plugins/." "$SITE/wp-content/mu-plugins/" && wp db import "$BK/db.sql" --path=$SITE && echo "ROLLBACK OK" || echo "RESTORE FAILED, manual: $BK" >&2' ERR
 python3 - <<'PY'
 import glob,re
 for f in glob.glob('/var/www/wp-test/wp-content/mu-plugins/*.php'):

@@ -151,10 +151,17 @@ function lyf_stock_write_all($group, $qty) {
     }
     return $ok;
 }
-/** True only if every sibling verifiably holds exactly $qty. */
+/** True only if every sibling verifiably holds exactly $qty AND full
+ * stock config (GPT 8e483a2 #7: qty-only check let baseline advance
+ * while _manage_stock/_backorders/_stock_status stayed wrong). */
 function lyf_stock_all_at($group, $qty) {
+    $want_status = (int)$qty > 0 ? 'instock' : 'outofstock';
     foreach ($group as $id) {
         if (lyf_stock_raw($id, true) !== (int)$qty) return false;
+        if (function_exists('wp_cache_delete')) wp_cache_delete((int)$id, 'post_meta');
+        if ((string)get_post_meta((int)$id, '_manage_stock', true) !== 'yes') return false;
+        if ((string)get_post_meta((int)$id, '_backorders', true) !== 'no') return false;
+        if ((string)get_post_meta((int)$id, '_stock_status', true) !== $want_status) return false;
     }
     return true;
 }
@@ -267,7 +274,7 @@ function lyf_stock_sync_to($product_id, $qty, $force_min = false) {
                 }
                 return;
             }
-            error_log(sprintf('[lyf-stock] sync write partially failed group=%d but LEAST compensation verified all at %d; baseline advanced, reconcile queued for meta repair',
+            error_log(sprintf('[lyf-stock] sync write partially failed group=%d but LEAST compensation verified qty+config all at %d; baseline advanced',
                 (int)$g[0], (int)$new));
             if (function_exists('wp_schedule_single_event')
                 && !wp_next_scheduled('lyf_stock_reconcile')) {
@@ -472,9 +479,41 @@ add_action('init', function() {
 // Checkout entry points run it unthrottled: whatever an admin changed
 // since the last init/reconcile, stock management is verified (and
 // repaired/alerted) before the first order can be placed.
-add_action('woocommerce_checkout_process', function() { lyf_stock_ensure_managed(); }, 5);
+// GPT 8e483a2 #6: checkout entry points FAIL CLOSED when stock config
+// cannot be verified/repaired for a cart containing shared-stock items
+// (previously the return value was ignored and checkout continued).
+function lyf_stock_cart_has_group() {
+    if (!function_exists('WC') || !WC() || !WC()->cart) return true; // unknown: fail closed
+    foreach ((array)WC()->cart->get_cart() as $item) {
+        $eff = !empty($item['variation_id']) ? $item['variation_id'] : ($item['product_id'] ?? 0);
+        if ($eff && lyf_stock_group_for($eff)) return true;
+    }
+    return false;
+}
+function lyf_stock_ensure_or_fail() {
+    $r = lyf_stock_ensure_managed();
+    return !empty($r['ok']) || !lyf_stock_cart_has_group();
+}
+add_action('woocommerce_checkout_process', function() {
+    if (!lyf_stock_ensure_or_fail()) {
+        $msg = __('Sorry, this product is temporarily unavailable. Please try again later.', 'woocommerce');
+        if (function_exists('wc_add_notice')
+            && (!function_exists('wc_has_notice') || !wc_has_notice($msg, 'error'))) {
+            wc_add_notice($msg, 'error');
+        }
+    }
+}, 5);
 add_action('woocommerce_store_api_checkout_update_order_from_request',
-    function($order, $request) { lyf_stock_ensure_managed(); }, 5, 2);
+    function($order, $request) {
+        if (!lyf_stock_ensure_or_fail()) {
+            $msg = __('Sorry, this product is temporarily unavailable. Please try again later.', 'woocommerce');
+            if (class_exists('Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
+                throw new Automattic\WooCommerce\StoreApi\Exceptions\RouteException(
+                    'lyf_stock_config_unverified', $msg, 503);
+            }
+            throw new Exception($msg);
+        }
+    }, 5, 2);
 add_action('admin_notices', function() {
     $alert = get_option('lyf_stock_manage_alert', null);
     if (!$alert || !is_array($alert) || empty($alert['problems'])) return;
@@ -615,7 +654,7 @@ function lyf_stock_reserve_cart() {
             $res = lyf_stock_res_load($g); $others = 0;
             $prev = isset($res[$token]) ? $res[$token] : null;
             foreach ($res as $tok => $e) {
-                if ((!isset($e['expires']) || $e['expires'] < $now) && !lyf_stock_bind_pending($tok)) { unset($res[$tok]); continue; }
+                if ((!isset($e['expires']) || $e['expires'] < $now) && !lyf_stock_res_protected($tok, $e)) { unset($res[$tok]); continue; }
                 if ($tok !== $token) $others += (int)$e['qty'];
             }
             if ($qty > $shared - $others) {
@@ -692,6 +731,18 @@ function lyf_stock_registry_update($fn){
         return true;
     } finally { lyf_stock_registry_lock_release($owner); }
 }
+// GPT 8e483a2 #8: a reservation is protected from expiry if the registry
+// says so OR its bound order still carries the compensation token meta
+// (registry write may have failed). Sweep/reserve must check both.
+function lyf_stock_res_protected($tok, $e) {
+    if (lyf_stock_bind_pending($tok)) return true;
+    $oid = isset($e['order_id']) ? (int)$e['order_id'] : 0;
+    if ($oid > 0 && function_exists('wc_get_order')) {
+        $o = wc_get_order($oid);
+        if ($o && (string)$o->get_meta('_lyf_res_bind_pending') === (string)$tok) return true;
+    }
+    return false;
+}
 function lyf_stock_bind_compensate($order_id,$token){
     // Reliable compensation when bind retries fail: registry protects the
     // reservation from expiry sweep for 2h + scheduled retry binds it.
@@ -699,6 +750,20 @@ function lyf_stock_bind_compensate($order_id,$token){
         $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200); return $v;
     });
     if(function_exists('wc_get_order')){ $o=wc_get_order($order_id); if($o){ $o->update_meta_data('_lyf_res_bind_pending',$token); $o->save(); } }
+    // Even if the registry write failed, extend+bind the reservation
+    // itself under each group lock (verified) so expiry sweep cannot
+    // clear it while the order is unpaid/undeducted.
+    foreach(lyf_stock_groups() as $g){
+        $owner=lyf_stock_lock_acquire($g,5); if($owner===null) continue;
+        try{
+            $res=lyf_stock_res_load($g);
+            if(isset($res[$token])){
+                $res[$token]['order_id']=(int)$order_id;
+                $res[$token]['expires']=time()+7200;
+                lyf_stock_res_save_verified($g,$res,$token,(int)$res[$token]['qty'],$res[$token]['expires']);
+            }
+        } finally { lyf_stock_lock_release($g,$owner); }
+    }
     if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token)))
         wp_schedule_single_event(time()+300,'lyf_stock_bind_retry',array((int)$order_id,$token));
     error_log(sprintf('[lyf-stock] bind compensated order=%d registry=%s retry scheduled',(int)$order_id,$ok?'ok':'FAILED'));
@@ -927,7 +992,7 @@ add_action('lyf_stock_reconcile', function() {
         try {
             $res = lyf_stock_res_load($g); $changed = false;
             foreach ($res as $tok => $e) {
-                if ((!isset($e['expires']) || $e['expires'] < $now) && !lyf_stock_bind_pending($tok)) { unset($res[$tok]); $changed = true; }
+                if ((!isset($e['expires']) || $e['expires'] < $now) && !lyf_stock_res_protected($tok, $e)) { unset($res[$tok]); $changed = true; }
             }
             if ($changed) update_option(lyf_stock_res_key($g), $res, false);
         } finally { lyf_stock_lock_release($g, $owner); }

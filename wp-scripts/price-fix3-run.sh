@@ -13,6 +13,9 @@ BK=/root/backups-price-fix3-$(date +%Y%m%d-%H%M%S); mkdir -p $BK
 wp --path=$WP db export $BK/db-before.sql
 cp -a $WP/wp-content/mu-plugins $BK/mu-plugins-before
 echo "BACKUP $BK"
+[ -s "$BK/db-before.sql" ] && [ -d "$BK/mu-plugins-before" ] || { echo "ERROR backup incomplete, aborting"; exit 1; }
+# GPT 8e483a2 #9: any failure auto-restores mu-plugins + DB, verified.
+trap 'echo "FAILED, auto-rolling back mu-plugins + DB from $BK" >&2; cp -a "$BK/mu-plugins-before/." $WP/wp-content/mu-plugins/ && wp --path=$WP db import $BK/db-before.sql && echo "ROLLBACK OK" || echo "ROLLBACK FAILED, manual: $BK" >&2' ERR
 php -l "$PAYPAL_USD"
 # 1) Patch source of truth: lyf-fix fixed-price table (ko IDs 10-14) in every mu-plugin containing it
 python3 - <<'PY'
@@ -73,4 +76,5 @@ for v in 29,900 31,900 32,900 34,900 59,900; do echo "$HTML" | grep -q "$v" && e
 for v in 12,900 13,900 14,900 16,900; do echo "$HTML" | grep -q "$v" && { echo "FAIL frontend old $v remains"; exit 1; } || echo "PASS frontend old $v gone"; done
 echo "$HTML" | grep -oE '29,900|31,900|32,900|34,900|59,900|49,900' | sort | uniq -c
 echo "ROLLBACK: wp --path=$WP db import $BK/db-before.sql && cp -a $BK/mu-plugins-before/. $WP/wp-content/mu-plugins/"
+trap - ERR
 echo "deployed price-fix3"

@@ -1,0 +1,9 @@
+query Input {
+  cart {
+    shipCountry: attribute(key: "ship_country") { value }
+    pcccProvided: attribute(key: "PCCC_provided") { value }
+    deliveryGroups {
+      deliveryAddress { countryCode }
+    }
+  }
+}

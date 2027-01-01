@@ -186,21 +186,29 @@ add_action('woocommerce_payment_complete', function($order_id){
     $order=wc_get_order($order_id); if(!$order) return;
     if ($order->get_currency()!=='KRW' || strpos((string)$order->get_payment_method(),'ppcp')!==0) return;
     if ($order->get_meta('_lyf_paypal_charged_amount_usd')) return; // idempotent
-    // Prefer the estimate recorded when the PayPal order was created;
-    // express orders may have no estimate, then derive at current rate
-    // and say so. Either way this records the USD amount of the PayPal
-    // order that was just paid; reconcile against the PayPal txn id.
-    $usd=(string)$order->get_meta('_lyf_paypal_estimated_amount_usd');
-    $source='estimate recorded at checkout';
-    if ($usd==='' || !is_numeric($usd)) {
-        $usd=number_format($order->get_total()/lyf_pp_rate(),2,'.','');
-        $source='derived at payment-complete rate, no checkout estimate';
+    // GPT 8e483a2 #5: payment_complete alone does not prove the estimate
+    // equals PayPal's captured amount. Only record "charged" from actual
+    // capture evidence: a gateway/filter-supplied capture amount (+txn).
+    // Without it, mark unverified and keep the estimate separate -- never
+    // relabel an estimate as charged.
+    $capture = apply_filters('lyf_paypal_capture_amount_usd', null, $order);
+    if ($capture === null) {
+        foreach (array('_lyf_paypal_capture_amount_usd','_ppcp_capture_amount','_paypal_capture_amount') as $k) {
+            $v = $order->get_meta($k);
+            if ($v !== '' && is_numeric($v)) { $capture = $v; break; }
+        }
     }
-    $order->update_meta_data('_lyf_paypal_charged_currency','USD');
-    $order->update_meta_data('_lyf_paypal_charged_amount_usd',$usd);
     $txn=method_exists($order,'get_transaction_id') ? (string)$order->get_transaction_id() : '';
-    $order->add_order_note(sprintf('PayPal payment completed/captured: charged USD %s (%s%s).',
-        $usd,$source,$txn!=='' ? ', txn '.$txn : ''));
+    if ($capture !== null && is_numeric($capture) && (float)$capture > 0 && $txn !== '') {
+        $usd=number_format((float)$capture,2,'.','');
+        $order->update_meta_data('_lyf_paypal_charged_currency','USD');
+        $order->update_meta_data('_lyf_paypal_charged_amount_usd',$usd);
+        $order->update_meta_data('_lyf_paypal_charged_status','verified_capture');
+        $order->add_order_note(sprintf('PayPal capture verified: charged USD %s, txn %s.',$usd,$txn));
+    } else {
+        $order->update_meta_data('_lyf_paypal_charged_status','unverified_no_capture_amount');
+        $order->add_order_note('PayPal payment completed but capture amount not available from gateway; USD estimate kept separate, charged amount NOT recorded. Reconcile in PayPal'.($txn!==''?' (txn '.$txn.')':'').'.');
+    }
     $order->save();
 }, 99);
 // Checkout notice for Korean shoppers

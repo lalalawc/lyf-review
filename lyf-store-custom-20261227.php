@@ -91,9 +91,9 @@ if (!function_exists('lyf_t')) {
                 'en' => 'Personal Customs Clearance Code (PCCC)',
             ),
             'pccc_desc' => array(
-                'ko' => '해외직구 통관에 필요합니다. P로 시작하는 13자리 부호를 입력해 주세요.',
+                'ko' => '해외직구 통관에 필요합니다. P로 시작하는 13자리, 수령인 본인 명의로 이름·휴대폰·우편번호와 일치해야 합니다. 이 화면은 형식만 확인하며 관세청 본인 일치 검증이 아닙니다.',
                 'ja' => '韓国向け通関に必要です。Pで始まる13桁の符号をご入力ください。',
-                'en' => 'Required for Korea customs clearance. Enter 13 characters starting with P.',
+                'en' => 'Required for Korea customs. 13 characters starting with P, in the recipient name matching phone/postcode. Format check only; not customs identity verification.',
             ),
             'auth_label' => array(
                 'ko' => '관세청 일회성 인증번호 (해당 시)',
@@ -659,6 +659,16 @@ add_action('lyf_cleanup_expired_customs_meta', function () {
                     $seen_ids[] = $order->get_id();
                     $order->delete_meta_data($meta_key);
                     $order->save_meta_data();
+                    // GPT 8e483a2 #12: verify deletion persisted (cache-
+                    // cleared reread); log failure instead of assuming.
+                    if (function_exists('wp_cache_delete')) {
+                        wp_cache_delete($order->get_id(), 'post_meta');
+                        wp_cache_delete($order->get_id(), 'orders');
+                    }
+                    $fresh = function_exists('wc_get_order') ? wc_get_order($order->get_id()) : null;
+                    if ($fresh && (string)$fresh->get_meta($meta_key) !== '') {
+                        error_log(sprintf('[lyf] customs cleanup delete NOT persisted order=%d key=%s', $order->get_id(), $meta_key));
+                    }
                 }
 
                 if (count($orders) < $batch_size) {
@@ -699,7 +709,11 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
         $target_country = lyf_normalize_country($order->get_billing_country());
     }
     if ($target_country !== 'KR') {
-        $order->delete_meta_data('_billing_customs_auth');
+        // GPT 8e483a2 #13: non-KR must clear ALL PCCC fields, incl.
+        // encrypted+mask, so a reused draft cannot retain a prior KR PCCC.
+        foreach (array('_billing_customs_auth','_billing_customs_auth_enc','_billing_customs_auth_expires','_billing_pccc','_billing_pccc_enc','_billing_pccc_mask') as $k) {
+            $order->delete_meta_data($k);
+        }
         return;
     }
 

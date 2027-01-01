@@ -26,6 +26,7 @@ foreach (get_posts(array('post_type' => array('page', 'product'), 'posts_per_pag
         'product_cat' => wp_get_object_terms($bp->ID, 'product_cat', array('fields' => 'ids')));
 }
 $lyf_terms = get_terms(array('taxonomy' => 'product_cat', 'hide_empty' => false));
+if (is_wp_error($lyf_terms)) { fwrite(STDERR, "FAIL backup get_terms: ".$lyf_terms->get_error_message().", aborting before any write\n"); exit(1); }
 if (!is_wp_error($lyf_terms)) {
     foreach ($lyf_terms as $bt) {
         $lyf_snapshot['terms'][] = array('term_id' => (int) $bt->term_id,
@@ -41,9 +42,31 @@ if (file_put_contents($lyf_backup_file, json_encode($lyf_snapshot, JSON_UNESCAPE
 @chmod($lyf_backup_file, 0600);
 echo "backup $lyf_backup_file\n";
 function lyf_fail_stop($msg) {
-    global $lyf_backup_file;
-    echo "FAIL $msg, stopping (backup: $lyf_backup_file)\n";
+    global $lyf_backup_file, $lyf_snapshot;
+    echo "FAIL $msg, rolling back from snapshot (backup: $lyf_backup_file)\n";
+    // GPT 8e483a2 #9: automatic rollback of every snapshotted post
+    // (content/weight/categories), each verified; failures reported.
+    $rb_fail = 0;
+    foreach ((array)($lyf_snapshot['posts'] ?? array()) as $sp) {
+        $cur = get_post($sp['id']); if (!$cur) continue;
+        if ($cur->post_content !== $sp['post_content']) {
+            $r = wp_update_post(array('ID' => $sp['id'], 'post_content' => $sp['post_content']), true);
+            clean_post_cache($sp['id']);
+            if (is_wp_error($r) || get_post($sp['id'])->post_content !== $sp['post_content']) $rb_fail++;
+        }
+        if (isset($sp['product_cat']) && is_array($sp['product_cat'])) {
+            $r = wp_set_object_terms($sp['id'], array_map('intval', $sp['product_cat']), 'product_cat', false);
+            if (is_wp_error($r)) $rb_fail++;
+        }
+    }
+    echo $rb_fail ? "ROLLBACK INCOMPLETE ($rb_fail), restore manually from $lyf_backup_file\n" : "ROLLBACK OK\n";
     exit(1);
+}
+function lyf_set_terms_verified($pid, $term_ids, $label) {
+    $r = wp_set_object_terms($pid, array_map('intval', (array)$term_ids), 'product_cat', true);
+    if (is_wp_error($r)) lyf_fail_stop("$label wp_set_object_terms: " . $r->get_error_message());
+    $cur = array_map('intval', (array)wp_get_object_terms($pid, 'product_cat', array('fields' => 'ids')));
+    foreach ((array)$term_ids as $tid) if (!in_array((int)$tid, $cur, true)) lyf_fail_stop("$label term $tid not present after set (post $pid)");
 }
 
 function lyf_page($slug) {
@@ -94,7 +117,7 @@ foreach ($lines as $key => $L) {
     // merge duplicate -ko into main
     if (!empty($dup) && $ko && $dup->term_id !== $ko->term_id) {
         foreach (get_objects_in_term($dup->term_id, 'product_cat') as $pid) {
-            wp_set_object_terms($pid, array((int) $ko->term_id), 'product_cat', true);
+            lyf_set_terms_verified($pid, array((int) $ko->term_id), "merge dup $key");
             echo "CHANGE product $pid moved dup-term {$dup->term_id} -> {$ko->term_id}\n"; $changed++;
         }
         $del = wp_delete_term($dup->term_id, 'product_cat');
@@ -116,11 +139,18 @@ foreach ($lines as $key => $L) {
     if (function_exists('pll_set_term_language')) {
         foreach ($ids as $lang => $tid) {
             if ($tid && pll_get_term_language($tid) !== $lang) {
-                pll_set_term_language($tid, $lang); echo "CHANGE term $tid language -> $lang\n"; $changed++;
+                pll_set_term_language($tid, $lang);
+                if (pll_get_term_language($tid) !== $lang) lyf_fail_stop("pll_set_term_language term $tid -> $lang not persisted");
+                echo "CHANGE term $tid language -> $lang\n"; $changed++;
             } else { echo "SKIP term $tid language already $lang\n"; }
         }
         if (function_exists('pll_save_term_translations') && $ids['ko'] && $ids['en'] && $ids['ja']) {
-            pll_save_term_translations($ids); echo "CHANGE term translations linked $key " . json_encode($ids) . "\n";
+            pll_save_term_translations($ids);
+            if (function_exists('pll_get_term_translations')) {
+                $back = pll_get_term_translations($ids['ko']);
+                foreach ($ids as $l2 => $t2) if ((int)($back[$l2] ?? 0) !== (int)$t2) lyf_fail_stop("pll_save_term_translations $key $l2 mismatch");
+            }
+            echo "CHANGE term translations linked $key " . json_encode($ids) . "\n";
         }
     } else { echo "WARN Polylang functions absent; language not set for $key\n"; }
     $term_ids[$key] = $ids;
@@ -132,7 +162,7 @@ foreach ($lines as $key => $L) {
             if (!$prod) { echo "WARN product not found $slug\n"; $warn++; continue; }
             $cur = wp_get_object_terms($prod->ID, 'product_cat', array('fields' => 'ids'));
             if (in_array($ids[$lang], array_map('intval', $cur), true)) { echo "SKIP $slug already in cat {$ids[$lang]}\n"; }
-            else { wp_set_object_terms($prod->ID, array($ids[$lang]), 'product_cat', true); echo "CHANGE $slug -> cat {$ids[$lang]}\n"; $changed++; }
+            else { lyf_set_terms_verified($prod->ID, array($ids[$lang]), "assign $slug"); echo "CHANGE $slug -> cat {$ids[$lang]}\n"; $changed++; }
         }
     }
 }

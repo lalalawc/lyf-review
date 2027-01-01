@@ -20,13 +20,24 @@ function lyf_prepend($id, $block, $label) {
   if (strpos($p->post_content, 'ddp-pccc-highlight') !== false) { echo "$label $id skip (already)\n"; return; }
   // GPT审查修复: 标记被删但正文还在时不重复插入, 报人工核对
   if (strpos($p->post_content, 'DDP 배송') !== false) { echo "$label $id WARN 疑似突出块残留(无标记), 跳过待人工核对\n"; $lyf_fail++; return; }
-  update_post_meta($id, '_lyf_backup_'.time(), $p->post_content);
+  $bk_key = '_lyf_backup_'.time();
+  update_post_meta($id, $bk_key, $p->post_content);
+  if (function_exists('wp_cache_delete')) wp_cache_delete($id, 'post_meta');
+  if ((string)get_post_meta($id, $bk_key, true) !== $p->post_content) {
+    echo "$label $id FAIL backup meta not persisted, aborting this item\n"; $lyf_fail++; return;
+  }
   $expected = $block . $p->post_content;
   $r = wp_update_post(['ID' => $id, 'post_content' => $expected], true);
   if (is_wp_error($r)) { echo "$label $id FAIL " . $r->get_error_message() . "\n"; $lyf_fail++; return; }
   clean_post_cache($id);
   $back = get_post($id);
-  if (!$back || $back->post_content !== $expected) { echo "$label $id FAIL readback mismatch\n"; $lyf_fail++; return; }
+  if (!$back || $back->post_content !== $expected) {
+    echo "$label $id FAIL readback mismatch, rolling back\n";
+    wp_update_post(['ID' => $id, 'post_content' => $p->post_content], true);
+    clean_post_cache($id);
+    if (get_post($id)->post_content !== $p->post_content) echo "$label $id ROLLBACK FAILED, backup meta $bk_key\n";
+    $lyf_fail++; return;
+  }
   echo "$label $id ok (status kept: {$p->post_status})\n";
 }
 

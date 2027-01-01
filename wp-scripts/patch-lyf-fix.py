@@ -5,6 +5,29 @@ Anchored + idempotent; not fatal if anchors differ (mu-plugin backstop
 and meta cleanup still apply), but prints what happened."""
 import sys
 
+def _lyf_safe_write(path, new_text, orig_text):
+    """GPT 8e483a2 #9: backup (verified) -> atomic write -> php -l ->
+    readback; any failure restores the backup and exits nonzero."""
+    import os, subprocess, tempfile, time
+    bk = f"{path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+    with open(bk, 'w', encoding='utf-8') as fh: fh.write(orig_text)
+    if open(bk, encoding='utf-8').read() != orig_text:
+        print('FAIL backup verify', bk); raise SystemExit(1)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or '.')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh: fh.write(new_text)
+        r = subprocess.run(['php', '-l', tmp], capture_output=True, text=True)
+        if r.returncode != 0:
+            print('FAIL php -l', r.stdout, r.stderr); raise SystemExit(1)
+        os.replace(tmp, path)
+        if open(path, encoding='utf-8').read() != new_text:
+            raise IOError('readback mismatch')
+    except BaseException:
+        with open(path, 'w', encoding='utf-8') as fh: fh.write(orig_text)
+        print('ROLLED BACK', path, 'backup', bk)
+        raise
+    print('backup', bk)
+
 import os
 _base = '/var/www/wp-test/wp-content/mu-plugins'
 f = os.path.join(_base, 'lyf-fix-20261227.php')
@@ -42,7 +65,7 @@ else:
     print('WARN lyf-fix scalar-branch anchor not found')
 
 if s != orig:
-    open(f, 'w', encoding='utf-8').write(s)
+    _lyf_safe_write(f, s, orig)
     print('lyf-fix.php updated')
 else:
     print('lyf-fix.php unchanged')

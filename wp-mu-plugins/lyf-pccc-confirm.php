@@ -307,7 +307,7 @@ $src = $is_post ? $_POST : $_GET;
 if (!isset($src["lyf_pccc_confirm"]) && !isset($_COOKIE["lyf_pccc_sess"])) return;
 if (!isset($src["lyf_pccc_confirm"])) return;
 if (function_exists('nocache_headers')) nocache_headers();
-if (!headers_sent()) header('Referrer-Policy: no-referrer');
+if (!headers_sent()) { header('Referrer-Policy: no-referrer'); header('Cache-Control: no-store, private'); header('X-Robots-Tag: noindex, nofollow'); } // GPT 8e483a2 #14 residual: token in email URL, single-use+hash-only+POST exchange; logs may still record URL
 $id = isset($src["order_id"]) ? absint($src["order_id"]) : 0;
 $order = $id ? wc_get_order($id) : false;
 $hash = $order ? (string) $order->get_meta("_pccc_confirm_token_hash") : "";

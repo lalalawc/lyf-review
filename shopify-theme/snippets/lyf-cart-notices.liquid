@@ -28,21 +28,10 @@
     </select>
     <div id="lyf-pccc-block">
     <p style="margin:12px 0 4px;"><strong>개인통관고유부호(PCCC) *</strong></p>
-    <p style="margin:0 0 8px;">한국 배송 시 필수입니다. P로 시작하는 13자리(P+숫자 12자리), 수령인 본인 명의여야 하며 이름·휴대폰·우편번호와 일치해야 합니다.
+    <p style="margin:0 0 8px;">한국 배송 시 필수입니다. P로 시작하는 13자리(P+숫자 12자리), 수령인 본인 명의여야 하며 이름·휴대폰·우편번호와 일치해야 합니다. 이 화면에서는 형식만 확인하고 번호를 저장하지 않습니다. 결제 페이지 추가 정보란에 같은 번호를 다시 입력해 주세요. (형식 확인은 관세청 본인 일치 검증이 아닙니다.)
       <a href="/pages/pccc-guide">발급 방법 보기</a></p>
-    {%- comment -%} Privacy / residual risk (GPT 629e78f #1/#2, NOT solved
-      by the theme): cart attributes are PLAINTEXT in Shopify and become
-      order attributes; the full PCCC must stay in the attribute or the
-      order cannot be fulfilled/customs-cleared, so masking-only storage
-      was rejected. Mitigations here: never render the saved PCCC back
-      into HTML/input (masked acknowledgement only), buyer re-enters per
-      checkout, non-KR saves PCCC='', and layout/theme.liquid clears the
-      attributes when the cart is empty (post-checkout / emptied cart).
-      Server-side enforcement + encrypted storage still REQUIRE a
-      Checkout Validation / checkout extension or disabling accelerated
-      checkout in admin -- theme JS can be bypassed (direct /checkout,
-      checkout-page Express buttons). Do not claim this is closed. {%- endcomment -%}
-    {% if cart.attributes['PCCC'] != blank %}<p style="margin:0 0 6px;color:#555;">저장된 PCCC: P•••••••••••• (보안을 위해 다시 입력해 주세요)</p>{% endif %}
+    {%- comment -%} GPT 8e483a2 #1/#2: full PCCC is NEVER written to cart attributes (plaintext). Only PCCC_provided=yes/no + ship_country are saved; legacy PCCC attribute is actively cleared on every save. Buyer re-enters the number in checkout additional information (native/Tonggwan flow). Server-side country enforcement: shopify-extensions/pccc-validation (must be deployed as a Shopify Function; theme JS alone can be bypassed via direct /checkout). Format check only -- not customs identity verification (#11). {%- endcomment -%}
+    {% if cart.attributes['PCCC_provided'] == 'yes' %}<p style="margin:0 0 6px;color:#555;">PCCC 형식 확인 완료 (번호는 장바구니에 저장되지 않습니다. 결제 페이지 추가 정보란에 다시 입력해 주세요)</p>{% endif %}
     <input type="text" id="lyf-cart-pccc" maxlength="13" placeholder="P123456789012" autocomplete="off" autocapitalize="characters" spellcheck="false"
       style="width:100%;padding:10px;border:1px solid #ccc;border-radius:8px;text-transform:uppercase">
     <p id="lyf-pccc-err" style="display:none;color:#c00;margin:6px 0 0;">PCCC를 P+숫자 12자리로 입력해 주세요.</p>
@@ -67,21 +56,29 @@
       var editSeq=0;
       if(country)country.addEventListener('change',function(){ editSeq++; saved=false; err.style.display='none'; sync(); });
       input.addEventListener('input',function(){ editSeq++; saved=false; err.style.display='none'; });
+      // Serial queue (GPT 8e483a2 #3): saves NEVER run in parallel, so an
+      // older request cannot land last on the server and overwrite a
+      // newer one. Queued stale saves are skipped before fetching.
+      var saveChain=Promise.resolve();
       function save(cb){
-        var seq=editSeq, snapCountry=country?country.value:'KR', snapPccc=snapCountry==='KR'?val():'';
-        fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},
-          body:JSON.stringify({attributes:{PCCC:snapPccc,ship_country:snapCountry}})})
-          .then(function(r){ return r.ok ? r.json().catch(function(){return null;}) : null; })
-          .then(function(cart){
-            if(seq!==editSeq){ cb(false,true); return; } // stale: newer edit wins
-            // Readback: only trust saved when the returned cart attributes
-            // match the snapshot exactly.
-            var attrs=(cart&&cart.attributes)||{};
-            var ok=!!cart && (attrs.PCCC||'')===snapPccc && (attrs.ship_country||'')===snapCountry;
-            saved=ok;
-            if(ok){ savedCountry=snapCountry; savedPccc=snapPccc; }
-            cb(ok,false);
-          }).catch(function(){ if(seq!==editSeq){ cb(false,true); return; } saved=false; cb(false,false); });
+        var seq=editSeq, snapCountry=country?country.value:'KR';
+        var snapProvided=(snapCountry==='KR' && valid())?'yes':'no';
+        saveChain=saveChain.then(function(){
+          if(seq!==editSeq){ cb(false,true); return; }
+          // #1: PCCC:'' clears any legacy plaintext attribute; the full
+          // number itself is never sent to cart attributes.
+          return fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},
+            body:JSON.stringify({attributes:{PCCC:'',PCCC_provided:snapProvided,ship_country:snapCountry}})})
+            .then(function(r){ return r.ok ? r.json().catch(function(){return null;}) : null; })
+            .then(function(cart){
+              if(seq!==editSeq){ cb(false,true); return; }
+              var attrs=(cart&&cart.attributes)||{};
+              var ok=!!cart && !(attrs.PCCC||'') && (attrs.PCCC_provided||'')===snapProvided && (attrs.ship_country||'')===snapCountry;
+              saved=ok;
+              if(ok){ savedCountry=snapCountry; savedPccc=''; }
+              cb(ok,false);
+            }).catch(function(){ if(seq!==editSeq){ cb(false,true); return; } saved=false; cb(false,false); });
+        });
       }
       document.addEventListener('click',function(e){
         var t=e.target.closest('[name="checkout"], .cart__checkout-button, .shopify-payment-button, .additional-checkout-buttons, [data-shopify="payment-button"]');
