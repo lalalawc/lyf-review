@@ -83,15 +83,21 @@ add_filter('woocommerce_paypal_payments_create_order_request_body_data', 'lyf_pp
 add_filter('woocommerce_paypal_payments_patch_order_request_body_data', 'lyf_pp_convert_body', 99);
 // Some versions use these names
 add_filter('woocommerce_paypal_payments_create_order_request_data', 'lyf_pp_convert_body', 99);
-// Order note/meta
+// Record an estimate only: checkout order creation is not proof that
+// PayPal captured funds. Never label this amount "charged" or imply payment
+// success here; the gateway's capture/payment-complete event owns that state.
 add_action('woocommerce_checkout_order_processed', function($order_id){
     $order=wc_get_order($order_id); if(!$order) return;
     if ($order->get_currency()==='KRW' && strpos((string)$order->get_payment_method(),'ppcp')===0){
-        $usd=number_format($order->get_total()/lyf_pp_rate(),2,'.','');
-        $order->update_meta_data('_lyf_paypal_charged_currency','USD');
-        $order->update_meta_data('_lyf_paypal_charged_amount_usd',$usd);
-        $order->update_meta_data('_lyf_paypal_krw_usd_rate',lyf_pp_rate());
-        $order->add_order_note(sprintf('PayPal KRW not supported: charged USD %s (KRW %s / %s).',$usd,$order->get_total(),lyf_pp_rate()));
+        $rate = lyf_pp_rate();
+        $usd = number_format($order->get_total()/$rate,2,'.','');
+        $order->update_meta_data('_lyf_paypal_estimated_currency','USD');
+        $order->update_meta_data('_lyf_paypal_estimated_amount_usd',$usd);
+        $order->update_meta_data('_lyf_paypal_krw_usd_rate',$rate);
+        $order->add_order_note(sprintf(
+            'PayPal KRW conversion estimate (not a capture confirmation): USD %s (KRW %s / rate %s).',
+            $usd, $order->get_total(), $rate
+        ));
         $order->save();
     }
 }, 99);
