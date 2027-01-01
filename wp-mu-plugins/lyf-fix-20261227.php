@@ -726,8 +726,8 @@ add_filter('gettext', function($translated,$text,$domain){
     if($domain!=='woocommerce') return $translated;
     $lang=function_exists('lyf_fix_current_lang')?lyf_fix_current_lang():'ko';
     $map=array(
-      'ko'=>array('Add to cart'=>'장바구니 담기','Proceed to checkout'=>'결제하기','Place order'=>'주문하기','Cart'=>'장바구니','Checkout'=>'결제','Subtotal'=>'소계','Shipping'=>'배송비','Total'=>'합계','Free shipping'=>'무료배송','View cart'=>'장바구니 보기'),
-      'ja'=>array('Add to cart'=>'カートに入れる','Proceed to checkout'=>'購入手続きへ','Place order'=>'注文する','Cart'=>'カート','Checkout'=>'購入手続き','Subtotal'=>'小計','Shipping'=>'送料','Total'=>'合計','Free shipping'=>'送料無料','View cart'=>'カートを見る'),
+      'ko'=>array('Add to cart'=>'장바구니 담기','Proceed to checkout'=>'결제하기','Place order'=>'주문하기','Cart'=>'장바구니','Checkout'=>'결제','Subtotal'=>'소계','Shipping'=>'배송비','Total'=>'합계','Free shipping'=>'무료배송','View cart'=>'장바구니 보기','Fixed rate'=>'배송비','Flat rate'=>'배송비'),
+      'ja'=>array('Add to cart'=>'カートに入れる','Proceed to checkout'=>'購入手続きへ','Place order'=>'注文する','Cart'=>'カート','Checkout'=>'購入手続き','Subtotal'=>'小計','Shipping'=>'送料','Total'=>'合計','Free shipping'=>'送料無料','View cart'=>'カートを見る','Fixed rate'=>'送料','Flat rate'=>'送料'),
     );
     return isset($map[$lang][$text])?$map[$lang][$text]:$translated;
 },99,3);
@@ -895,3 +895,20 @@ add_filter('woocommerce_short_description', 'lyf_fix_dedup_ddp_pccc_block', 20);
 add_action('wp_head', function () {
     echo '<style>.lyf-hero-trust{display:flex;flex-wrap:wrap;gap:8px;list-style:none;margin:18px 0 0;padding:0}.lyf-hero-trust li{background:rgba(255,255,255,.82);border:1px solid #f2d06b;border-radius:999px;padding:7px 13px;font-size:14px;font-weight:600;color:#5b4a12}.lyf-empty-cart{text-align:center;padding:44px 20px}.lyf-empty-flower{width:110px;height:auto;margin:0 auto 14px;display:block}.lyf-empty-cart-title{font-size:26px;font-weight:700;margin:0 0 8px}.lyf-empty-cart-desc{margin:0 0 22px;color:#666}.lyf-empty-cart-btn{display:inline-block;background:#ffd94d;color:#4a3a00;font-weight:700;padding:12px 26px;border-radius:999px;text-decoration:none}.lyf-empty-cart-btn:hover{background:#ffcf2e;color:#4a3a00}.woocommerce-cart .cart-empty,.woocommerce-cart .return-to-shop{display:none}.lyf-product-long{max-width:820px;margin:44px auto;padding:0 20px;line-height:1.75}.lyf-product-long h3{margin-top:30px}.lyf-product-long details{border-bottom:1px solid #eee;padding:10px 0}.lyf-product-long summary{cursor:pointer;font-weight:600}</style>';
 }, 30);
+
+// Coupon error localization (GPT full-repo: English coupon notice on KR cart).
+add_filter('woocommerce_coupon_error', function($err, $code, $coupon){
+    $lang=function_exists('lyf_fix_current_lang')?lyf_fix_current_lang():'ko';
+    if($lang==='ko') return '존재하지 않는 쿠폰입니다. 코드를 다시 확인해 주세요.';
+    if($lang==='ja') return 'クーポンが存在しません。コードをご確認ください。';
+    return $err;
+},99,3);
+add_filter('gettext', function($translated,$text,$domain){
+    if($domain!=='woocommerce') return $translated;
+    if(strpos($text,'does not exist')!==false && stripos($text,'coupon')!==false){
+        $lang=function_exists('lyf_fix_current_lang')?lyf_fix_current_lang():'ko';
+        if($lang==='ko') return '존재하지 않는 쿠폰입니다.';
+        if($lang==='ja') return 'クーポンが存在しません。';
+    }
+    return $translated;
+},100,3);

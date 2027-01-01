@@ -30,7 +30,9 @@ add_filter('woocommerce_package_rates', function ($rates, $package) {
         if (lyf_rate_is_free_shipping($rate, $id)) { $free[$id] = $rate; }
         else { $rest[$id] = $rate; }
     }
-    return $free ? array_merge($free, $rest) : $rates;
+    // Free shipping reached: drop paid rates entirely so buyers cannot
+    // mis-select a paid rate next to the free one (GPT full-repo P2).
+    return $free ? $free : $rates;
 }, 100, 2);
 
 // 2) Force chosen method to the free_shipping rate when present,

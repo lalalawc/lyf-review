@@ -2,10 +2,30 @@
 /* PayPal does not support KRW: convert PPCP order to USD at fixed rate. Frontend stays KRW. */
 if (!defined('ABSPATH')) exit;
 function lyf_pp_rate(){
-    $rate = (float) apply_filters('lyf_paypal_krw_usd_rate', 1450.0);
-    // A misconfigured filter must never divide by zero / invert amounts.
-    return $rate > 0 ? $rate : 1450.0;
-} // KRW per 1 USD, update as needed
+    // Manual override wins (filter returning != 1450). Otherwise auto-fetch
+    // USD/KRW (frankfurter.app, no key) cached 12h in a transient, sanity
+    // bounds 900-2200, +2% buffer against FX movement between create/capture.
+    // Any failure falls back to last cached value, then 1450. Never 0.
+    $override = (float) apply_filters('lyf_paypal_krw_usd_rate', 1450.0);
+    if ($override > 0 && $override !== 1450.0) return $override;
+    if (function_exists('get_transient')) {
+        $cached = (float) get_transient('lyf_pp_rate_krw');
+        if ($cached >= 900 && $cached <= 2200) return $cached;
+        if (function_exists('wp_remote_get')) {
+            $res = wp_remote_get('https://api.frankfurter.app/latest?from=USD&to=KRW', array('timeout' => 5));
+            if (!is_wp_error($res)) {
+                $body = json_decode(wp_remote_retrieve_body($res), true);
+                $krw = isset($body['rates']['KRW']) ? (float) $body['rates']['KRW'] : 0.0;
+                if ($krw >= 900 && $krw <= 2200) {
+                    $rate = round($krw * 1.02, 2);
+                    set_transient('lyf_pp_rate_krw', $rate, 12 * HOUR_IN_SECONDS);
+                    return $rate;
+                }
+            }
+        }
+    }
+    return 1450.0;
+} // KRW per 1 USD, auto-updated (GPT full-repo P2)
 function lyf_pp_convert_amount($krw){
     $krw = (float) $krw;
     if ($krw == 0.0) return '0.00'; // zero stays zero: free shipping,
@@ -74,6 +94,142 @@ add_action('woocommerce_checkout_order_processed', function($order_id){
 // Checkout notice for Korean shoppers
 add_action('woocommerce_review_order_before_payment', function(){
     if (function_exists('get_woocommerce_currency') && get_woocommerce_currency()==='KRW'){
-        echo '<p class="lyf-paypal-usd-note">PayPal 결제 시 원화 금액이 고정 환율(1 USD = '.esc_html(number_format(lyf_pp_rate())).' KRW)로 USD로 환산되어 청구됩니다.</p>';
+        echo '<p class="lyf-paypal-usd-note">PayPal 결제 시 원화 금액이 환율(1 USD ≈ '.esc_html(number_format(lyf_pp_rate())).' KRW)로 USD로 환산되어 청구됩니다.</p>';
     }
+});
+
+/* ============================================================
+ * PayPal Express PCCC guard (GPT full-repo P1, 2027-01-01).
+ * Express create-order bypassed classic checkout validation and
+ * the USD conversion (CURRENCY_NOT_SUPPORTED). Layers:
+ * 1) Cart/checkout PCCC field + JS gate on express buttons.
+ * 2) AJAX save of PCCC into WC session, AES-encrypted only.
+ * 3) Server guard on PPCP create/patch order body: KR shipping
+ *    (or KRW cart) without a valid PCCC throws before PayPal
+ *    order creation; conversion filter (99) then USD-converts.
+ * 4) Order-creation backstop: PPCP KR order without encrypted
+ *    PCCC meta takes it from session or is rejected.
+ * ============================================================ */
+function lyf_pp_valid_pccc($v){
+    $v = strtoupper(trim((string)$v));
+    return preg_match('/^P[0-9]{12}$/', $v) === 1 ? $v : '';
+}
+function lyf_pp_session_pccc(){
+    if (!function_exists('WC') || !WC() || !WC()->session) return '';
+    $enc = (string) WC()->session->get('lyf_pccc_enc', '');
+    if ($enc === '' || !function_exists('lyf_pccc_decrypt')) return '';
+    return lyf_pp_valid_pccc(lyf_pccc_decrypt($enc));
+}
+function lyf_pp_posted_pccc(){
+    foreach (array('billing_pccc','lyf_pccc','pccc') as $k) {
+        if (isset($_POST[$k])) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- PPCP request, validated by format only
+            $v = lyf_pp_valid_pccc(sanitize_text_field(wp_unslash($_POST[$k])));
+            if ($v !== '') return $v;
+        }
+    }
+    return '';
+}
+function lyf_pp_body_country($data){
+    if (is_array($data)) {
+        foreach ($data as $k => $v) {
+            if ($k === 'country_code' && is_string($v) && $v !== '') return strtoupper($v);
+            if (is_array($v)) { $c = lyf_pp_body_country($v); if ($c !== '') return $c; }
+        }
+    }
+    return '';
+}
+function lyf_pp_is_kr_context($data = null){
+    $c = lyf_pp_body_country($data);
+    if ($c !== '') return $c === 'KR';
+    if (function_exists('WC') && WC() && WC()->customer) {
+        $c = strtoupper((string) WC()->customer->get_shipping_country());
+        if ($c === '') $c = strtoupper((string) WC()->customer->get_billing_country());
+        if ($c !== '') return $c === 'KR';
+    }
+    return function_exists('get_woocommerce_currency') && get_woocommerce_currency() === 'KRW';
+}
+function lyf_pp_express_guard($data){
+    if (lyf_pp_is_kr_context($data)
+        && lyf_pp_session_pccc() === '' && lyf_pp_posted_pccc() === '') {
+        throw new Exception('개인통관고유부호(PCCC)를 먼저 입력해 주세요. P로 시작하는 13자리 부호가 필요합니다.');
+    }
+    return $data;
+}
+add_filter('woocommerce_paypal_payments_create_order_request_body_data', 'lyf_pp_express_guard', 1);
+add_filter('woocommerce_paypal_payments_patch_order_request_body_data', 'lyf_pp_express_guard', 1);
+add_filter('woocommerce_paypal_payments_create_order_request_data', 'lyf_pp_express_guard', 1);
+// Backstop at WC order creation (express + classic PPCP).
+add_action('woocommerce_checkout_create_order', function($order, $data){
+    if (!($order instanceof WC_Order)) return;
+    $method = (string) ($data['payment_method'] ?? $order->get_payment_method());
+    if (strpos($method, 'ppcp') !== 0) return;
+    $country = strtoupper((string) $order->get_shipping_country());
+    if ($country === '') $country = strtoupper((string) $order->get_billing_country());
+    if ($country !== 'KR' && $order->get_currency() !== 'KRW') return;
+    if ($order->get_meta('_billing_pccc_enc')) return; // classic path stored it
+    $pccc = lyf_pp_session_pccc();
+    if ($pccc === '') $pccc = lyf_pp_posted_pccc();
+    $stored = $pccc !== '' && function_exists('lyf_store_pccc_encrypted')
+        && lyf_store_pccc_encrypted($order, $pccc) === true;
+    if (!$stored) {
+        throw new Exception('개인통관고유부호(PCCC)를 먼저 입력해 주세요.');
+    }
+}, 5, 2);
+// AJAX: save PCCC (encrypted) to session before express click.
+add_action('wp_ajax_lyf_save_pccc', 'lyf_pp_ajax_save_pccc');
+add_action('wp_ajax_nopriv_lyf_save_pccc', 'lyf_pp_ajax_save_pccc');
+function lyf_pp_ajax_save_pccc(){
+    check_ajax_referer('lyf_save_pccc');
+    $pccc = lyf_pp_posted_pccc();
+    if ($pccc === '' || !function_exists('lyf_pccc_encrypt') || !function_exists('WC') || !WC()->session) {
+        wp_send_json_error(array('message' => 'PCCC 형식을 확인해 주세요.'), 422);
+    }
+    $enc = lyf_pccc_encrypt($pccc);
+    if (!$enc) wp_send_json_error(array('message' => 'PCCC secure storage unavailable.'), 500);
+    WC()->session->set('lyf_pccc_enc', $enc);
+    wp_send_json_success();
+}
+// Cart PCCC field + express-button gate (cart & checkout, KRW only).
+add_action('wp_footer', function(){
+    if (!function_exists('is_cart') || !(is_cart() || is_checkout())) return;
+    if (!function_exists('get_woocommerce_currency') || get_woocommerce_currency() !== 'KRW') return;
+    $nonce = wp_create_nonce('lyf_save_pccc');
+    $ajax = admin_url('admin-ajax.php');
+    ?>
+    <script>
+    jQuery(function($){
+      var saved=false, saving=false;
+      function pcccVal(){
+        var v=$('#billing_pccc').val()||$('#lyf_cart_pccc').val()||'';
+        return v.toString().trim().toUpperCase();
+      }
+      function valid(v){ return /^P[0-9]{12}$/.test(v); }
+      if ($('#lyf_cart_pccc').length===0 && $('#billing_pccc').length===0) {
+        $('.ppc-button-wrapper, #ppc-button-ppcp-gateway, .wc-block-components-express-payment')
+          .first().before('<p class="lyf-cart-pccc"><label>개인통관고유부호 (PCCC) *<br>'+
+            '<input type="text" id="lyf_cart_pccc" maxlength="13" placeholder="P123456789012" '+
+            'style="width:100%;padding:10px"></label></p>');
+      }
+      $(document).on('input', '#billing_pccc, #lyf_cart_pccc', function(){ saved=false; });
+      // Capture-phase gate: express buttons must not fire without PCCC.
+      document.addEventListener('click', function(e){
+        var t=e.target.closest('.ppc-button-wrapper, #ppc-button-ppcp-gateway, [id^="ppc-button"], .paypal-buttons');
+        if(!t || saved) return;
+        var v=pcccVal();
+        if(!valid(v)){
+          e.preventDefault(); e.stopPropagation();
+          alert('개인통관고유부호(PCCC)를 먼저 입력해 주세요. P로 시작하는 13자리입니다.');
+          ($('#billing_pccc').length?$('#billing_pccc'):$('#lyf_cart_pccc')).focus();
+          return;
+        }
+        if(saving){ e.preventDefault(); e.stopPropagation(); return; }
+        e.preventDefault(); e.stopPropagation(); saving=true;
+        $.post(<?php echo wp_json_encode($ajax); ?>,
+          {action:'lyf_save_pccc', _ajax_nonce:<?php echo wp_json_encode($nonce); ?>, lyf_pccc:v})
+         .done(function(){ saved=true; saving=false; t.click(); })
+         .fail(function(){ saving=false; alert('PCCC 저장에 실패했습니다. 다시 시도해 주세요.'); });
+      }, true);
+    });
+    </script>
+    <?php
 });

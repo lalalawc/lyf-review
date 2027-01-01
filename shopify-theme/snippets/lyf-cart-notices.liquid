@@ -13,6 +13,48 @@
       <div style="height:100%;width:{{ lyf_pct }}%;background:#111;border-radius:4px;"></div>
     </div>
     {%- comment -%}
+      PCCC gate (GPT full-repo P1): theme cannot validate Shopify checkout
+      or its top Express buttons, so gate every theme-side entry here:
+      PCCC input required before checkout / dynamic checkout buttons,
+      saved as cart attribute PCCC for the order. Checkout-page Express
+      still needs admin-side accelerated-checkout control or a checkout
+      validation extension -- documented in ALL-ISSUES, not faked here.
+    {%- endcomment -%}
+    <p style="margin:12px 0 4px;"><strong>개인통관고유부호(PCCC) *</strong></p>
+    <p style="margin:0 0 8px;">한국 배송 시 필수입니다. P로 시작하는 13자리(P+숫자 12자리), 수령인 본인 명의여야 합니다.
+      <a href="/pages/pccc-guide">발급 방법 보기</a></p>
+    <input type="text" id="lyf-cart-pccc" maxlength="13" placeholder="P123456789012"
+      value="{{ cart.attributes['PCCC'] | escape }}"
+      style="width:100%;padding:10px;border:1px solid #ccc;border-radius:8px;text-transform:uppercase">
+    <p id="lyf-pccc-err" style="display:none;color:#c00;margin:6px 0 0;">PCCC를 P+숫자 12자리로 입력해 주세요.</p>
+    <script>
+    (function(){
+      var input=document.getElementById('lyf-cart-pccc'); if(!input) return;
+      var err=document.getElementById('lyf-pccc-err'), saved=/^P[0-9]{12}$/.test(input.value.trim().toUpperCase());
+      function val(){ return input.value.trim().toUpperCase(); }
+      function valid(){ return /^P[0-9]{12}$/.test(val()); }
+      input.addEventListener('input',function(){ saved=false; err.style.display='none'; });
+      function save(cb){
+        fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({attributes:{PCCC:val()}})})
+          .then(function(r){ saved=r.ok; cb(r.ok); }).catch(function(){ cb(false); });
+      }
+      document.addEventListener('click',function(e){
+        var t=e.target.closest('[name="checkout"], .cart__checkout-button, .shopify-payment-button, .additional-checkout-buttons, [data-shopify="payment-button"]');
+        if(!t || saved) return;
+        if(!valid()){ e.preventDefault(); e.stopPropagation(); err.style.display='block'; input.focus(); return; }
+        e.preventDefault(); e.stopPropagation();
+        save(function(ok){ if(ok){ t.click(); } else { err.style.display='block'; } });
+      },true);
+      document.addEventListener('submit',function(e){
+        if(e.target.action && e.target.action.indexOf('/cart')>-1 && !valid()){
+          e.preventDefault(); err.style.display='block'; input.focus();
+        }
+      },true);
+    })();
+    </script>
+  </div>
+    {%- comment -%}
       PCCC guidance only. The actual PCCC field and its validation live in
       Shopify checkout (native field, no asterisk shown but empty submission
       is blocked for Korean addresses -- verified in the 2027-01-01 test

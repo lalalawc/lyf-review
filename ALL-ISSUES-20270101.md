@@ -1,0 +1,55 @@
+# 全仓问题总清单（历轮 GPT 审查合并，2027-01-01 晚）
+
+状态口径：✅代码已修（待部署实测）/ 🟢已部署实测 / ⏳须真机验收（代码无法代替）/
+👤须 tan 或外部（合规/后台/付款决定）/ ❌未修。部署后把 ✅ 改 🟢 并写证据，
+不要把「写了方案」当「已修复」。
+
+## P1 库存
+- 🟢 双语言各卖1少扣（9,9,10→8）、批量补货虚增（15,15,15→15 不再25）
+- 🟢 基线损坏/撕裂写/last-map不一致取最小值不虚增；16组计算测试
+- 🟢 预留锁内重读、清理加锁、多组回滚、回读验证 expires 精确核对
+- 🟢 匿名 token 同 IP 冲突→随机 cookie；同请求 static 缓存+$_COOKIE 回写
+- ⏳ 并发抢最后一件真机、同 IP 双访客、DB 写入失败注入：须 VM 真机测
+- ⏳ 预留/绑定/释放/回滚真实订单路径：须真实下单验收（不付款测不到）
+
+## P1 PCCC / PayPal Express
+- ✅ WP Express：购物车 PCCC 字段+JS 按钮门禁、AJAX 加密存 session、
+  PPCP create/patch 建单前服务端校验（KR 无有效 PCCC 抛错拦截）、
+  订单创建 backstop（session 取 PCCC 加密存储否则拒绝）、USD 转换覆盖
+  create/patch body（breakdown 对齐）。待部署后三场景实测：
+  KR 空/错格式必须拦截、正确正常继续（普通+Express 两路）。
+- ✅ Shopify 主题侧：购物车 PCCC 必填输入+结账/动态按钮门禁+cart
+  attribute 保存。❌ 结账页顶部 Express 主题无法拦截：👤 须后台关
+  accelerated checkout 或装 checkout validation 扩展，二选一 tan 定。
+- ⏳ PayPal 真实建单/capture/退款/金额核对：须真卡小额实测
+- ✅ 固定汇率1450→自动抓取 USD/KRW（frankfurter，12h缓存，900-2200
+   sanity，+2% buffer，失败回退1450，filter 可手动覆盖）
+
+## P2 部署/CI/测试
+- 🟢 deploy.sh 自动回滚、冒烟内容检查、备份目录 fail-closed、删旧 mu
+- ✅ CI 模板 ci/ci.yml.example（php -l 全量、库存16组、PayPal测试、check-deploy-sync、Shopify JSON 解析）；推仓 token 无 workflow 权限无法直接建 .github/workflows，须网页粘贴启用后看首次运行
+- ✅ PayPal USD 单元测试新增（转换/零金额/Express KR 拦截/US 放行）
+- ⏳ Snippet #9 后台版本核对（deploy.sh 不更新 Snippet，须后台对版）
+- ⏳ 16组 PHP 测试 VM 实跑（CI 跑通后以 CI 为据）
+
+## P2 体验/两店同步
+- ✅ WP 满免邮后付费配送选项移除（只剩免费，防误选多付）
+- ✅ WP Fixed rate→배송비/送料、优惠券不存在提示韩/日文
+- ⏳ 日英结账跳韩文、抽屉韩文、PayPal 按钮中文、CusRev 多语言：
+  须访客实测逐项确认现状后再改（勿凭记忆改）
+- ⏳ WP 抽屉免邮进度条与 Shopify 同步、页眉购物车角标、英文导航拥挤
+- 👤 Shopify 加购后保持 /cart 还是直达 /checkout（tan 定，未擅自改）
+- 👤 首页数量初始0（多选带全部，tan 定）与商店页默认1不一致：按店规保留
+
+## 合规/外部（代码修不了，不编造）
+- 👤 韩国通信销售业申报号空缺（海外主体适用性须核实）
+- 👤 成品检测报告 0 份（工厂报告 tan 自己问；禁宣称 KC/食品级）
+- 👤 HS 编码空（等货代定）；济州附加费金额未定
+- 👤 韩国钱包 Kakao/Naver/Toss 未开（UseePay 称预计1月底）
+- 👤 主体双轨等 UseePay 通知改回；货代书面确认（ECB/PCCC/9610）
+- 👤 Judge.me 0评价启用与否；Shopify 税设置「含税」口径确认
+
+## 开售判断（与 GPT 一致）
+国际卡已接通≠可全面开售。顺序：部署本轮→CI绿→两店 Express 三场景
+实测→真卡小额付款/退款→并发真机→小范围试营业人工盯单→合规闭环后
+正式开售。真实韩国订单仍 0。

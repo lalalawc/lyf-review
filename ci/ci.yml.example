@@ -1,0 +1,29 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with: { php-version: '8.2' }
+      - name: PHP lint all mu-plugins and tests
+        run: |
+          for f in wp-mu-plugins/*.php wp-scripts/*.php wp-code-snippets/*.php; do php -l "$f"; done
+      - name: Stock sync tests
+        run: php wp-scripts/stock-sync-test.php
+      - name: PayPal USD tests
+        run: php wp-scripts/paypal-usd-test.php
+      - name: Deploy sync check
+        run: bash wp-scripts/check-deploy-sync.sh
+      - name: JSON templates parse
+        run: |
+          python3 - <<'PY'
+          import json,pathlib,re,sys
+          bad=0
+          for p in pathlib.Path('shopify-theme').rglob('*.json'):
+              t=re.sub(r'^/\*.*?\*/','',p.read_text(encoding='utf-8'),flags=re.S)
+              try: json.loads(t)
+              except Exception as e: print('BAD',p,e); bad+=1
+          sys.exit(1 if bad else 0)
+          PY
