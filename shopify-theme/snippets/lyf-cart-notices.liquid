@@ -53,10 +53,10 @@
       var saved = !!country && savedCountry===country.value && !isKR();
       if(country)country.addEventListener('change',function(){ saved=false; err.style.display='none'; sync(); });
       input.addEventListener('input',function(){ saved=false; err.style.display='none'; });
-      function save(cb){
+      var saving=false; function save(cb){ if(saving){cb(false);return;} saving=true; var c0=country?country.value:'KR',v0=val();
         fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json'},
           body:JSON.stringify({attributes:{PCCC:isKR()?val():'',ship_country:country?country.value:'KR'}})})
-          .then(function(r){ saved=r.ok; if(r.ok){ savedCountry=country?country.value:'KR'; savedPccc=isKR()?val():''; } cb(r.ok); }).catch(function(){ saved=false; cb(false); });
+          .then(function(r){ saving=false; if((country?country.value:'KR')!==c0||val()!==v0){saved=false;cb(false);return;} saved=r.ok; if(r.ok){ savedCountry=country?country.value:'KR'; savedPccc=isKR()?val():''; } cb(r.ok); }).catch(function(){ saving=false; saved=false; cb(false); });
       }
       document.addEventListener('click',function(e){
         var t=e.target.closest('[name="checkout"], .cart__checkout-button, .shopify-payment-button, .additional-checkout-buttons, [data-shopify="payment-button"]');
@@ -67,7 +67,7 @@
       },true);
       document.addEventListener('submit',function(e){
         var f=e.target;
-        if(!f.action || f.action.indexOf('/cart')===-1 || saved) return;
+        if(!f.action || f.action.indexOf('/cart')===-1 || saved || !f.querySelector('[name="checkout"]')) return;
         if(!valid()){ e.preventDefault(); err.style.display='block'; input.focus(); return; }
         e.preventDefault();
         save(function(ok){ if(ok){ f.submit(); } else { err.style.display='block'; } });

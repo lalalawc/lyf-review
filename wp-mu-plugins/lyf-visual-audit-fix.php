@@ -8,7 +8,7 @@ if (!defined('ABSPATH')) exit;
 
 add_action('wp_footer', function () {
     if (is_admin()) return;
-    $rate = (float) apply_filters('lyf_paypal_krw_usd_rate', 1450.0);
+    $rate = function_exists('lyf_pp_rate') ? lyf_pp_rate() : 1450.0;
     $is_krw = function_exists('get_woocommerce_currency') && get_woocommerce_currency() === 'KRW';
     ?>
 <style>
@@ -29,7 +29,7 @@ add_action('wp_footer', function () {
 </style>
 <script>
 jQuery(function($){
-  var ppNote = <?php echo $is_krw ? wp_json_encode('PayPal 결제 시 원화 금액이 고정 환율(1 USD = ' . number_format($rate) . ' KRW)로 USD로 환산되어 청구됩니다.') : 'null'; ?>;
+  var ppNote = <?php echo $is_krw ? wp_json_encode('PayPal 결제 시 원화 금액이 환율(1 USD = ' . number_format($rate) . ' KRW)로 USD로 환산되어 청구됩니다.') : 'null'; ?>;
   function tidyDrawer(){
     var inner = $('#lyf-cd .lyf-cd-inner');
     if(!inner.length) return;
@@ -50,8 +50,8 @@ jQuery(function($){
 // Same PayPal KRW->USD note on the cart page (checkout already has it via lyf-paypal-usd)
 add_action('woocommerce_cart_totals_before_order_total', function () {
     if (function_exists('get_woocommerce_currency') && get_woocommerce_currency() === 'KRW') {
-        $rate = (float) apply_filters('lyf_paypal_krw_usd_rate', 1450.0);
-        echo '<tr><td colspan="2"><p class="lyf-pp-usd-note">PayPal 결제 시 원화 금액이 고정 환율(1 USD = '
+        $rate = function_exists('lyf_pp_rate') ? lyf_pp_rate() : 1450.0;
+        echo '<tr><td colspan="2"><p class="lyf-pp-usd-note">PayPal 결제 시 원화 금액이 환율(1 USD = '
             . esc_html(number_format($rate)) . ' KRW)로 USD로 환산되어 청구됩니다.</p></td></tr>';
     }
 });

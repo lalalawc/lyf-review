@@ -433,11 +433,11 @@ function lyf_stock_reserve_cart() {
             // Reread shared stock INSIDE the lock, cache-cleared: a sale
             // that completed while we waited for the lock must count.
             $shared = lyf_stock_shared_qty($first_id, true);
-            if ($shared === null) continue;
+            if ($shared === null) { lyf_stock_lock_release($g,$owner); $owner=null; $rollback(); return false; }
             $res = lyf_stock_res_load($g); $others = 0;
             $prev = isset($res[$token]) ? $res[$token] : null;
             foreach ($res as $tok => $e) {
-                if ((!isset($e['expires']) || $e['expires'] < $now) && empty($e['order_id']) && !lyf_stock_bind_pending($tok)) { unset($res[$tok]); continue; }
+                if ((!isset($e['expires']) || $e['expires'] < $now) && !lyf_stock_bind_pending($tok)) { unset($res[$tok]); continue; }
                 if ($tok !== $token) $others += (int)$e['qty'];
             }
             if ($qty > $shared - $others) {
@@ -712,7 +712,7 @@ add_action('woocommerce_store_api_checkout_order_processed', function($order) {
 add_action('woocommerce_reduce_order_stock', function($order) {
     if ($order && method_exists($order, 'get_id')) lyf_stock_res_release_order($order->get_id());
 }, 20);
-foreach (array('woocommerce_order_status_cancelled', 'woocommerce_order_status_failed') as $hook) {
+foreach (array('woocommerce_order_status_cancelled','woocommerce_order_status_failed','woocommerce_order_status_refunded') as $hook) {
     add_action($hook, function($order_id) { lyf_stock_res_release_order($order_id); }, 20);
 }
 // Sweep expired reservations hourly alongside reconcile.
@@ -724,14 +724,18 @@ add_action('lyf_stock_reconcile', function() {
         $owner = null;
         for ($attempt=0;$attempt<3 && $owner===null;$attempt++){ $owner=lyf_stock_lock_acquire($g,5); if($owner===null) usleep(200000); }
         if ($owner === null) { error_log('lyf stock sweep lock failed group '.$g[0].'; scheduling retry');
-            if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_reconcile')) wp_schedule_single_event(time()+300,'lyf_stock_reconcile');
+            if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_sweep_retry')) wp_schedule_single_event(time()+300,'lyf_stock_sweep_retry');
             continue; }
         try {
             $res = lyf_stock_res_load($g); $changed = false;
             foreach ($res as $tok => $e) {
-                if ((!isset($e['expires']) || $e['expires'] < $now) && empty($e['order_id']) && !lyf_stock_bind_pending($tok)) { unset($res[$tok]); $changed = true; }
+                if ((!isset($e['expires']) || $e['expires'] < $now) && !lyf_stock_bind_pending($tok)) { unset($res[$tok]); $changed = true; }
             }
             if ($changed) update_option(lyf_stock_res_key($g), $res, false);
         } finally { lyf_stock_lock_release($g, $owner); }
     }
 }, 30);
+
+add_action('lyf_stock_sweep_retry', function(){ do_action('lyf_stock_reconcile'); });
+add_action('trashed_post', function($id){ if(function_exists('wc_get_order') && wc_get_order($id)) lyf_stock_res_release_order($id); });
+add_action('before_delete_post', function($id){ if(function_exists('wc_get_order') && wc_get_order($id)) lyf_stock_res_release_order($id); });

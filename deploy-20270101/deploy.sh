@@ -11,6 +11,7 @@ WP="${WP_DIR:-/var/www/wp-test}"
 MU="$WP/wp-content/mu-plugins"
 TS=$(date +%Y%m%d-%H%M%S)
 BK="${LYF_BACKUP_DIR:-/var/www/lyf-backups}/backups-deploy-$TS"
+exec 9>"${LYF_BACKUP_DIR:-/var/www/lyf-backups}/.lyf-deploy.lock"; flock -n 9 || { echo "ERROR: another deploy running" >&2; exit 1; }
 mkdir -p "$(dirname "$BK")" || { echo "ERROR: backup dir $(dirname "$BK") not writable; set LYF_BACKUP_DIR" >&2; exit 1; }
 FILES="lyf-cart-drawer.php lyf-drawer-qty-clip-fix.php lyf-fix-20261227.php lyf-free-shipping-auto.php lyf-na-cm-fix.php lyf-notice.php lyf-paypal-usd.php lyf-pccc-confirm.php lyf-pccc-crypto.php lyf-quantity.php lyf-shop-redirect.php lyf-stock-sync.php lyf-store-custom-20261227.php lyf-visual-audit-fix.php"
 KEEP=" $FILES "
@@ -25,7 +26,7 @@ done
 # unverified WP dir just because wp-cli is missing.
 if command -v wp >/dev/null 2>&1; then
   SITEURL=$(wp --path="$WP" option get siteurl 2>/dev/null || echo "")
-  case "$SITEURL" in *store.littleyellowflower.com*) echo "siteurl ok: $SITEURL";;
+  case "$SITEURL" in https://store.littleyellowflower.com|https://store.littleyellowflower.com/) echo "siteurl ok: $SITEURL";;
     *) echo "ERROR: siteurl '$SITEURL' is not store.littleyellowflower.com; refusing" >&2; exit 1;; esac
 elif [ "${LYF_SKIP_SITEURL_CHECK:-}" = "1" ]; then
   echo "WARNING: wp-cli missing and LYF_SKIP_SITEURL_CHECK=1 set by operator; siteurl NOT verified for $WP" >&2
@@ -34,8 +35,8 @@ else
 fi
 grep -Eq "^[[:space:]]*define\([[:space:]]*['\"]LYF_PCCC_KEY['\"]" "$WP/wp-config.php" \
   || { echo "ERROR: LYF_PCCC_KEY not defined; refusing (key generation is a separate, supervised step)" >&2; exit 1; }
-mkdir -p "$BK/mu-plugins-removed"
-cp -a "$MU" "$BK/mu-plugins-before"; cp -a "$WP/wp-config.php" "$BK/wp-config.php.before"
+mkdir -p "$BK/mu-plugins-removed"; chmod 700 "$(dirname "$BK")" "$BK"
+cp -a "$MU" "$BK/mu-plugins-before"; cp -a "$WP/wp-config.php" "$BK/wp-config.php.before"; chmod 600 "$BK/wp-config.php.before"; find "$BK" -type d -exec chmod 700 {} +
 echo "backup: $BK"
 for f in $FILES; do php -l "$SRC/$f"; done
 cat > "$BK/rollback.sh" <<EOF
@@ -67,7 +68,8 @@ rmdir "$STAGE"
 for f in $FILES; do php -l "$MU/$f"; done
 ls -la "$MU"
 FAIL=0
-for url in "https://store.littleyellowflower.com/" "https://store.littleyellowflower.com/cart/"; do
+for f in $FILES; do cmp -s "$SRC/$f" "$MU/$f" || { echo "HASH DIFF $f" >&2; bash "$BK/rollback.sh"; exit 1; }; done
+for url in "https://store.littleyellowflower.com/" "https://store.littleyellowflower.com/cart/" "https://store.littleyellowflower.com/checkout/" "https://store.littleyellowflower.com/shop/"; do
   body=$(curl -sL --max-time 25 -w "\n%{http_code}" "$url?lyf_deploy=$TS" || echo 000)
   code=$(printf '%s' "$body" | tail -1)
   echo "curl $url -> $code"; [ "$code" = 200 ] || FAIL=1

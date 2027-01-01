@@ -1,5 +1,7 @@
 name: CI
 on: [push, pull_request]
+permissions: {contents: read}
+concurrency: {group: ci-${{ github.ref }}, cancel-in-progress: true}
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -9,7 +11,9 @@ jobs:
         with: { php-version: '8.2' }
       - name: PHP lint all mu-plugins and tests
         run: |
-          for f in wp-mu-plugins/*.php wp-scripts/*.php wp-code-snippets/*.php; do php -l "$f"; done
+          for f in wp-mu-plugins/*.php wp-scripts/*.php wp-code-snippets/*.php wp/*.php; do php -l "$f"; done
+      - name: JS syntax
+        run: node --check shopify-theme/assets/lyf-fast-checkout.js
       - name: Stock sync tests
         run: php wp-scripts/stock-sync-test.php
       - name: PayPal USD tests

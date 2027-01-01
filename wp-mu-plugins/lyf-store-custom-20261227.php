@@ -420,7 +420,7 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
     }
     if ($target_country !== 'KR') {
         lyf_purge_store_api_pccc_meta($order);
-        $order->delete_meta_data('_billing_customs_auth');
+        foreach(array('_billing_pccc','_billing_pccc_enc','_billing_pccc_mask','_billing_customs_auth','_billing_customs_auth_enc','_billing_customs_auth_expires') as $k) $order->delete_meta_data($k);
         return;
     }
     // Classic checkout never needs Store API plaintext keys; drop any
@@ -448,6 +448,8 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
             throw new Exception('PCCC secure storage unavailable. Please try again later.');
         }
     } else {
+        // Express/session PCCC may already be encrypted on order; otherwise KR order must not be created.
+        if (!$order->get_meta('_billing_pccc_enc')) throw new Exception('개인통관고유부호(PCCC)를 먼저 입력해 주세요.');
         $order->delete_meta_data('_billing_pccc');
     }
 
@@ -804,7 +806,7 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
  * 5) 결제수단 국가별 표시 (빈 국가 fail-closed 지원 + 필터화)
  * ============================================================ */
 add_filter('woocommerce_available_payment_gateways', function ($gateways) {
-    if (is_admin() || !function_exists('WC') || !WC()->customer) {
+    if ((is_admin() && !wp_doing_ajax()) || !function_exists('WC') || !WC()->customer) {
         return $gateways;
     }
     $country = lyf_get_shipping_country();

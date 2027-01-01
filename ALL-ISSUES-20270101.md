@@ -75,3 +75,7 @@
 - ✅ check-deploy-sync 排除 .git（本地模拟验证 PASS）
 - ✅ Shopify PCCC 不再明文回填、掩码提示、KR 每次重输（待主题发布）；❌ attribute 明文与顶部 Express 服务器端仍须扩展/关加速，待 tan 定
 - ⏳ CI 启用、并发真机、PayPal 真实交易、Snippet #9、合规项
+
+## 2027-01-01 晚全仓自查销账
+- 🟢 629e78f 已部署实测
+- ✅ 上列自查 P1/P2 代码已修待部署；⏳ 真机/CI/Express 服务器端仍未闭环

@@ -2,6 +2,7 @@
 /* PayPal does not support KRW: convert PPCP order to USD at fixed rate. Frontend stays KRW. */
 if (!defined('ABSPATH')) exit;
 function lyf_pp_rate(){
+    static $memo=null; if($memo!==null) return $memo;
     // Manual override wins (filter returning != 1450). Otherwise auto-fetch
     // USD/KRW (frankfurter.app, no key) cached 12h in a transient, sanity
     // bounds 900-2200. Merchant FX buffer: charge USD = KRW / (rate*0.98),
@@ -10,11 +11,11 @@ function lyf_pp_rate(){
     // and protect the buyer instead -- GPT 22c0f21 P2, direction fixed.)
     // Any failure falls back to last cached value, then 1450. Never 0.
     $override = (float) apply_filters('lyf_paypal_krw_usd_rate', 1450.0);
-    if ($override > 0 && $override !== 1450.0) return $override;
-    if (function_exists('delete_transient')) delete_transient('lyf_pp_rate_krw'); // v1 spot*1.02 cache must never be read by v2 spot*0.98 code
+    if ($override >= 900 && $override <= 2200 && $override !== 1450.0) return $memo=$override;
+    static $v1_deleted=false; if(!$v1_deleted && function_exists('delete_transient')){delete_transient('lyf_pp_rate_krw');$v1_deleted=true;}
     if (function_exists('get_transient')) {
         $cached = (float) get_transient('lyf_pp_rate_krw_v2');
-        if ($cached >= 900 && $cached <= 2200) return $cached;
+        if ($cached >= 900 && $cached <= 2200) return $memo=$cached;
         if (function_exists('wp_remote_get')) {
             $res = wp_remote_get('https://api.frankfurter.app/latest?from=USD&to=KRW', array('timeout' => 5));
             if (!is_wp_error($res)) {
@@ -23,12 +24,13 @@ function lyf_pp_rate(){
                 if ($krw >= 900 && $krw <= 2200) {
                     $rate = round($krw * 0.98, 2);
                     set_transient('lyf_pp_rate_krw_v2', $rate, 12 * HOUR_IN_SECONDS);
-                    return $rate;
+                    return $memo=$rate;
                 }
             }
         }
     }
-    return 1450.0;
+    if(function_exists('set_transient')) set_transient('lyf_pp_rate_krw_v2',1450.0,300);
+    return $memo=1450.0;
 } // KRW per 1 USD, auto-updated (GPT full-repo P2)
 function lyf_pp_convert_amount($krw){
     $krw = (float) $krw;
@@ -56,19 +58,19 @@ function lyf_pp_convert_body($data){
         $data['currency_code']='USD';
         $data['value']=lyf_pp_convert_amount($data['value']);
     } elseif (isset($data['currency_code']) && $data['currency_code']==='KRW'){
-        $data['currency_code']='USD';
+        throw new Exception('PayPal amount missing/invalid; refusing currency relabel.');
     }
     // Align breakdown to converted total (rounding):
     // item_total = total - shipping - tax + discount.
     // A zero total keeps a zero item_total; never invent 0.01 here.
     if (isset($data['breakdown']['item_total']['value'],$data['value']) && ($data['currency_code']??'')==='USD'){
         $b=$data['breakdown'];
-        $ship=(float)($b['shipping']['value']??0); $tax=(float)($b['tax_total']['value']??0); $disc=(float)($b['discount']['value']??0);
+        $ship=(float)($b['shipping']['value']??0); $tax=(float)($b['tax_total']['value']??0); $disc=(float)($b['discount']['value']??0); $ship+=(float)($b['handling']['value']??0)+(float)($b['insurance']['value']??0);
         $item = round((float)$data['value']-$ship-$tax+$disc, 2);
         if ($item == 0.0 && (float)$data['value'] > 0 && (float)$b['item_total']['value'] > 0) {
             $item = 0.01;
         }
-        if ($item < 0) $item = 0.0;
+        if ($item < 0) throw new Exception('PayPal breakdown does not reconcile.');
         $data['breakdown']['item_total']['value']=number_format($item,2,'.','');
         $data['breakdown']['item_total']['currency_code']='USD';
     }
@@ -154,6 +156,7 @@ function lyf_pp_body_country($data){
     // Never the payer/billing country_code -- a US payer shipping to KR
     // must still hit the PCCC guard (GPT 22c0f21 P1).
     if (!is_array($data)) return '';
+    foreach($data as $op){ if(is_array($op)&&isset($op['path'],$op['value'])&&is_string($op['path'])&&strpos($op['path'],'shipping')!==false){ $v=$op['value']; $c=is_array($v)?($v['address']['country_code']??($v['country_code']??'')):''; if(is_string($c)&&$c!=='') return strtoupper($c);} }
     $units = isset($data['purchase_units']) && is_array($data['purchase_units'])
         ? $data['purchase_units'] : array($data);
     foreach ($units as $u) {
@@ -179,6 +182,7 @@ function lyf_pp_is_kr_context($data = null){
     return function_exists('get_woocommerce_currency') && get_woocommerce_currency() === 'KRW';
 }
 function lyf_pp_express_guard($data){
+    if(function_exists('lyf_stock_reserve_cart') && !lyf_stock_reserve_cart()) throw new Exception('Sorry, there is not enough stock available.');
     if (lyf_pp_is_kr_context($data)
         && lyf_pp_session_pccc() === '' && lyf_pp_posted_pccc() === '') {
         throw new Exception('개인통관고유부호(PCCC)를 먼저 입력해 주세요. P로 시작하는 13자리 부호가 필요합니다.');
@@ -195,7 +199,7 @@ add_action('woocommerce_checkout_create_order', function($order, $data){
     if (strpos($method, 'ppcp') !== 0) return;
     $country = strtoupper((string) $order->get_shipping_country());
     if ($country === '') $country = strtoupper((string) $order->get_billing_country());
-    if ($country !== 'KR' && $order->get_currency() !== 'KRW') return;
+    if ($country !== 'KR') return;
     if ($order->get_meta('_billing_pccc_enc')) return; // classic path stored it
     $pccc = lyf_pp_session_pccc();
     if ($pccc === '') $pccc = lyf_pp_posted_pccc();
@@ -264,3 +268,5 @@ add_action('wp_footer', function(){
     </script>
     <?php
 });
+
+add_action('woocommerce_store_api_checkout_update_order_from_request', function($order,$request){ if($order instanceof WC_Order && strtoupper((string)$order->get_shipping_country())==='KR' && !$order->get_meta('_billing_pccc_enc') && lyf_pp_session_pccc()==='' && lyf_pp_posted_pccc()==='') throw new Exception('개인통관고유부호(PCCC)를 먼저 입력해 주세요.'); },5,2);
