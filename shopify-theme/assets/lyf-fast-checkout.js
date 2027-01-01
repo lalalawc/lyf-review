@@ -1,4 +1,4 @@
-/* lyf-fast-checkout v7 (2027-01-01)
+/* lyf-fast-checkout v8 (2027-01-01)
  * Single source of truth for product-card quantity + add-to-cart.
  * Previously duplicated by an inline <script> in templates/index.json
  * (custom_liquid_PzLX9W); that inline copy is removed, do not re-add it.
@@ -22,6 +22,10 @@
  *   observer ignores DOM churn without new product cards. Destination
  *   stays /cart (buyer can delete/edit there, per store rule); direct
  *   /checkout would save one page load but removes that edit step.
+ * - Multi-item add is SEQUENTIAL per variant (GPT 6791bc P2-4): one
+ *   sold-out/over-limit item no longer fails the whole batch; failed
+ *   products are named to the buyer, succeeded ones are in the cart.
+ *   Sold-out cards (disabled native button / 품절) are pre-marked.
  * - Success goes to /cart (fresh server render: items, free-shipping
  *   progress and the PCCC notice are all current). It deliberately does
  *   not open the cart drawer, whose contents are rendered at page load
@@ -29,8 +33,8 @@
  */
 (function () {
   'use strict';
-  if (window.__lyfFastCheckoutV7) return;
-  window.__lyfFastCheckoutV7 = true;
+  if (window.__lyfFastCheckoutV8) return;
+  window.__lyfFastCheckoutV8 = true;
 
   var busy = false;
   var MAX_QTY = 99;
@@ -138,6 +142,11 @@
       btn.type = 'button';
       btn.classList.add('lyf-add-v4');
       btn.dataset.lyfId = idInp.value;
+      var titleEl = card.querySelector('a[href*="/products/"], h3, .card__heading, [class*="title"]');
+      btn.dataset.lyfName = titleEl ? (titleEl.textContent || '').trim().slice(0, 60) : '';
+      if (btn.disabled || /품절|sold\s*out/i.test(btn.textContent || '')) {
+        btn.dataset.lyfSoldOut = '1';
+      }
       if (!btn.dataset.lyfOrig) btn.dataset.lyfOrig = (btn.textContent || '').trim() || '추가';
       btn._lyfInp = inp;
       btn._lyfMinus = minus;
@@ -166,7 +175,8 @@
         if (seen[id]) {
           seen[id].quantity = Math.min(MAX_QTY, seen[id].quantity + q);
         } else {
-          var it = { id: id, quantity: q };
+          var it = { id: id, quantity: q, _name: b.dataset.lyfName || ('#' + id),
+                     _soldOut: !!b.dataset.lyfSoldOut };
           seen[id] = it;
           items.push(it);
         }
@@ -178,9 +188,32 @@
       }
       var cid = Number(clickedBtn.dataset.lyfId);
       if (!cid) return null;
-      items = [{ id: cid, quantity: 1 }];
+      items = [{ id: cid, quantity: 1,
+                 _name: clickedBtn.dataset.lyfName || ('#' + cid),
+                 _soldOut: !!clickedBtn.dataset.lyfSoldOut }];
     }
     return items;
+  }
+
+  function addOne(item) {
+    if (item._soldOut) {
+      return Promise.reject(new Error('품절된 상품입니다'));
+    }
+    return fetch('/cart/add.js', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify({ items: [{ id: item.id, quantity: item.quantity }] })
+    }).then(function (r) {
+      if (r.ok) {
+        if (r.body && r.body.cancel) r.body.cancel().catch(function () {});
+        return item;
+      }
+      return r.text().then(function (txt) {
+        var data = null;
+        try { data = txt ? JSON.parse(txt) : null; } catch (err) { /* non-JSON */ }
+        throw new Error((data && (data.description || data.message)) || ('HTTP ' + r.status));
+      });
+    });
   }
 
   function go(btn) {
@@ -192,29 +225,41 @@
     }
     setBusy(true, btn);
     var t0 = (window.performance && performance.now) ? performance.now() : 0;
-    fetch('/cart/add.js', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify({ items: items })
-    }).then(function (r) {
-      if (r.ok) { // success: do not wait to read/parse the body
-        if (r.body && r.body.cancel) r.body.cancel().catch(function () {});
-        return null;
-      }
-      return r.text().then(function (txt) {
-        var data = null;
-        try { data = txt ? JSON.parse(txt) : null; } catch (err) { /* non-JSON error body */ }
-        throw new Error((data && (data.description || data.message)) || ('HTTP ' + r.status));
+    var added = [], failed = [];
+    // Sequential per-item add (P2-4): identify exactly which product
+    // failed (sold out / over stock limit) instead of losing the batch.
+    var chain = Promise.resolve();
+    items.forEach(function (item) {
+      chain = chain.then(function () {
+        return addOne(item).then(
+          function () { added.push(item); },
+          function (err) { failed.push({ item: item, message: err.message || '' }); });
       });
-    }).then(function () {
+    });
+    chain.then(function () {
       try { sessionStorage.setItem('lyf-add-ms', String(Math.round(((window.performance && performance.now) ? performance.now() : 0) - t0))); } catch (err) {}
-      // Reset before navigating so a bfcache "back" cannot re-add the
-      // same selection with one more click. Lock stays on during nav.
-      allButtons().forEach(function (b) { if (b._lyfInp) b._lyfInp.value = '0'; });
+      if (!failed.length) {
+        allButtons().forEach(function (b) { if (b._lyfInp) b._lyfInp.value = '0'; });
+        window.location.href = '/cart';
+        return;
+      }
+      var failText = failed.map(function (f) {
+        return '- ' + f.item._name + (f.message ? ' (' + f.message + ')' : '');
+      }).join('\n');
+      if (!added.length) {
+        setBusy(false, btn);
+        alert('장바구니에 담지 못했습니다:\n' + failText + '\n수량을 확인한 뒤 다시 시도해 주세요.');
+        return;
+      }
+      // Partial success: name the failures, keep their quantities for
+      // retry, reset added ones, then show the cart with what landed.
+      alert('일부 상품만 담겼습니다. 담지 못한 상품:\n' + failText);
+      allButtons().forEach(function (b) {
+        var id = Number(b.dataset.lyfId);
+        var wasAdded = added.some(function (a) { return a.id === id; });
+        if (wasAdded && b._lyfInp) b._lyfInp.value = '0';
+      });
       window.location.href = '/cart';
-    }).catch(function () {
-      setBusy(false, btn);
-      alert('일부 상품을 장바구니에 담지 못했습니다. 수량을 확인한 뒤 다시 시도해 주세요.');
     });
   }
 

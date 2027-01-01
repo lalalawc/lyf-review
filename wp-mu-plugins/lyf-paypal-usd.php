@@ -406,43 +406,24 @@ add_action('woocommerce_review_order_before_payment', function(){
  *    PCCC meta takes it from session or is rejected.
  * ============================================================ */
 function lyf_pp_passport_patterns(){
-    // Known passport formats by issuing country (GPT bd41a5b P2-4).
-    // FORMAT ONLY: never customs identity verification. Countries not
-    // listed fall back to the generic 6-20 alnum+digit+letter rule.
-    return array(
-        'KR' => '/^[A-Z][0-9]{8}$/',          // M12345678 style
-        'US' => '/^([0-9]{9}|[A-Z][0-9]{8})$/',
-        'JP' => '/^[A-Z]{2}[0-9]{7}$/',
-        'CN' => '/^[A-Z][0-9]{8}$/',          // E/G + 8 digits
-        'GB' => '/^[0-9]{9}$/',
-        'DE' => '/^[A-Z0-9]{9}$/',
-        'FR' => '/^[0-9]{2}[A-Z]{2}[0-9]{5}$/',
-        'AU' => '/^[A-Z][0-9]{7}$/',
-        'CA' => '/^[A-Z]{2}[0-9]{6}$/',
-        'VN' => '/^[A-Z][0-9]{7,8}$/',
-        'TH' => '/^[A-Z]{1,2}[0-9]{6,7}$/',
-        'PH' => '/^[A-Z][0-9]{7}[A-Z]?$/',
-        'ID' => '/^[A-Z][0-9]{7}$/',
-        'IN' => '/^[A-Z][0-9]{7}$/',
-        'RU' => '/^[0-9]{9}$/',
-        'UA' => '/^[A-Z]{2}[0-9]{6}$/',
-    );
+    // DEPRECATED (GPT 6791bc P2-1): kept for reference only, NOT used
+    // for validation. Checkout knows the SHIPPING country, not the
+    // passport ISSUING country, and the real call chain
+    // (session/posted PCCC) has no country at all -- applying these
+    // patterns rejected legal pure-numeric passports (US/GB/RU).
+    return array();
 }
 function lyf_pp_valid_pccc($v, $country = ''){
     // PCCC (P+12 digits) or passport number for foreign recipients
-    // without a PCCC (GPT 3dbd1f7 P1-2, two-store sync with Shopify).
+    // without a PCCC. Unified rule, identical both stores + Function
+    // (GPT 6791bc P2-1): passport = 6-20 alphanumerics with at least
+    // one digit (pure-numeric legal). $country is accepted for
+    // signature compatibility and deliberately IGNORED: shipping
+    // country != issuing country. Format only, never identity.
     $v = strtoupper(trim((string)$v));
     if (preg_match('/^P[0-9]{12}$/', $v) === 1) return $v;
-    $country = strtoupper(trim((string)$country));
-    $patterns = lyf_pp_passport_patterns();
-    if ($country !== '' && isset($patterns[$country])) {
-        return preg_match($patterns[$country], $v) === 1 ? $v : '';
-    }
-    // Generic fallback tightened: must contain BOTH a letter and a
-    // digit (pure-digit strings are not passports in most issuers and
-    // were the loosest false-accepts), 6-20 chars.
     if (preg_match('/^[A-Z0-9]{6,20}$/', $v) === 1
-        && preg_match('/[0-9]/', $v) && preg_match('/[A-Z]/', $v)) return $v;
+        && preg_match('/[0-9]/', $v)) return $v;
     return '';
 }
 function lyf_pp_session_pccc(){
@@ -614,7 +595,7 @@ add_action('wp_footer', function(){
         var v=$('#billing_pccc').val()||$('#lyf_cart_pccc').val()||'';
         return v.toString().trim().toUpperCase();
       }
-      function valid(v){ return /^P[0-9]{12}$/.test(v) || (/^[A-Z0-9]{6,20}$/.test(v) && /[0-9]/.test(v) && /[A-Z]/.test(v)); }
+      function valid(v){ return /^P[0-9]{12}$/.test(v) || (/^[A-Z0-9]{6,20}$/.test(v) && /[0-9]/.test(v)); }
       if ($('#lyf_cart_pccc').length===0 && $('#billing_pccc').length===0) {
         $('.ppc-button-wrapper, #ppc-button-ppcp-gateway, .wc-block-components-express-payment')
           .first().before('<p class="lyf-cart-pccc"><label>개인통관고유부호 (PCCC) / 여권번호 *<br>'+

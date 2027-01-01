@@ -66,15 +66,42 @@ echo "rolled back mu-plugins from $BK/mu-plugins-before (wp-config untouched)"
 ls -la "\$MU"
 EOF
 chmod 700 "$BK/rollback.sh"; echo "rollback command: bash $BK/rollback.sh"
-# Maintenance window (GPT bd41a5b P2-7): WP .maintenance makes every
-# visitor request stop before mu-plugins load, so the per-file swap
-# below is never observed as a mixed old/new plugin set. Removed on
-# success AND on failure/rollback via trap. Pre-existing .maintenance
-# (someone else's) aborts the deploy instead of being clobbered.
-[ -e "$WP/.maintenance" ] && { echo "ERROR: $WP/.maintenance already exists; refusing" >&2; exit 1; }
+# Maintenance window (GPT bd41a5b P2-7, hardened 6791bc P2-3): WP
+# .maintenance makes every visitor request stop before mu-plugins
+# load, so the per-file swap AND any rollback are never observed as
+# a mixed old/new plugin set. Maintenance is removed ONLY after a
+# verified success or a verified complete rollback -- never before
+# rollback (old trap removed it first, exposing the rollback).
+# Pre-existing .maintenance: if it is stale (timestamp older than
+# 1h, e.g. killed deploy) refuse with recovery instructions rather
+# than clobbering or silently proceeding.
+if [ -e "$WP/.maintenance" ]; then
+  echo "ERROR: $WP/.maintenance already exists; refusing." >&2
+  echo "If no deploy is running and it is >1h old, it is a leftover from a killed deploy:" >&2
+  echo "  verify mu-plugins integrity (php -l + cmp vs repo), then rm $WP/.maintenance" >&2
+  exit 1
+fi
 printf '<?php $upgrading = %s;\n' "$(date +%s)" > "$WP/.maintenance"
-trap 'rm -f "'"$WP"'/.maintenance"; echo "DEPLOY FAILED, auto-rolling back" >&2; bash '"$BK"'/rollback.sh || echo "AUTO ROLLBACK FAILED, run manually: bash '"$BK"'/rollback.sh" >&2' ERR
-echo "maintenance window ON ($WP/.maintenance)" 
+MAINT_ON=1
+rollback_and_clear() {
+  # Rollback UNDER maintenance; clear only after rollback verifies.
+  echo "DEPLOY FAILED, auto-rolling back (maintenance stays ON)" >&2
+  if bash "$BK/rollback.sh"; then
+    ok=1
+    for f in $FILES; do php -l "$MU/$f" >/dev/null 2>&1 || ok=0; done
+    if [ "$ok" = 1 ]; then
+      rm -f "$WP/.maintenance"; MAINT_ON=0
+      echo "rollback verified, maintenance OFF" >&2
+    else
+      echo "ROLLBACK VERIFY FAILED: maintenance LEFT ON at $WP/.maintenance; fix manually, then rm it" >&2
+    fi
+  else
+    echo "AUTO ROLLBACK FAILED: maintenance LEFT ON; run manually: bash $BK/rollback.sh && rm $WP/.maintenance" >&2
+  fi
+}
+trap 'rollback_and_clear' ERR
+trap 'echo "deploy interrupted (INT/TERM), rolling back" >&2; rollback_and_clear; exit 130' INT TERM
+echo "maintenance window ON ($WP/.maintenance)"
 STAGE="$MU/.lyf-stage-$TS"; mkdir -p "$STAGE"
 for f in $FILES; do cp "$SRC/$f" "$STAGE/$f"; php -l "$STAGE/$f"; done
 # Move stale/duplicate lyf-*.php (incl. old lyf-fix.php / lyf-store-custom.php
@@ -95,7 +122,7 @@ for f in $FILES; do php -l "$MU/$f"; done
 rm -f "$WP/.maintenance"; echo "maintenance window OFF" 
 ls -la "$MU"
 FAIL=0
-for f in $FILES; do cmp -s "$SRC/$f" "$MU/$f" || { echo "HASH DIFF $f" >&2; bash "$BK/rollback.sh"; exit 1; }; done
+for f in $FILES; do cmp -s "$SRC/$f" "$MU/$f" || { echo "HASH DIFF $f" >&2; printf '<?php $upgrading = %s;\n' "$(date +%s)" > "$WP/.maintenance"; rollback_and_clear; exit 1; }; done
 for url in "https://store.littleyellowflower.com/" "https://store.littleyellowflower.com/cart/" "https://store.littleyellowflower.com/checkout/" "https://store.littleyellowflower.com/shop/"; do
   body=$(curl -sL --max-time 25 -w "\n%{http_code} %{url_effective}" "$url?lyf_deploy=$TS" || echo 000)
   last=$(printf '%s' "$body" | tail -1); code=${last%% *}; eff=${last#* }
@@ -109,5 +136,6 @@ for url in "https://store.littleyellowflower.com/" "https://store.littleyellowfl
   [[ "$body" == *"littleyellowflower"* || "$body" == *"장바구니"* || "$body" == *"cart"* ]] || FAIL=1
   shopt -u nocasematch
 done
-[ "$FAIL" = 0 ] || { echo "SMOKE FAIL, auto-rolling back" >&2; bash "$BK/rollback.sh"; exit 1; }
+[ "$FAIL" = 0 ] || { echo "SMOKE FAIL, auto-rolling back under maintenance" >&2; printf '<?php $upgrading = %s;\n' "$(date +%s)" > "$WP/.maintenance"; rollback_and_clear; exit 1; }
+trap - ERR INT TERM
 echo "DEPLOY OK backup=$BK"

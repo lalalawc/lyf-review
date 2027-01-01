@@ -310,13 +310,15 @@ check('multi-op patch last country wins', lyf_pp_body_country($multi_last), 'KR'
 $multi_none = array($multi_us[0],
     array('op' => 'replace', 'path' => '/purchase_units/@reference_id==default/shipping/address/postal_code', 'value' => '06123'));
 check('multi-op patch no country UNKNOWN', lyf_pp_body_country($multi_none), 'UNKNOWN');
-// Passport per-country patterns (P2-4), format only.
-check('KR passport pattern ok', lyf_pp_valid_pccc('M12345678', 'KR'), 'M12345678');
-check('KR passport pattern rejects numeric', lyf_pp_valid_pccc('123456789', 'KR'), '');
-check('US passport numeric ok', lyf_pp_valid_pccc('123456789', 'US'), '123456789');
-check('JP passport pattern ok', lyf_pp_valid_pccc('AB1234567', 'JP'), 'AB1234567');
-check('generic passport needs letter', lyf_pp_valid_pccc('123456789'), '');
-check('generic passport letter+digit ok', lyf_pp_valid_pccc('AB123456'), 'AB123456');
+// Passport unified rule (GPT 6791bc P2-1): shipping country is not
+// issuing country; pure-numeric passports pass on the REAL call chain
+// (no country argument, as session/posted PCCC invoke it).
+check('passport letter+digit ok', lyf_pp_valid_pccc('M12345678'), 'M12345678');
+check('pure-numeric passport ok no-country', lyf_pp_valid_pccc('123456789'), '123456789');
+check('pure-numeric passport ok shipping KR', lyf_pp_valid_pccc('123456789', 'KR'), '123456789');
+check('JP-style passport ok', lyf_pp_valid_pccc('AB1234567'), 'AB1234567');
+check('letters-only rejected', lyf_pp_valid_pccc('ABCDEFGH'), '');
+check('short junk rejected', lyf_pp_valid_pccc('ABC12'), '');
 // FX stale pause (P2-5): meta older than 24h -> charging throws,
 // display rate still returns last good.
 $GLOBALS['lyf_pp_opts']['lyf_pp_rate_meta']['updated'] = time() - 90000;

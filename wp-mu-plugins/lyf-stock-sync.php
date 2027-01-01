@@ -164,10 +164,29 @@ function lyf_stock_atomic_least($group, $qty) {
  * the return value -- is the verdict. Returns true only if every
  * sibling verifiably holds $qty with manage_stock/backorders/status.
  */
-function lyf_stock_write_all($group, $qty) {
+function lyf_stock_write_all($group, $qty, &$owner = null) {
     $qty = (int)$qty;
     $ok = true;
     foreach ($group as $id) {
+        // Fencing DURING the write (GPT 6791bc P2-2): renew + verify
+        // ownership before EVERY sibling write, not after write_all.
+        // A slow DB/hook can exceed the 30s stale window mid-loop; if
+        // the lock was taken over, STOP -- no further sibling writes
+        // under someone else's lock (caller schedules reconcile).
+        if ($owner !== null) {
+            $renewed = lyf_stock_lock_renew($group, $owner);
+            if ($renewed === false) {
+                error_log(sprintf('[lyf-stock] lock lost during write_all group=%d before product=%d; stopping writes, reconcile queued',
+                    (int)$group[0], (int)$id));
+                $owner = false;
+                if (function_exists('wp_schedule_single_event')
+                    && !wp_next_scheduled('lyf_stock_reconcile')) {
+                    wp_schedule_single_event(time() + 60, 'lyf_stock_reconcile');
+                }
+                return false;
+            }
+            $owner = $renewed;
+        }
         // manage_stock first: wc_update_product_stock() is a no-op on a
         // product that does not manage stock.
         $meta = array('_manage_stock' => 'yes', '_backorders' => 'no');
@@ -304,7 +323,12 @@ function lyf_stock_sync_to($product_id, $qty, $force_min = false) {
             $last = get_option(lyf_stock_last_key($g), null);
             $new = lyf_stock_compute_new($vals, $map, $last);
         }
-        $written = lyf_stock_write_all($g, (int)$new);
+        $written = lyf_stock_write_all($g, (int)$new, $owner);
+        if ($owner === false) {
+            // Lock lost mid-write: write_all already stopped and queued
+            // reconcile. No LEAST/baseline writes under another owner.
+            return;
+        }
         if (!$written) {
             // Compensation (GPT 629e78f #7): monotonic LEAST can only
             // lower siblings still above $new -- never resurrect stock
@@ -917,10 +941,39 @@ function lyf_stock_reserve_cart($mode = 'new') {
     return true;
 }
 
+function lyf_stock_order_is_open($order_id){
+    // Open = exists and not in a state that releases the reservation
+    // (GPT 6791bc P1-1): a pending/on-hold/processing order keeps its
+    // stock protection however long payment takes; only
+    // cancelled/failed/refunded (release hooks) or completed (stock
+    // already reduced) end it. Missing order = not open.
+    if (!$order_id || !function_exists('wc_get_order')) return false;
+    $o = wc_get_order((int)$order_id);
+    if (!$o || !method_exists($o,'get_status')) return false;
+    return !in_array($o->get_status(),
+        array('cancelled','failed','refunded','completed'), true);
+}
+function lyf_stock_meta_tokens($order_id){
+    // _lyf_res_bind_pending holds one token (legacy) or a JSON list
+    // (multi-candidate compensation, GPT 6791bc P1-1).
+    if (!function_exists('wc_get_order')) return array();
+    $o = wc_get_order((int)$order_id);
+    if (!$o || !method_exists($o,'get_meta')) return array();
+    $raw = (string)$o->get_meta('_lyf_res_bind_pending');
+    if ($raw === '') return array();
+    $decoded = json_decode($raw, true);
+    if (is_array($decoded)) return array_values(array_filter(array_map('strval',$decoded)));
+    return array($raw);
+}
 function lyf_stock_bind_pending($token=null){
     if (function_exists('wp_cache_delete')) wp_cache_delete('lyf_stock_bind_pending','options');
     $v=get_option('lyf_stock_bind_pending',array()); if(!is_array($v)) $v=array();
-    $now=time(); foreach($v as $t=>$e){ if(!isset($e['until'])||$e['until']<$now) unset($v[$t]); }
+    $now=time(); foreach($v as $t=>$e){
+        // Never auto-expire compensation for an OPEN order (P1-1):
+        // 'until' is a retry cadence, not a protection deadline.
+        if ((!isset($e['until'])||$e['until']<$now)
+            && !lyf_stock_order_is_open(isset($e['order_id'])?(int)$e['order_id']:0)) unset($v[$t]);
+    }
     return $token===null ? $v : isset($v[$token]);
 }
 /**
@@ -979,26 +1032,36 @@ function lyf_stock_registry_update($fn){
 function lyf_stock_res_protected($tok, $e) {
     if (lyf_stock_bind_pending($tok)) return true;
     $oid = isset($e['order_id']) ? (int)$e['order_id'] : 0;
-    if ($oid > 0 && function_exists('wc_get_order')) {
-        $o = wc_get_order($oid);
-        if ($o && (string)$o->get_meta('_lyf_res_bind_pending') === (string)$tok) return true;
+    if ($oid > 0) {
+        // Bound/compensated entry for an open order never expires
+        // (GPT 6791bc P1-1), even past its 2h 'expires' stamp.
+        if (lyf_stock_order_is_open($oid)) return true;
+        if (in_array((string)$tok, lyf_stock_meta_tokens($oid), true)) return true;
     }
     return false;
 }
-function lyf_stock_bind_compensate($order_id,$token){
+function lyf_stock_bind_compensate($order_id,$token,$mismatch=false){
     // GPT 44c7219 #4: compensation counts as protection ONLY when a
     // mechanism is read-back verified. Registry, order meta and every
     // group reservation extension are each verified; any failure is
     // logged, shortens the retry to 60s, and never reported as success.
-    $registry_ok=lyf_stock_registry_update(function($v) use ($order_id,$token){
-        $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200); return $v;
+    // Order-level compensation record (GPT 6791bc P1-1): registry
+    // token=>order (+mismatch flag) is the durable association when
+    // fingerprint matching cannot bind; retry renews it while the
+    // order is open and releases it on cancel/fail/refund.
+    $registry_ok=lyf_stock_registry_update(function($v) use ($order_id,$token,$mismatch){
+        $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200,
+            'mismatch'=>$mismatch?1:0); return $v;
     });
     $meta_ok=false;
     if(function_exists('wc_get_order')){
         $o=wc_get_order($order_id);
-        if($o){ $o->update_meta_data('_lyf_res_bind_pending',$token); $o->save();
-            $fresh=wc_get_order($order_id);
-            $meta_ok=$fresh && (string)$fresh->get_meta('_lyf_res_bind_pending')===(string)$token; }
+        if($o){
+            $tokens=lyf_stock_meta_tokens($order_id);
+            if(!in_array((string)$token,$tokens,true)) $tokens[]=(string)$token;
+            $o->update_meta_data('_lyf_res_bind_pending',
+                count($tokens)===1 ? $tokens[0] : json_encode($tokens)); $o->save();
+            $meta_ok=in_array((string)$token,lyf_stock_meta_tokens($order_id),true); }
     }
     $groups_ok=true; $held=false;
     foreach(lyf_stock_groups() as $g){
@@ -1028,7 +1091,7 @@ function lyf_stock_bind_compensate($order_id,$token){
     // Protected iff registry verified, or (meta verified AND every held
     // reservation extension verified). Sweep also honours order meta.
     $protected=$registry_ok || ($meta_ok && $groups_ok);
-    $delay=$protected?300:60;
+    $delay=($protected && $groups_ok)?300:60; // any group write unverified: retry fast (6791bc P1-1)
     if(function_exists('wp_schedule_single_event')){
         $next=wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token));
         if(!$next) wp_schedule_single_event(time()+$delay,'lyf_stock_bind_retry',array((int)$order_id,$token));
@@ -1046,9 +1109,11 @@ function lyf_stock_bind_compensate($order_id,$token){
 function lyf_stock_bind_pending_clear($order_id,$token){
     $ok=lyf_stock_registry_update(function($v) use ($token){ unset($v[$token]); return $v; });
     if($ok && function_exists('wc_get_order')){ $o=wc_get_order($order_id);
-        if($o && $o->get_meta('_lyf_res_bind_pending')===$token){ $o->delete_meta_data('_lyf_res_bind_pending'); $o->save();
-            $fresh=wc_get_order($order_id);
-            if($fresh && (string)$fresh->get_meta('_lyf_res_bind_pending')===(string)$token){
+        $tokens=array_values(array_diff(lyf_stock_meta_tokens($order_id),array((string)$token)));
+        if($o){ if($tokens) $o->update_meta_data('_lyf_res_bind_pending',
+                count($tokens)===1 ? $tokens[0] : json_encode($tokens));
+            else $o->delete_meta_data('_lyf_res_bind_pending'); $o->save();
+            if(in_array((string)$token,lyf_stock_meta_tokens($order_id),true)){
                 error_log(sprintf('[lyf-stock] bind pending meta delete NOT verified order=%d',(int)$order_id)); return false; } } }
     return $ok;
 }
@@ -1067,12 +1132,37 @@ add_action('lyf_stock_bind_retry',function($order_id,$token){
         // Never report success or drop protection when release/registry
         // cleanup could not be verified. Keep the compensation alive.
         lyf_stock_registry_update(function($v) use ($order_id,$token){
-            $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200); return $v;
+            $prev=isset($v[$token])?$v[$token]:array();
+            $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200,
+                'mismatch'=>!empty($prev['mismatch'])?1:0); return $v;
         });
         if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token)))
             wp_schedule_single_event(time()+300,'lyf_stock_bind_retry',array((int)$order_id,$token));
         error_log(sprintf('[lyf-stock] bind retry order=%d status=%s: release/clear not verified; retry retained',(int)$order_id,$status));
         return;
+    }
+    // Fingerprint-mismatch compensation (GPT 6791bc P1-1): while the
+    // order's items still do not match this attempt, do NOT bind/clear;
+    // renew protection across ALL groups (verified) + registry and
+    // reschedule. Open orders keep protection indefinitely; the
+    // terminal-status branch above releases on cancel/fail/refund.
+    $reg = lyf_stock_bind_pending();
+    if (!empty($reg[$token]['mismatch'])) {
+        $order_fp = lyf_stock_order_fingerprint($order_id);
+        $attempt_fp = null;
+        foreach (lyf_stock_groups() as $g) {
+            $res = lyf_stock_res_load($g);
+            if (isset($res[$token]['fingerprint']) && $res[$token]['fingerprint'] !== '') {
+                $attempt_fp = $res[$token]['fingerprint']; break;
+            }
+        }
+        if ($order_fp === null || $attempt_fp === null || $order_fp !== $attempt_fp) {
+            $ok = lyf_stock_bind_compensate($order_id, $token, true);
+            error_log(sprintf('[lyf-stock] bind retry order=%d mismatch compensation renewed protected=%s; pending retained',
+                (int)$order_id, $ok ? 'yes' : 'NO'));
+            return;
+        }
+        // Fingerprint now matches: fall through to normal binding.
     }
     // Bind every group that holds this token's reservation. Pending is
     // cleared ONLY when every such group is bound AND read-back verified
@@ -1114,7 +1204,9 @@ add_action('lyf_stock_bind_retry',function($order_id,$token){
         // binds succeeded. Retain/extend protection and schedule another
         // attempt; never log "pending cleared" unless read-back succeeded.
         lyf_stock_registry_update(function($v) use ($order_id,$token){
-            $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200); return $v;
+            $prev=isset($v[$token])?$v[$token]:array();
+            $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200,
+                'mismatch'=>!empty($prev['mismatch'])?1:0); return $v;
         });
         if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token)))
             wp_schedule_single_event(time()+300,'lyf_stock_bind_retry',array((int)$order_id,$token));
@@ -1256,20 +1348,14 @@ function lyf_stock_res_bind_order($order_id, $paypal_order_id = null) {
                 // Identical quantities: any match protects equally.
                 $key = $matches[0];
             } else {
-                error_log(sprintf('[lyf-stock] bind_order order=%d: %d unbound attempts, none matches order fingerprint; extending all as protection, NOT guessing',
+                error_log(sprintf('[lyf-stock] bind_order order=%d: %d unbound attempts, none matches order fingerprint; order-level compensation for ALL candidates/groups, NOT guessing',
                     (int)$order_id, count($candidates)));
-                foreach (lyf_stock_groups() as $g) {
-                    $owner = lyf_stock_lock_acquire($g, 5);
-                    if ($owner === null) continue;
-                    try {
-                        $res = lyf_stock_res_load($g); $changed = false;
-                        foreach (array_keys($candidates) as $ck) {
-                            if (isset($res[$ck]) && empty($res[$ck]['order_id'])) {
-                                $res[$ck]['expires'] = time() + 7200; $changed = true;
-                            }
-                        }
-                        if ($changed) update_option(lyf_stock_res_key($g), $res, false);
-                    } finally { lyf_stock_lock_release($g, $owner); }
+                // GPT 6791bc P1-1: compensation record per candidate
+                // (registry+meta, every group extended+verified,
+                // retry renews while order open). Conservative
+                // undersell until manual review / terminal status.
+                foreach (array_keys($candidates) as $ck) {
+                    lyf_stock_bind_compensate($order_id, $ck, true);
                 }
                 $GLOBALS['lyf_res_attempt_bound'] = true;
                 lyf_stock_res_token_rotate();
@@ -1283,27 +1369,24 @@ function lyf_stock_res_bind_order($order_id, $paypal_order_id = null) {
     // when both fingerprints are known; a mismatch means the cart
     // changed after create -- protect, do not mis-bind.
     if ($order_fp !== null && $key !== $token) {
+        $mismatch = false;
         foreach (lyf_stock_groups() as $g) {
             $res = lyf_stock_res_load($g);
             if (isset($res[$key]) && isset($res[$key]['fingerprint'])
                 && $res[$key]['fingerprint'] !== '' && $res[$key]['fingerprint'] !== $order_fp) {
-                error_log(sprintf('[lyf-stock] bind_order order=%d attempt fingerprint mismatch; extending attempt as protection, NOT binding',
-                    (int)$order_id));
-                $owner = lyf_stock_lock_acquire($g, 5);
-                if ($owner !== null) {
-                    try {
-                        $res = lyf_stock_res_load($g);
-                        if (isset($res[$key]) && empty($res[$key]['order_id'])) {
-                            $res[$key]['expires'] = time() + 7200;
-                            update_option(lyf_stock_res_key($g), $res, false);
-                        }
-                    } finally { lyf_stock_lock_release($g, $owner); }
-                }
-                $GLOBALS['lyf_res_attempt_bound'] = true;
-                lyf_stock_res_token_rotate();
-                return;
+                $mismatch = true; break;
             }
-            if (isset($res[$key])) break;
+        }
+        if ($mismatch) {
+            // GPT 6791bc P1-1: extend/verify EVERY group holding the
+            // attempt (old code stopped at the first group) and record
+            // order-level compensation; retry renews while open.
+            error_log(sprintf('[lyf-stock] bind_order order=%d attempt fingerprint mismatch; compensating all groups, NOT binding',
+                (int)$order_id));
+            lyf_stock_bind_compensate($order_id, $key, true);
+            $GLOBALS['lyf_res_attempt_bound'] = true;
+            lyf_stock_res_token_rotate();
+            return;
         }
     }
     foreach (lyf_stock_groups() as $g) {
@@ -1371,11 +1454,12 @@ function lyf_stock_res_release_order($order_id) {
     if (function_exists('wc_get_order')) {
         $o = wc_get_order($order_id);
         if ($o && method_exists($o, 'get_meta')) {
-            $meta_tok = (string)$o->get_meta('_lyf_res_bind_pending');
-            if ($meta_tok !== '') $tokens[$meta_tok] = true;
+            foreach (lyf_stock_meta_tokens($order_id) as $meta_tok) $tokens[$meta_tok] = true;
         }
     }
     $is_ours = function($tok, $e) use ($order_id, $tokens) {
+        if (isset($e['order_id']) && (int)$e['order_id'] > 0
+            && (int)$e['order_id'] !== (int)$order_id) return false;
         return (isset($e['order_id']) && (int)$e['order_id'] === (int)$order_id)
             || isset($tokens[$tok]);
     };

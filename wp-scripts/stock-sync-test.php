@@ -453,11 +453,15 @@ lyf_stock_reserve_cart('new'); $nm_b = $GLOBALS['lyf_res_attempt_key'];
 $GLOBALS['lyf_order_items'][1003] = array(array('product_id' => 10, 'variation_id' => 0, 'quantity' => 2));
 lyf_stock_res_reset_request_state();
 lyf_stock_res_bind_order(1003);
-lyf_check('no-match binds nothing',
-    empty($GLOBALS['lyf_opts']['lyf_stock_res_10'][$nm_a]['order_id'])
-    && empty($GLOBALS['lyf_opts']['lyf_stock_res_10'][$nm_b]['order_id']));
+lyf_check('no-match compensation associates all candidates',
+    (int)$GLOBALS['lyf_opts']['lyf_stock_res_10'][$nm_a]['order_id'] === 1003
+    && (int)$GLOBALS['lyf_opts']['lyf_stock_res_10'][$nm_b]['order_id'] === 1003);
 lyf_check('no-match extends protection',
-    $GLOBALS['lyf_opts']['lyf_stock_res_10'][$nm_a]['expires'] > time() + 3600);
+    $GLOBALS['lyf_opts']['lyf_stock_res_10'][$nm_a]['expires'] > time() + 3600
+    && $GLOBALS['lyf_opts']['lyf_stock_res_10'][$nm_b]['expires'] > time() + 3600);
+lyf_check('no-match registry mismatch records',
+    !empty($GLOBALS['lyf_opts']['lyf_stock_bind_pending'][$nm_a]['mismatch'])
+    && !empty($GLOBALS['lyf_opts']['lyf_stock_bind_pending'][$nm_b]['mismatch']));
 // Current-group rollback (P2-2): write verify failure leaves no entry.
 $GLOBALS['lyf_opts'] = array();
 $GLOBALS['lyf_wc_obj']->session->set('lyf_res_token', 'sess-rb');
@@ -475,5 +479,81 @@ $renewed = lyf_stock_lock_renew(array(10, 31, 32), 'ownerX|' . (time() - 20));
 lyf_check('lock renew owner ok', is_string($renewed) && strpos($renewed, 'ownerX|') === 0);
 lyf_check('lock renew stranger refused',
     lyf_stock_lock_renew(array(10, 31, 32), 'stranger|' . time()) === false);
+
+// --- GPT 6791bc P1-1/P2-2 regressions ---
+// Multi-group fingerprint mismatch: EVERY group extended+compensated,
+// not just the first (old code returned after group 1).
+$fp_multi = lyf_stock_res_fingerprint(array(10 => 1, 11 => 1));
+$GLOBALS['lyf_opts'] = array(
+    'lyf_stock_res_10' => array('keyM' => array('qty' => 1, 'expires' => time() + 60,
+        'order_id' => 0, 'owner' => 'sess-m', 'fingerprint' => $fp_multi, 'version' => 1)),
+    'lyf_stock_res_11' => array('keyM' => array('qty' => 1, 'expires' => time() + 60,
+        'order_id' => 0, 'owner' => 'sess-m', 'fingerprint' => $fp_multi, 'version' => 1)),
+);
+$GLOBALS['lyf_order_meta'] = array(); $GLOBALS['lyf_scheduled'] = array();
+$GLOBALS['lyf_order_status'] = 'pending';
+$GLOBALS['lyf_order_items'][2001] = array(
+    array('product_id' => 10, 'variation_id' => 0, 'quantity' => 2),
+    array('product_id' => 11, 'variation_id' => 0, 'quantity' => 1));
+lyf_stock_res_reset_request_state();
+$GLOBALS['lyf_res_attempt_key'] = 'keyM';
+lyf_stock_res_bind_order(2001);
+lyf_check('multi-group mismatch group10 compensated',
+    (int)$GLOBALS['lyf_opts']['lyf_stock_res_10']['keyM']['order_id'] === 2001
+    && $GLOBALS['lyf_opts']['lyf_stock_res_10']['keyM']['expires'] > time() + 3600);
+lyf_check('multi-group mismatch group11 compensated',
+    (int)$GLOBALS['lyf_opts']['lyf_stock_res_11']['keyM']['order_id'] === 2001
+    && $GLOBALS['lyf_opts']['lyf_stock_res_11']['keyM']['expires'] > time() + 3600);
+lyf_check('multi-group mismatch registry record',
+    !empty($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['keyM']['mismatch']));
+// Mismatch retry while still mismatched: renews, never clears.
+$GLOBALS['lyf_opts']['lyf_stock_res_10']['keyM']['expires'] = time() + 60;
+$GLOBALS['lyf_opts']['lyf_stock_res_11']['keyM']['expires'] = time() + 60;
+call_user_func($retry, 2001, 'keyM');
+lyf_check('mismatch retry renews all groups',
+    $GLOBALS['lyf_opts']['lyf_stock_res_10']['keyM']['expires'] > time() + 3600
+    && $GLOBALS['lyf_opts']['lyf_stock_res_11']['keyM']['expires'] > time() + 3600);
+lyf_check('mismatch retry retains pending',
+    isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['keyM']));
+// Write failure during compensation: registry record + fast retry,
+// entry expiry NOT falsely extended.
+lyf_comp_setup(2002, 'tokW');
+$GLOBALS['lyf_fail_res_write'] = true;
+lyf_stock_bind_compensate(2002, 'tokW', true);
+$GLOBALS['lyf_fail_res_write'] = false;
+lyf_check('compensate write-fail registry recorded',
+    !empty($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['tokW']['mismatch']));
+lyf_check('compensate write-fail expiry unchanged',
+    $GLOBALS['lyf_opts']['lyf_stock_res_10']['tokW']['expires'] <= time() + 120);
+$d = lyf_retry_delay(2002, 'tokW');
+lyf_check('compensate write-fail fast retry', $d !== null && $d > 0 && $d <= 60);
+// Long-pending order: expired stamp does not drop protection.
+$GLOBALS['lyf_opts'] = array('lyf_stock_res_10' => array(
+    'keyL' => array('qty' => 1, 'expires' => time() - 10000, 'order_id' => 2003)));
+$GLOBALS['lyf_order_status'] = 'pending';
+lyf_check('open order reservation protected past expiry',
+    lyf_stock_res_protected('keyL', $GLOBALS['lyf_opts']['lyf_stock_res_10']['keyL']) === true);
+$sweep = $GLOBALS['lyf_hooks']['lyf_stock_reconcile'];
+call_user_func($sweep);
+lyf_check('sweep keeps open-order reservation',
+    isset($GLOBALS['lyf_opts']['lyf_stock_res_10']['keyL']));
+$GLOBALS['lyf_order_status'] = 'cancelled';
+lyf_check('cancelled order reservation unprotected',
+    lyf_stock_res_protected('keyL', $GLOBALS['lyf_opts']['lyf_stock_res_10']['keyL']) === false);
+call_user_func($sweep);
+lyf_check('sweep drops cancelled-order reservation',
+    !isset($GLOBALS['lyf_opts']['lyf_stock_res_10']['keyL']));
+$GLOBALS['lyf_order_status'] = 'pending';
+// Lock lost during write_all: stops before any sibling write.
+$GLOBALS['lyf_postmeta'] = array(
+    10 => array('_stock' => 5), 31 => array('_stock' => 5), 32 => array('_stock' => 5));
+$GLOBALS['lyf_opts'] = array('lyf_stock_lock_10' => 'realowner|' . time());
+$lost_owner = 'stranger|' . time();
+lyf_check('write_all lock-lost refused',
+    lyf_stock_write_all(array(10, 31, 32), 3, $lost_owner) === false);
+lyf_check('write_all lock-lost owner flagged', $lost_owner === false);
+lyf_check('write_all lock-lost no sibling writes',
+    (int)$GLOBALS['lyf_postmeta'][10]['_stock'] === 5
+    && (int)$GLOBALS['lyf_postmeta'][31]['_stock'] === 5);
 
 exit($fail ? 1 : 0);

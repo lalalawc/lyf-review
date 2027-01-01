@@ -72,6 +72,12 @@ jobs:
           grep -q 'lyf_stock_lock_renew' wp-mu-plugins/lyf-stock-sync.php
           grep -q 'lyf_pp_rate_or_fail' wp-mu-plugins/lyf-paypal-usd.php
           grep -q 'lyf_pp_passport_patterns' wp-mu-plugins/lyf-paypal-usd.php
+          # GPT 6791bc P1/P2: open-order protection, unified passport,
+          # lock fencing during write, sequential Shopify add
+          grep -q 'lyf_stock_order_is_open' wp-mu-plugins/lyf-stock-sync.php
+          grep -q 'rollback_and_clear' deploy-20270101/deploy.sh
+          grep -q 'addOne' shopify-theme/assets/lyf-fast-checkout.js
+          ! grep -q 'preg_match(./\[A-Z\]/., \$v)' wp-mu-plugins/lyf-paypal-usd.php
           grep -q '.maintenance' deploy-20270101/deploy.sh
           # NOTE: real Function build needs Shopify CLI + app auth:
           #   shopify app build / deploy -- cannot run in generic CI

@@ -193,10 +193,13 @@ if (!function_exists('lyf_is_valid_pccc')) {
         // passport, both stores must too). Format only either way.
         $v = strtoupper(trim((string) $value));
         if (preg_match('/^P\d{12}\z/', $v)) return true;
-        // Generic passport fallback (GPT bd41a5b P2-4): letter+digit
-        // both required; per-country patterns live in lyf-paypal-usd
-        // lyf_pp_valid_pccc($v,$country). Format only, never identity.
-        return (bool) (preg_match('/^[A-Z0-9]{6,20}\z/', $v) && preg_match('/[0-9]/', $v) && preg_match('/[A-Z]/', $v));
+        // Unified passport rule (GPT 6791bc P2-1), identical in both
+        // stores + PayPal guard + Function: 6-20 alphanumerics with at
+        // least one digit. Pure-numeric passports (US/GB/RU style) are
+        // legal and must pass; shipping country is NOT the issuing
+        // country, so no per-country pattern is applied at checkout.
+        // Format only, never customs identity verification.
+        return (bool) (preg_match('/^[A-Z0-9]{6,20}\z/', $v) && preg_match('/[0-9]/', $v));
     }
 }
 
