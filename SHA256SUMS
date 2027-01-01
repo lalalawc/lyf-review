@@ -1,4 +1,4 @@
-0bdadc3fc4d957c2bafad9fea0bee2e119ddc8571f717b5c04e542437e6464cc  README-20270101.md
+c471232ff4578e1789586458799bc902ed10911ebac0847dc8296470b09487b1  README-20270101.md
 d59170282d9ee4f07b7ee07f9c0cdcd118bc3d73217ced96ff064935eca80896  SHOPIFY-FIX-20270101.md
 1ee176a066bc57eb8a89b4f55219bcb57764c19ac5931efe72df0256b8cec7a7  WP-REMEDIATION-20270101.md
 df9075189c8ea5bb9ac71f3a2631fa3340e7856f765d498bf184ce84b40d5f16  deploy-20270101/README.md
@@ -34,7 +34,7 @@ d9d25d32250ecd5604d5cf0e0d6d1fbb6f6a1fc927d698bf460c5ddc07f2a3d8  wp-mu-plugins/
 960ad6ea6e2032ca36eb1ba0f8f97f26c7cecbcf0d99ff7bc361d7671edb0c95  wp-mu-plugins/lyf-pccc-crypto.php
 baee4393e273f8ee8f82b49b4c11646269bdc3a6d69ded7447bd8513a833b142  wp-mu-plugins/lyf-quantity.php
 6a5cbfb90351470a9bea73e7ec22c6d2cb4d825249bfee272dbb8b4cfd9cccf0  wp-mu-plugins/lyf-shop-redirect.php
-2d25f7cfd2f13e5d23b5b8710d3b60d976e14927dbd174f9df1378070b2daca4  wp-mu-plugins/lyf-stock-sync.php
+53dfc8b8610e7d972312077fd416df99931997e951ebd42af882a046f20a9764  wp-mu-plugins/lyf-stock-sync.php
 19c70f64c8a6e9f58ea4a5665da597514cbb3a59d9daf627084680d2e310593f  wp-mu-plugins/lyf-store-custom-20261227.php
 4f10ee999ee6bf12e37cd3306e28df618fdafc1445b73dfaca92b5378abb26a9  wp-mu-plugins/lyf-visual-audit-fix.php
 3d72b7013396c12fed933cd8a5b4ae8f8c41b9383a647a335c8c18e65e8d60a5  wp-scripts/check-deploy-sync.sh

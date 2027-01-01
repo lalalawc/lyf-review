@@ -390,8 +390,8 @@ add_action('woocommerce_checkout_process', function() {
 add_action('woocommerce_store_api_checkout_update_order_from_request', function($order, $request) {
     if (!lyf_stock_reserve_cart()) {
         $msg = __('Sorry, there is not enough stock available.', 'woocommerce');
-        if (class_exists('Automattic\\WooCommerce\\StoreApi\\Exceptions\\RouteException')) {
-            throw new Automattic\\WooCommerce\\StoreApi\\Exceptions\\RouteException(
+        if (class_exists('Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
+            throw new Automattic\WooCommerce\StoreApi\Exceptions\RouteException(
                 'lyf_insufficient_stock', $msg, 400);
         }
         throw new Exception($msg);
