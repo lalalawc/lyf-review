@@ -70,8 +70,12 @@ for url in "https://store.littleyellowflower.com/" "https://store.littleyellowfl
   body=$(curl -sL --max-time 25 -w "\n%{http_code}" "$url?lyf_deploy=$TS" || echo 000)
   code=$(printf '%s' "$body" | tail -1)
   echo "curl $url -> $code"; [ "$code" = 200 ] || FAIL=1
-  printf '%s' "$body" | grep -qi 'critical error\|Fatal error' && FAIL=1
-  printf '%s' "$body" | grep -qi 'littleyellowflower\|장바구니\|cart' || FAIL=1
+  # No printf|grep pipe: under pipefail a SIGPIPE in printf made smoke
+  # false-fail and auto-roll back a good deploy (2027-01-01 fad8a468).
+  shopt -s nocasematch
+  [[ "$body" == *"critical error"* || "$body" == *"Fatal error"* ]] && FAIL=1
+  [[ "$body" == *"littleyellowflower"* || "$body" == *"장바구니"* || "$body" == *"cart"* ]] || FAIL=1
+  shopt -u nocasematch
 done
 [ "$FAIL" = 0 ] || { echo "SMOKE FAIL, auto-rolling back" >&2; bash "$BK/rollback.sh"; exit 1; }
 echo "DEPLOY OK backup=$BK"

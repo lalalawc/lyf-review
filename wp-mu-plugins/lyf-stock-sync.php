@@ -123,16 +123,36 @@ function lyf_stock_write_all($group, $qty) {
  * $force_min is used by reconcile to reset to the minimum and re-baseline.
  */
 function lyf_stock_compute_new($vals, $map, $last) {
-    // First sync / no baseline: adopt minimum, never invent stock.
-    if (($last === null || $last === '' || !is_numeric($last)) && !is_array($map)) {
-        return min($vals);
+    if (!$vals) return 0;
+    // Baseline integrity (GPT fad8a468 P1): deltas are only trustworthy
+    // with a COMPLETE baseline. Map is always written all-equal, so a
+    // partial map, non-numeric entries, or unequal map values mean a
+    // torn/corrupt write; summing deltas then invents stock (last lost,
+    // map 9,10,10, vals 15,15,15 summed to 31). Any incomplete baseline
+    // adopts the current minimum: never invents, hourly force-min
+    // reconcile re-baselines cleanly.
+    $map_complete = is_array($map);
+    if ($map_complete) {
+        foreach ($vals as $id => $v) {
+            if (!isset($map[$id]) || !is_numeric($map[$id])) { $map_complete = false; break; }
+        }
     }
-    $base = is_numeric($last) ? (int)$last : min($vals);
+    $map_vals = array();
+    if ($map_complete) foreach ($vals as $id => $v) $map_vals[] = (int)$map[$id];
+    $map_uniform = $map_complete && count(array_unique($map_vals)) === 1;
+    if (is_numeric($last)) {
+        // Legacy scalar-only baseline (no map yet) is complete; a map
+        // that exists but is partial/non-uniform is corrupt.
+        if (is_array($map) && !$map_uniform) return min($vals);
+        $base = (int)$last;
+    } elseif ($map_uniform) {
+        $base = $map_vals[0]; // last lost, map intact: derive base from map
+    } else {
+        return min($vals); // first sync or corrupt baseline
+    }
     $deltas = array();
     foreach ($vals as $id => $v) {
-        if (is_array($map) && isset($map[$id]) && is_numeric($map[$id])) $b = (int)$map[$id];
-        elseif (is_array($map)) $b = $v; // unknown sibling: no inferred delta
-        else $b = $base; // legacy scalar baseline
+        $b = $map_complete ? (int)$map[$id] : $base;
         $deltas[] = $v - $b;
     }
     // Common bulk restock: every sibling moved up by the SAME delta to
