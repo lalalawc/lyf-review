@@ -62,3 +62,8 @@
   （待主题发布访客实测）；❌ 顶部 Express 服务器端仍须扩展/关加速
 - ✅ bind-retry 三场景测试入 stock-sync-test.php（待 CI/VM 实跑）
 - ❌ CI 本次尝试入仓 .github/workflows/ci.yml 被 GitHub 404 拒（token 无 workflow 权限，实证）；仍模板，须网页粘贴启用
+
+## 2027-01-01 晚 GPT PR#1 销账
+- 🟢 6ff6437 已部署首尔 VM 实测
+- ✅ PR#1 库存补丁合入 main（registry 完整回读、clear/release 失败保留+重试、取消单双验证才清）；待部署+php测试实跑
+- ⏳ CI 启用、并发抢最后一件、PayPal 真实建单/capture/退款、Shopify Express 服务器端 PCCC、Snippet #9 核对

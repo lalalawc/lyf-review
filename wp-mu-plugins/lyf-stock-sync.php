@@ -484,9 +484,12 @@ function lyf_stock_registry_update($fn){
         $v=call_user_func($fn,$v);
         update_option('lyf_stock_bind_pending',$v,false);
         $back=lyf_stock_bind_pending();
-        // Compare token sets (order-insensitive): read-back must match.
-        $a=array_keys($v); $b=array_keys($back); sort($a); sort($b);
-        if($a!==$b){ error_log('[lyf-stock] bind registry read-back mismatch'); return false; }
+        // Verify the complete registry payload, not just token names:
+        // a stale entry with the same token but old order_id/until is NOT
+        // a successful write. Sort top-level keys for stable comparison.
+        $expected=$v; $actual=$back;
+        ksort($expected); ksort($actual);
+        if($expected!==$actual){ error_log('[lyf-stock] bind registry read-back mismatch'); return false; }
         return true;
     } finally { lyf_stock_registry_lock_release($owner); }
 }
@@ -515,9 +518,20 @@ add_action('lyf_stock_bind_retry',function($order_id,$token){
     $status=null;
     if(function_exists('wc_get_order')){ $o=wc_get_order($order_id); if($o) $status=$o->get_status(); }
     if(in_array($status,array('cancelled','failed','refunded'),true)){
-        lyf_stock_res_release_order($order_id);
-        lyf_stock_bind_pending_clear($order_id,$token);
-        error_log(sprintf('[lyf-stock] bind retry order=%d status=%s: released reservation, cleared pending',(int)$order_id,$status));
+        $released=lyf_stock_res_release_order($order_id);
+        $cleared=$released && lyf_stock_bind_pending_clear($order_id,$token);
+        if($cleared){
+            error_log(sprintf('[lyf-stock] bind retry order=%d status=%s: reservation released and pending cleared',(int)$order_id,$status));
+            return;
+        }
+        // Never report success or drop protection when release/registry
+        // cleanup could not be verified. Keep the compensation alive.
+        lyf_stock_registry_update(function($v) use ($order_id,$token){
+            $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200); return $v;
+        });
+        if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token)))
+            wp_schedule_single_event(time()+300,'lyf_stock_bind_retry',array((int)$order_id,$token));
+        error_log(sprintf('[lyf-stock] bind retry order=%d status=%s: release/clear not verified; retry retained',(int)$order_id,$status));
         return;
     }
     // Bind every group that holds this token's reservation. Pending is
@@ -548,16 +562,18 @@ add_action('lyf_stock_bind_retry',function($order_id,$token){
         if(!$group_ok){ $all_ok=false;
             error_log(sprintf('[lyf-stock] bind retry group=%d order=%d FAILED; pending retained',(int)$g[0],(int)$order_id)); }
     }
-    if($all_ok){
-        lyf_stock_bind_pending_clear($order_id,$token);
+    if($all_ok && lyf_stock_bind_pending_clear($order_id,$token)){
         error_log(sprintf('[lyf-stock] bind retry order=%d all groups bound+verified; pending cleared',(int)$order_id));
     } else {
-        // Retain + extend protection and retry again in 5 minutes.
+        // This also covers a failed pending-registry clear after all group
+        // binds succeeded. Retain/extend protection and schedule another
+        // attempt; never log "pending cleared" unless read-back succeeded.
         lyf_stock_registry_update(function($v) use ($order_id,$token){
             $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200); return $v;
         });
         if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token)))
             wp_schedule_single_event(time()+300,'lyf_stock_bind_retry',array((int)$order_id,$token));
+        error_log(sprintf('[lyf-stock] bind retry order=%d bind/clear not fully verified; pending retained and retry scheduled',(int)$order_id));
     }
 },10,2);
 function lyf_stock_res_bind_order($order_id) {
@@ -589,7 +605,14 @@ function lyf_stock_res_bind_order($order_id) {
         }
     }
 }
+function lyf_stock_schedule_release_retry($order_id) {
+    if(function_exists('wp_schedule_single_event')
+        && !wp_next_scheduled('lyf_stock_res_release_retry',array((int)$order_id))){
+        wp_schedule_single_event(time()+300,'lyf_stock_res_release_retry',array((int)$order_id));
+    }
+}
 function lyf_stock_res_release_order($order_id) {
+    $all_released = true;
     foreach (lyf_stock_groups() as $g) {
         $released = false;
         for ($attempt = 0; $attempt < 3 && !$released; $attempt++) {
@@ -613,15 +636,29 @@ function lyf_stock_res_release_order($order_id) {
             if (!$released) usleep(200000);
         }
         if (!$released) {
+            $all_released = false;
             error_log(sprintf('[lyf-stock] release_order failed group=%d order=%d after retries', (int)$g[0], (int)$order_id));
         }
     }
-    // Reservation released: compensation protection no longer needed.
-    lyf_stock_registry_update(function($v) use ($order_id){
-        foreach($v as $t=>$e){ if(isset($e['order_id']) && (int)$e['order_id']===(int)$order_id) unset($v[$t]); }
-        return $v;
-    });
+    // Do not drop compensation protection until every group release and
+    // registry cleanup has been verified. Bound reservations do not expire
+    // in the sweep, so a failed release MUST have its own scheduled retry.
+    if ($all_released) {
+        $registry_ok = lyf_stock_registry_update(function($v) use ($order_id){
+            foreach($v as $t=>$e){ if(isset($e['order_id']) && (int)$e['order_id']===(int)$order_id) unset($v[$t]); }
+            return $v;
+        });
+        if (!$registry_ok) {
+            $all_released = false;
+            error_log(sprintf('[lyf-stock] release registry cleanup failed order=%d', (int)$order_id));
+        }
+    }
+    if (!$all_released) lyf_stock_schedule_release_retry($order_id);
+    return $all_released;
 }
+add_action('lyf_stock_res_release_retry', function($order_id) {
+    lyf_stock_res_release_order($order_id);
+}, 10, 1);
 add_action('woocommerce_checkout_process', function() {
     if (!lyf_stock_reserve_cart()) {
         $msg = __('Sorry, there is not enough stock available.', 'woocommerce');

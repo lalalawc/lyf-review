@@ -6,7 +6,10 @@ $GLOBALS['lyf_order_status'] = 'pending'; $GLOBALS['lyf_scheduled'] = array();
 function add_action($hook, $cb = null) { if ($cb) $GLOBALS['lyf_hooks'][$hook] = $cb; }
 function add_filter() {}
 function get_option($k, $d = false) { return array_key_exists($k, $GLOBALS['lyf_opts']) ? $GLOBALS['lyf_opts'][$k] : $d; }
-function update_option($k, $v, $a = null) { $GLOBALS['lyf_opts'][$k] = $v; return true; }
+function update_option($k, $v, $a = null) {
+    if ($k === 'lyf_stock_bind_pending' && !empty($GLOBALS['lyf_fail_registry_write'])) return false;
+    $GLOBALS['lyf_opts'][$k] = $v; return true;
+}
 function add_option($k, $v, $d = '', $a = null) {
     if (array_key_exists($k, $GLOBALS['lyf_opts'])) return false;
     $GLOBALS['lyf_opts'][$k] = $v; return true;
@@ -98,4 +101,16 @@ call_user_func($retry, 503, 'tok3');
 lyf_check('bind retry lock-fail retains pending', isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['tok3']));
 lyf_check('bind retry lock-fail reschedules', in_array('lyf_stock_bind_retry', $GLOBALS['lyf_scheduled'], true));
 lyf_check('bind retry lock-fail does not bind', (int)$GLOBALS['lyf_opts']['lyf_stock_res_10']['tok3']['order_id'] === 0);
+// 4) Registry write failure after successful bind must NOT be logged/treated
+// as cleared; the pending record remains and a retry is scheduled.
+$GLOBALS['lyf_opts'] = array(
+    'lyf_stock_bind_pending' => array('tok4' => array('order_id' => 504, 'until' => time() + 3600)),
+);
+$GLOBALS['lyf_order_status'] = 'pending';
+$GLOBALS['lyf_fail_registry_write'] = true;
+$GLOBALS['lyf_scheduled'] = array();
+call_user_func($retry, 504, 'tok4');
+lyf_check('bind retry registry-write failure retains pending', isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['tok4']));
+lyf_check('bind retry registry-write failure reschedules', in_array('lyf_stock_bind_retry', $GLOBALS['lyf_scheduled'], true));
+$GLOBALS['lyf_fail_registry_write'] = false;
 exit($fail ? 1 : 0);
