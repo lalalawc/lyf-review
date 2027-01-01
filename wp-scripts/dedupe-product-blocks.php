@@ -10,6 +10,8 @@
 if (!defined('ABSPATH')) { fwrite(STDERR, "run via wp eval-file\n"); exit(1); }
 $dry = in_array('--dry-run', $GLOBALS['argv'] ?? array(), true) || getenv('LYF_DRY_RUN') === '1';
 $ids = array(10, 11, 12, 13, 14);
+$fail=0;
+if(!class_exists('DOMDocument')){fwrite(STDERR,"FAIL DOMDocument missing, abort\n");exit(1);}
 
 function lyf_leaf_blocks(DOMDocument $doc) {
     $out = array();
@@ -86,13 +88,13 @@ foreach ($ids as $id) {
         }
         echo "id=$id customs=" . count($customs) . " pccc=" . count($pccc) . " removed=$removed\n";
     } else {
-        echo "WARN DOMDocument missing, block dedupe skipped id=$id\n";
+        echo "FAIL DOMDocument missing id=$id\n"; $fail++; continue;
     }
 
     if ($content === $orig_c && $excerpt === $orig_e) { echo "id=$id no change (already clean)\n"; continue; }
     if ($dry) { echo "id=$id DRY-RUN would update\n"; continue; }
     $r = wp_update_post(array('ID' => $id, 'post_content' => $content, 'post_excerpt' => $excerpt), true);
-    echo is_wp_error($r) ? "FAIL id=$id " . $r->get_error_message() . "\n" : "UPDATED id=$id\n";
+    if(is_wp_error($r)){echo "FAIL id=$id ".$r->get_error_message()."\n";$fail++;continue;} echo "UPDATED id=$id\n"; $rb=get_post($id); if(!$rb||$rb->post_content!==$content||$rb->post_excerpt!==$excerpt){echo "FAIL readback id=$id\n";$fail++;continue;}
     if (function_exists('wc_delete_product_transients')) wc_delete_product_transients($id);
 }
-echo $dry ? "DRY-RUN done\n" : "done\n";
+echo ($dry?"DRY-RUN done":"done")." fail=$fail\n"; if($fail) exit(1);

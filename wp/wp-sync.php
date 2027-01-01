@@ -44,7 +44,8 @@ foreach ($pages as [$title,$slug,$body]) {
   $exist = get_page_by_path($slug);
   if ($exist) { $ok = lyf_guarded_update($exist->ID, $body, "page $slug", $force, $fail, $skip, $done);
     // GPT三审B: 冲突跳过时不改发布状态
-    if ($ok && get_post_status($exist->ID) !== 'publish') wp_update_post(['ID'=>$exist->ID,'post_status'=>'publish']); }
+    // GPT629e78f#18: never publish existing draft; only LYF_PUBLISH=1 explicit
+    if ($ok && getenv('LYF_PUBLISH')==='1' && get_post_status($exist->ID) !== 'publish') { $pr=wp_update_post(['ID'=>$exist->ID,'post_status'=>'publish'],true); if(is_wp_error($pr)){echo "page $slug FAIL publish ".$pr->get_error_message()."\n";$fail++;} } }
   else { $id = wp_insert_post(['post_type'=>'page','post_title'=>$title,'post_name'=>$slug,'post_content'=>$body,'post_status'=>'publish'], true);
     if (is_wp_error($id)) { echo "page $slug FAIL ".$id->get_error_message()."\n"; $fail++; }
     else { update_post_meta($id,'_lyf_sync_hash',md5($body)); echo "page $slug created $id\n"; $done++; } }

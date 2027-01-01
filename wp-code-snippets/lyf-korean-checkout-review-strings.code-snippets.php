@@ -31,17 +31,17 @@ function lyf_strings($lang) {
     return array();
 }
 add_filter('gettext', function ($translated, $text, $domain) {
-    if (is_admin()) return $translated;
+    if (is_admin() && !wp_doing_ajax()) return $translated;
     $map = lyf_strings(lyf_lang());
     return isset($map[$text]) ? $map[$text] : $translated;
 }, 20, 3);
 add_filter('gettext_with_context', function ($translated, $text, $context, $domain) {
-    if (is_admin()) return $translated;
+    if (is_admin() && !wp_doing_ajax()) return $translated;
     $map = lyf_strings(lyf_lang());
     return isset($map[$text]) ? $map[$text] : $translated;
 }, 20, 4);
 add_filter('woocommerce_get_privacy_policy_text', function ($text, $type = 'checkout') {
-    if (is_admin()) return $text;
+    if (is_admin() && !wp_doing_ajax()) return $text;
     $lang = lyf_lang();
     if ($lang !== 'ko' && $lang !== 'ja') return $text;
     $href = home_url('/privacy-policy/');
@@ -63,7 +63,7 @@ foreach (array('ivole_customer_consent_text', 'ivole_opt_in_checkbox_text', 'cr_
     add_filter('option_' . $opt, $lyf_cusrev, 20);
 }
 add_filter('woocommerce_gateway_description', function ($desc, $id = '') {
-    if (is_admin()) return $desc;
+    if (is_admin() && !wp_doing_ajax()) return $desc;
     $map = lyf_strings(lyf_lang());
     return isset($map[trim($desc)]) ? $map[trim($desc)] : $desc;
 }, 20, 2);
@@ -73,45 +73,6 @@ add_action('template_redirect', function () {
     if (!$map) return;
     if (!function_exists('is_checkout') || (!is_checkout() && !is_product() && !is_cart())) return;
     ob_start(function ($html) use ($map) {
-        return str_replace(array_keys($map), array_values($map), $html);
+        $html=str_replace(array_keys($map),array_values($map),$html); $v='Would you like to be invited to review your order? Check here to receive a message from CusRev (an independent reviews service) with a review form.'; foreach($map as $en=>$tr){if(strpos($en,'CusRev')!==false)$html=str_replace($v,$tr,$html);} return $html;
     });
 }, 1);
-add_action('template_redirect', function () {
-    if (is_admin() || wp_doing_ajax()) return;
-    $lang = lyf_lang();
-    if ($lang !== 'ko' && $lang !== 'ja') return;
-    $en = 'Would you like to be invited to review your order? Check here to receive a message from CusRev (an independent reviews service) with a review form.';
-    $tr = ($lang === 'ko')
-        ? '주문하신 상품에 대한 리뷰를 남겨 주시겠어요? 체크하시면 독립 리뷰 서비스 CusRev에서 리뷰 작성 양식이 포함된 메시지를 보내드립니다.'
-        : 'ご注文のレビューをお願いできますか？チェックすると、独立レビューサービス CusRev からレビュー投稿フォーム付きのメッセージが届きます。';
-    $pay = ($lang === 'ko') ? 'PayPal로 결제합니다.' : 'PayPalで支払います。';
-    ob_start(function ($html) use ($en, $tr, $pay) {
-        $html = str_replace($en, $tr, $html);
-        $html = str_replace('Pay via PayPal.', $pay, $html);
-        return $html;
-    });
-}, 2);
-add_filter('woocommerce_gateway_description', function ($desc, $id = '') {
-    if (is_admin() && !wp_doing_ajax()) return $desc;
-    $map = lyf_strings(lyf_lang());
-    return isset($map[trim($desc)]) ? $map[trim($desc)] : $desc;
-}, 30, 2);
-add_filter('woocommerce_get_privacy_policy_text', function ($text, $type = 'checkout') {
-    if (is_admin() && !wp_doing_ajax()) return $text;
-    $lang = lyf_lang();
-    if ($lang !== 'ko' && $lang !== 'ja') return $text;
-    $href = home_url('/privacy-policy/');
-    if (preg_match('/href=["\']([^"\']+)["\']/', $text, $m)) $href = $m[1];
-    if ($lang === 'ko') return '개인정보는 주문 처리, 웹사이트 이용 지원 및 <a href="' . esc_url($href) . '" class="woocommerce-privacy-policy-link" target="_blank">개인정보처리방침</a>에 설명된 기타 목적으로 사용됩니다.';
-    return '個人情報は、注文処理、ウェブサイトの利用サポート、および<a href="' . esc_url($href) . '" class="woocommerce-privacy-policy-link" target="_blank">プライバシーポリシー</a>に記載されたその他の目的に使用されます。';
-}, 30, 2);
-foreach (array('ivole_customer_consent_text', 'ivole_opt_in_checkbox_text', 'cr_customer_consent_text', 'ivole_customer_consent_checkbox_text') as $opt) {
-    add_filter('option_' . $opt, function ($value) {
-        if ((is_admin() && !wp_doing_ajax()) || !is_string($value)) return $value;
-        if (strpos($value, 'CusRev') === false) return $value;
-        $lang = lyf_lang();
-        if ($lang === 'ko') return '주문하신 상품에 대한 리뷰를 남겨 주시겠어요? 체크하시면 독립 리뷰 서비스 CusRev에서 리뷰 작성 양식이 포함된 메시지를 보내드립니다.';
-        if ($lang === 'ja') return 'ご注文のレビューをお願いできますか？チェックすると、独立レビューサービス CusRev からレビュー投稿フォーム付きのメッセージが届きます。';
-        return $value;
-    }, 30);
-}
