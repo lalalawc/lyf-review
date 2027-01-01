@@ -434,29 +434,57 @@ function lyf_stock_reserve_cart() {
 function lyf_stock_res_bind_order($order_id) {
     $token = lyf_stock_res_token();
     foreach (lyf_stock_groups() as $g) {
-        $owner = lyf_stock_lock_acquire($g, 5); if ($owner === null) continue;
-        try {
-            $res = lyf_stock_res_load($g);
-            if (isset($res[$token])) {
+        $bound = false;
+        for ($attempt = 0; $attempt < 3 && !$bound; $attempt++) {
+            $owner = lyf_stock_lock_acquire($g, 5);
+            if ($owner === null) { usleep(200000); continue; } // retry, never silent-skip
+            try {
+                $res = lyf_stock_res_load($g);
+                if (!isset($res[$token])) { $bound = true; break; } // nothing to bind
+                $qty = (int)$res[$token]['qty'];
+                $expires = time() + 7200;
                 $res[$token]['order_id'] = (int)$order_id;
-                $res[$token]['expires'] = time() + 7200;
-                update_option(lyf_stock_res_key($g), $res, false);
-            }
-        } finally { lyf_stock_lock_release($g, $owner); }
+                $res[$token]['expires'] = $expires;
+                // Verified write: read back token/qty/expires/order_id.
+                if (lyf_stock_res_save_verified($g, $res, $token, $qty, $expires)) {
+                    $check = lyf_stock_res_load($g);
+                    $bound = isset($check[$token])
+                        && (int)$check[$token]['order_id'] === (int)$order_id;
+                }
+            } finally { lyf_stock_lock_release($g, $owner); }
+            if (!$bound) usleep(200000);
+        }
+        if (!$bound) {
+            error_log(sprintf('[lyf-stock] bind_order failed group=%s order=%d token=%s after retries; reservation may expire early', $g, (int)$order_id, $token));
+        }
     }
 }
 function lyf_stock_res_release_order($order_id) {
     foreach (lyf_stock_groups() as $g) {
-        $owner = lyf_stock_lock_acquire($g, 5); if ($owner === null) continue;
-        try {
-            $res = lyf_stock_res_load($g); $changed = false;
-            foreach ($res as $tok => $e) {
-                if (isset($e['order_id']) && (int)$e['order_id'] === (int)$order_id) {
-                    unset($res[$tok]); $changed = true;
+        $released = false;
+        for ($attempt = 0; $attempt < 3 && !$released; $attempt++) {
+            $owner = lyf_stock_lock_acquire($g, 5);
+            if ($owner === null) { usleep(200000); continue; }
+            try {
+                $res = lyf_stock_res_load($g); $changed = false;
+                foreach ($res as $tok => $e) {
+                    if (isset($e['order_id']) && (int)$e['order_id'] === (int)$order_id) {
+                        unset($res[$tok]); $changed = true;
+                    }
                 }
-            }
-            if ($changed) update_option(lyf_stock_res_key($g), $res, false);
-        } finally { lyf_stock_lock_release($g, $owner); }
+                if (!$changed) { $released = true; break; }
+                update_option(lyf_stock_res_key($g), $res, false);
+                if (function_exists('wp_cache_delete')) wp_cache_delete(lyf_stock_res_key($g), 'options');
+                $check = lyf_stock_res_load($g); $released = true;
+                foreach ($check as $e) {
+                    if (isset($e['order_id']) && (int)$e['order_id'] === (int)$order_id) $released = false;
+                }
+            } finally { lyf_stock_lock_release($g, $owner); }
+            if (!$released) usleep(200000);
+        }
+        if (!$released) {
+            error_log(sprintf('[lyf-stock] release_order failed group=%s order=%d after retries', $g, (int)$order_id));
+        }
     }
 }
 add_action('woocommerce_checkout_process', function() {

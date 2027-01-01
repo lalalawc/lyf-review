@@ -4,7 +4,10 @@ if (!defined('ABSPATH')) exit;
 function lyf_pp_rate(){
     // Manual override wins (filter returning != 1450). Otherwise auto-fetch
     // USD/KRW (frankfurter.app, no key) cached 12h in a transient, sanity
-    // bounds 900-2200, +2% buffer against FX movement between create/capture.
+    // bounds 900-2200. Merchant FX buffer: charge USD = KRW / (rate*0.98),
+    // i.e. ~2.04% MORE USD than spot, protecting the merchant if KRW
+    // weakens between create/capture. (rate*1.02 would charge LESS USD
+    // and protect the buyer instead -- GPT 22c0f21 P2, direction fixed.)
     // Any failure falls back to last cached value, then 1450. Never 0.
     $override = (float) apply_filters('lyf_paypal_krw_usd_rate', 1450.0);
     if ($override > 0 && $override !== 1450.0) return $override;
@@ -17,7 +20,7 @@ function lyf_pp_rate(){
                 $body = json_decode(wp_remote_retrieve_body($res), true);
                 $krw = isset($body['rates']['KRW']) ? (float) $body['rates']['KRW'] : 0.0;
                 if ($krw >= 900 && $krw <= 2200) {
-                    $rate = round($krw * 1.02, 2);
+                    $rate = round($krw * 0.98, 2);
                     set_transient('lyf_pp_rate_krw', $rate, 12 * HOUR_IN_SECONDS);
                     return $rate;
                 }
@@ -130,10 +133,20 @@ function lyf_pp_posted_pccc(){
     return '';
 }
 function lyf_pp_body_country($data){
-    if (is_array($data)) {
-        foreach ($data as $k => $v) {
-            if ($k === 'country_code' && is_string($v) && $v !== '') return strtoupper($v);
-            if (is_array($v)) { $c = lyf_pp_body_country($v); if ($c !== '') return $c; }
+    // Shipping country ONLY: purchase_units[].shipping.address.country_code.
+    // Never the payer/billing country_code -- a US payer shipping to KR
+    // must still hit the PCCC guard (GPT 22c0f21 P1).
+    if (!is_array($data)) return '';
+    $units = isset($data['purchase_units']) && is_array($data['purchase_units'])
+        ? $data['purchase_units'] : array($data);
+    foreach ($units as $u) {
+        if (!is_array($u)) continue;
+        $c = $u['shipping']['address']['country_code'] ?? '';
+        if (is_string($c) && $c !== '') return strtoupper($c);
+        // Nested patch shapes: shipping may sit one level down.
+        if (isset($u['shipping']) && is_array($u['shipping'])) {
+            $c = $u['shipping']['country_code'] ?? '';
+            if (is_string($c) && $c !== '') return strtoupper($c);
         }
     }
     return '';

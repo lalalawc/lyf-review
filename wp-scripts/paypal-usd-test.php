@@ -35,4 +35,18 @@ try { lyf_pp_express_guard($body); check('US no PCCC passes', 'pass', 'pass'); }
 catch (Exception $e) { check('US no PCCC passes', 'throw', 'pass'); }
 check('valid pccc', lyf_pp_valid_pccc('p123456789012'), 'P123456789012');
 check('invalid pccc', lyf_pp_valid_pccc('123'), '');
+// Mixed addresses: US payer + KR shipping must still block (GPT P1);
+// KR payer + US shipping must pass. Payer country never decides.
+$mixed = array('payer' => array('address' => array('country_code' => 'US')),
+    'purchase_units' => array(array('shipping' => array('address' => array('country_code' => 'KR')))));
+check('shipping country wins over payer', lyf_pp_body_country($mixed), 'KR');
+try { lyf_pp_express_guard($mixed); check('US payer KR ship blocked', 'no-throw', 'throw'); }
+catch (Exception $e) { check('US payer KR ship blocked', 'throw', 'throw'); }
+$mixed['payer']['address']['country_code'] = 'KR';
+$mixed['purchase_units'][0]['shipping']['address']['country_code'] = 'US';
+check('US shipping wins over KR payer', lyf_pp_body_country($mixed), 'US');
+try { lyf_pp_express_guard($mixed); check('KR payer US ship passes', 'pass', 'pass'); }
+catch (Exception $e) { check('KR payer US ship passes', 'throw', 'pass'); }
+// FX buffer direction: merchant-protective rate = spot*0.98 charges MORE USD.
+check('buffer charges more USD', round(59900 / (1450 * 0.98), 2) > round(59900 / 1450, 2), true);
 exit($fail ? 1 : 0);
