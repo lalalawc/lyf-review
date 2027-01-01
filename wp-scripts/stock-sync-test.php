@@ -19,6 +19,11 @@ $cases = array(
     array(array(10=>9,31=>10,32=>10), array(10=>'x',31=>10,32=>10), 10, 9, 'non-numeric map entry'),
     array(array(10=>9,31=>9,32=>9), array(10=>9,31=>10,32=>10), 9, 9, 'torn write last new map old'),
     array(array(), $map10, 10, 0, 'empty vals'),
+    // last vs complete uniform map disagreement (GPT b12837d P1).
+    array(array(10=>14,31=>15,32=>15), $map10, 15, 14, 'last 15 map 10 torn write'),
+    array(array(10=>14,31=>15,32=>15), array(10=>15,31=>15,32=>15), 10, 14, 'last 10 map 15 torn write'),
+    array(array(10=>10,31=>10,32=>10), $map10, 10, 10, 'repeat sync idempotent'),
+    array(array(10=>8,31=>8,32=>8), array(10=>8,31=>8,32=>8), 8, 8, 'repeat sync after sale'),
 );
 $fail = 0;
 foreach ($cases as $c) {

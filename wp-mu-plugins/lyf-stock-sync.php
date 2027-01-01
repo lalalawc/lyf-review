@@ -144,6 +144,11 @@ function lyf_stock_compute_new($vals, $map, $last) {
         // Legacy scalar-only baseline (no map yet) is complete; a map
         // that exists but is partial/non-uniform is corrupt.
         if (is_array($map) && !$map_uniform) return min($vals);
+        // last and a complete uniform map must AGREE (GPT b12837d P1):
+        // torn write can leave last=15 with map=[10,10,10]; mixing the
+        // two baselines (15 + (14-10)+(15-10)+(15-10)) invents 29.
+        // Metadata disagreement adopts the current minimum.
+        if ($map_uniform && (int)$last !== $map_vals[0]) return min($vals);
         $base = (int)$last;
     } elseif ($map_uniform) {
         $base = $map_vals[0]; // last lost, map intact: derive base from map
