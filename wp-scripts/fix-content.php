@@ -34,8 +34,12 @@ $lines = array( // key => [ko name, en name, ja name, en slug, ja slug, product 
 $term_ids = array(); // key => [ko=>id,en=>id,ja=>id]
 foreach ($lines as $key => $L) {
     // KO term: prefer non -ko slug term with that name
-    $ko = null;
-    foreach (get_terms(array('taxonomy' => 'product_cat', 'hide_empty' => false, 'name' => $L[0])) as $t) {
+    // Reset per line: a stale $dup from a previous line must never be
+    // merged/deleted again under this line's $ko.
+    $ko = null; $dup = null;
+    $candidates = get_terms(array('taxonomy' => 'product_cat', 'hide_empty' => false, 'name' => $L[0]));
+    if (is_wp_error($candidates)) { echo "FAIL get_terms $key: " . $candidates->get_error_message() . "\n"; $candidates = array(); }
+    foreach ($candidates as $t) {
         $slug = urldecode($t->slug);
         echo "TERM ko-candidate $key id={$t->term_id} slug=$slug count={$t->count} lang=" . (function_exists('pll_get_term_language') ? (pll_get_term_language($t->term_id) ?: '(none)') : 'no-polylang') . "\n";
         if (substr($slug, -3) !== '-ko') { $ko = $t; }

@@ -1,7 +1,15 @@
 <?php
 /* Plugin Name: LYF PCCC Email Confirm Description: PCCC confirmation email, token link and admin status. */
 if (!defined('ABSPATH')) exit;
+function lyf_pccc_clear_sess_cookie() {
+if (!headers_sent()) setcookie('lyf_pccc_sess', '', ['expires' => time() - 3600, 'path' => '/', 'secure' => function_exists('is_ssl') ? is_ssl() : false, 'httponly' => true, 'samesite' => 'Lax']);
+}
 add_action('woocommerce_checkout_process', function () {
+/* Duplicate-error guard (2027-01-01): lyf-store-custom is the single
+   classic-checkout PCCC validator (required/format/key-missing). This
+   plugin only validates standalone, when store-custom is absent;
+   otherwise buyers saw two PCCC errors for one field. */
+if (function_exists('lyf_is_valid_pccc')) return;
 /* P1-6 (2026-12-31 v2): same country judgment as lyf-store-custom --
    shipping_country only counts when ship_to_different_address is set;
    otherwise the (possibly default/stale) shipping field must not
@@ -481,16 +489,16 @@ $sp = explode('|', $sess_val);
 if ($order && count($sp) === 3 && (int) $sp[0] === $id && time() < (int) $sp[2]
     && $order->get_meta("pccc_confirmed") === "yes"
     && $order->get_meta("_pccc_confirmed") === "yes") {
-delete_option($sess_key);
+delete_option($sess_key); lyf_pccc_clear_sess_cookie();
 wp_die("Already confirmed.", "PCCC", ["response" => 200]);
 }
 if (!$order || count($sp) !== 3 || (int) $sp[0] !== $id || !$hash
     || !hash_equals($hash, $sp[1]) || time() >= (int) $sp[2]) {
-if ($sess_key) delete_option($sess_key);
+if ($sess_key) delete_option($sess_key); lyf_pccc_clear_sess_cookie();
 wp_die("Invalid or expired session. Please use the email link again.", "PCCC", ["response" => 403]);
 }
-if (!$exp || time() >= $exp) { delete_option($sess_key); $order->delete_meta_data("_pccc_confirm_token_hash"); $order->delete_meta_data("_pccc_confirm_expires"); $order->save(); wp_die("Link expired.", "PCCC", ["response" => 410]); }
-if ($order->get_meta("pccc_confirmed") === "yes") { delete_option($sess_key); wp_die("Already confirmed.", "PCCC", ["response" => 200]); }
+if (!$exp || time() >= $exp) { delete_option($sess_key); lyf_pccc_clear_sess_cookie(); $order->delete_meta_data("_pccc_confirm_token_hash"); $order->delete_meta_data("_pccc_confirm_expires"); $order->save(); wp_die("Link expired.", "PCCC", ["response" => 410]); }
+if ($order->get_meta("pccc_confirmed") === "yes") { delete_option($sess_key); lyf_pccc_clear_sess_cookie(); wp_die("Already confirmed.", "PCCC", ["response" => 200]); }
 if (!$is_post) { $form = "<form method=post><input type=hidden name=lyf_pccc_confirm value=1>";
 $form .= "<input type=hidden name=order_id value=" . esc_attr($id) . ">";
 $form .= "<p>Confirm your PCCC?</p><button type=submit>Confirm</button></form>";
@@ -559,7 +567,7 @@ wp_die("Temporary error. Please try confirming again.", "PCCC", ["response" => 5
 }
 $lyf_cond_delete($lock_key, $lock_val);
 delete_option($sess_key);
-setcookie('lyf_pccc_sess', '', ['expires' => time() - 3600, 'path' => '/', 'secure' => is_ssl(), 'httponly' => true, 'samesite' => 'Lax']);
+lyf_pccc_clear_sess_cookie();
 wp_die("Thank you. Confirmed.", "PCCC", ["response" => 200]);
 });
 function lyf_pccc_status_text($order) {
@@ -595,22 +603,68 @@ if ($v !== '' && !preg_match('/^P[0-9]{12}$/', $v)) return new WP_Error('lyf_pcc
 ]);
 });
 /* Store API PCCC handling: single entry point lives in lyf-store-custom (reads _wc_shipping/_wc_billing lyf/pccc, validates, encrypts, then deletes the plaintext _wc_* meta from order+customer in a finally block, P0-1 v2). This plugin intentionally registers NO store_api checkout hook to avoid double-processing. */
-/* Expired exchange-session cleanup: sessions live 15 minutes in options;
-   sweep hourly so abandoned confirmations leave no stale records. */
+/* Expired exchange-session cleanup (2027-01-01 rewrite): sessions live
+   15 minutes in options. The old hourly LIMIT 500 scan with no ordering
+   could starve expired rows behind 500 live ones forever, and never
+   swept crashed send-claim / confirm-lock records. Now: 5-minute sweep,
+   keyset pagination by option_name across all three prefixes, bounded
+   batches, and conditional delete matching the exact value read (a
+   claim/lock taken over since the read is never deleted). Sessions
+   expire at their stored timestamp; claims/locks are swept only after
+   1 hour (their stale-takeover threshold is 300s, so this never races
+   a live sender/confirmer). */
+add_filter('cron_schedules', function ($schedules) {
+if (!isset($schedules['lyf_five_minutes'])) {
+$schedules['lyf_five_minutes'] = array('interval' => 300, 'display' => 'Every 5 minutes (LYF)');
+}
+return $schedules;
+});
 add_action('init', function () {
-if (!wp_next_scheduled('lyf_pccc_sess_cleanup')) {
-wp_schedule_event(time() + 3600, 'hourly', 'lyf_pccc_sess_cleanup');
+// Replace the old hourly event: wp_next_scheduled() alone would keep it.
+$existing = function_exists('wp_get_scheduled_event')
+? wp_get_scheduled_event('lyf_pccc_sess_cleanup') : null;
+if ($existing && isset($existing->schedule) && $existing->schedule !== 'lyf_five_minutes') {
+wp_unschedule_event($existing->timestamp, 'lyf_pccc_sess_cleanup');
+$existing = null;
+}
+if (!$existing && !wp_next_scheduled('lyf_pccc_sess_cleanup')) {
+wp_schedule_event(time() + 300, 'lyf_five_minutes', 'lyf_pccc_sess_cleanup');
 }
 });
 add_action('lyf_pccc_sess_cleanup', function () {
 global $wpdb;
+$prefixes = array(
+'lyf_pccc_sess_' => 0,        // expiry timestamp is in the value
+'lyf_pccc_send_claim_' => 3600,
+'lyf_pccc_confirm_lock_' => 3600,
+);
+foreach ($prefixes as $prefix => $max_age) {
+$last_name = '';
+for ($batch = 0; $batch < 20; $batch++) {
 $rows = $wpdb->get_results($wpdb->prepare(
-"SELECT option_name, option_value FROM {$wpdb->options} WHERE option_name LIKE %s LIMIT 500",
-$wpdb->esc_like('lyf_pccc_sess_') . '%'));
+"SELECT option_name, option_value FROM {$wpdb->options}
+ WHERE option_name LIKE %s AND option_name > %s
+ ORDER BY option_name ASC LIMIT 500",
+$wpdb->esc_like($prefix) . '%', $last_name));
+if (!$rows) break;
 foreach ((array) $rows as $row) {
+$last_name = (string) $row->option_name;
 $parts = explode('|', (string) $row->option_value);
-if (count($parts) !== 3 || time() >= (int) $parts[2]) {
-delete_option($row->option_name);
+if ($max_age === 0) {
+$expired = (count($parts) !== 3 || time() >= (int) $parts[2]);
+} else {
+$ts = isset($parts[1]) ? (int) $parts[1] : 0;
+$expired = (!$ts || time() - $ts > $max_age);
+}
+if (!$expired) continue;
+$n = $wpdb->delete($wpdb->options, array(
+'option_name' => $row->option_name,
+'option_value' => $row->option_value));
+if ($n && function_exists('wp_cache_delete')) {
+wp_cache_delete($row->option_name, 'options');
+}
+}
+if (count($rows) < 500) break;
 }
 }
 });

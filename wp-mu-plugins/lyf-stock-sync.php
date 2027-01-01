@@ -1,7 +1,29 @@
 <?php
 /**
  * Plugin Name: LYF Trilingual Stock Sync
- * Description: Keeps KO/EN/JA versions of each product on one shared stock level to prevent overselling.
+ * Description: Keeps KO/EN/JA versions of each product on one shared stock
+ *              level to prevent overselling, including under concurrency.
+ *
+ * Concurrency model (2027-01-01):
+ *  - WooCommerce applies atomic +/- deltas to the one product an order
+ *    touched, then fires woocommerce_product_set_stock. Propagating that
+ *    product's absolute quantity with 'set' loses concurrent orders
+ *    (stale absolute writes resurrect sold stock).
+ *  - Instead, a per-group DB lock (add_option claim, stale takeover with
+ *    conditional delete) serialises propagation. Inside the lock we
+ *    reread every sibling (cache-cleared) and apply DELTAS against the
+ *    last synced shared level: new = last + sum(value_i - last) over
+ *    siblings that changed since the last sync. Two concurrent sales of
+ *    different language versions therefore subtract twice; a restore
+ *    adds back once; a manual restock propagates as its delta.
+ *  - last_synced is written only AFTER sibling writes, so a crash
+ *    mid-sync can only undersell (double-counted delta) until the
+ *    hourly force-min reconcile, never oversell.
+ *  - If the lock cannot be acquired in time, fall back to a monotonic
+ *    atomic LEAST() update (can only lower siblings) and schedule a
+ *    reconcile; never do an unlocked absolute 'set'.
+ *  - Negative shared levels are preserved (backorder debt), not clamped
+ *    to 0, so a later restore does not invent stock.
  */
 if (!defined('ABSPATH')) exit;
 
@@ -19,7 +41,10 @@ function lyf_stock_group_for($product_id) {
     foreach (lyf_stock_groups() as $g) if (in_array((int)$product_id, $g, true)) return $g;
     return null;
 }
-function lyf_stock_raw($product_id) {
+function lyf_stock_raw($product_id, $fresh = false) {
+    if ($fresh && function_exists('wp_cache_delete')) {
+        wp_cache_delete((int)$product_id, 'post_meta');
+    }
     $v = get_post_meta((int)$product_id, '_stock', true);
     return ($v === '' || $v === null) ? null : (int)$v;
 }
@@ -30,28 +55,132 @@ function lyf_stock_shared_qty($product_id) {
     foreach ($g as $id) { $v = lyf_stock_raw($id); if ($v !== null) $vals[] = $v; }
     return $vals ? min($vals) : null;
 }
-function lyf_stock_sync_to($product_id, $qty) {
-    static $syncing = false;
-    if ($syncing) return;
-    $g = lyf_stock_group_for($product_id);
-    if (!$g || !function_exists('wc_update_product_stock')) return;
-    $qty = max(0, (int)$qty);
-    $syncing = true;
-    foreach ($g as $id) {
-        if (lyf_stock_raw($id) !== $qty) wc_update_product_stock($id, $qty, 'set');
+function lyf_stock_lock_key($group) { return 'lyf_stock_lock_' . (int)$group[0]; }
+function lyf_stock_last_key($group) { return 'lyf_stock_last_' . (int)$group[0]; }
+
+/** Acquire the per-group lock; returns owner token or null on timeout. */
+function lyf_stock_lock_acquire($group, $wait_seconds = 3) {
+    global $wpdb;
+    $key = lyf_stock_lock_key($group);
+    $owner = bin2hex(random_bytes(8)) . '|' . time();
+    $deadline = microtime(true) + max(0, (float)$wait_seconds);
+    while (true) {
+        if (add_option($key, $owner, '', 'no')) return $owner;
+        if (function_exists('wp_cache_delete')) wp_cache_delete($key, 'options');
+        $cur = (string)get_option($key, '');
+        $parts = explode('|', $cur);
+        $ts = isset($parts[1]) ? (int)$parts[1] : 0;
+        if ($cur !== '' && (!$ts || time() - $ts > 30)) {
+            // Stale takeover only via conditional delete of the exact
+            // value we read, so a live owner's lock is never stolen.
+            $n = $wpdb->delete($wpdb->options,
+                array('option_name' => $key, 'option_value' => $cur));
+            if ($n === 1 && function_exists('wp_cache_delete')) wp_cache_delete($key, 'options');
+            if ($n === 1) continue;
+        }
+        if (microtime(true) >= $deadline) return null;
+        usleep(50000);
+    }
+}
+function lyf_stock_lock_release($group, $owner) {
+    global $wpdb;
+    if (!$owner) return;
+    $n = $wpdb->delete($wpdb->options,
+        array('option_name' => lyf_stock_lock_key($group), 'option_value' => $owner));
+    if ($n && function_exists('wp_cache_delete')) {
+        wp_cache_delete(lyf_stock_lock_key($group), 'options');
+    }
+}
+/** Monotonic fallback: only ever lower siblings to $qty, atomically. */
+function lyf_stock_atomic_least($group, $qty) {
+    global $wpdb;
+    foreach ($group as $id) {
+        // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- prepared below.
+        $wpdb->query($wpdb->prepare(
+            "UPDATE {$wpdb->postmeta} SET meta_value = LEAST(CAST(meta_value AS SIGNED), %d)
+             WHERE post_id = %d AND meta_key = '_stock'",
+            (int)$qty, (int)$id));
+        if (function_exists('wp_cache_delete')) wp_cache_delete((int)$id, 'post_meta');
+        if (function_exists('wc_delete_product_transients')) wc_delete_product_transients($id);
+    }
+    // Always queue a near-term single run: wp_next_scheduled() would
+    // always find the hourly recurring event and never queue this.
+    // WordPress dedupes identical single events inside 10 minutes.
+    wp_schedule_single_event(time() + 60, 'lyf_stock_reconcile');
+}
+function lyf_stock_write_all($group, $qty) {
+    foreach ($group as $id) {
+        if (lyf_stock_raw($id, true) !== $qty) wc_update_product_stock($id, $qty, 'set');
         update_post_meta($id, '_manage_stock', 'yes');
         update_post_meta($id, '_backorders', 'no');
         update_post_meta($id, '_stock_status', $qty > 0 ? 'instock' : 'outofstock');
         if (function_exists('wc_delete_product_transients')) wc_delete_product_transients($id);
     }
-    $syncing = false;
+}
+/**
+ * Sync a group. $qty is the triggering product's new quantity (hint only;
+ * the authoritative computation rereads siblings under the lock).
+ * $force_min is used by reconcile to reset to the minimum and re-baseline.
+ */
+function lyf_stock_sync_to($product_id, $qty, $force_min = false) {
+    static $syncing = false;
+    if ($syncing) return;
+    $g = lyf_stock_group_for($product_id);
+    if (!$g || !function_exists('wc_update_product_stock')) return;
+    $owner = lyf_stock_lock_acquire($g);
+    if ($owner === null) {
+        // Never unlocked-absolute-set. Lower-only fallback + reconcile.
+        $vals = array();
+        foreach ($g as $id) { $v = lyf_stock_raw($id, true); if ($v !== null) $vals[] = $v; }
+        if ($vals) lyf_stock_atomic_least($g, min($vals));
+        error_log('LYF stock sync: lock timeout for group ' . (int)$g[0]
+            . ', applied monotonic LEAST fallback and scheduled reconcile.');
+        return;
+    }
+    $syncing = true;
+    try {
+        $vals = array();
+        foreach ($g as $id) { $v = lyf_stock_raw($id, true); if ($v !== null) $vals[$id] = $v; }
+        if (!$vals) return;
+        if ($force_min) {
+            $new = min($vals);
+        } else {
+            $last = get_option(lyf_stock_last_key($g), null);
+            if ($last === null || $last === '' || !is_numeric($last)) {
+                // First sync / no baseline: baseline at the minimum, then
+                // the triggering product's deviation is its delta (covers
+                // first manual restock 10 -> 100 with siblings still 10).
+                $last = min($vals);
+            }
+            $last = (int)$last;
+            if (count(array_unique($vals)) === 1) {
+                // Every sibling already agrees: that value is the truth
+                // regardless of a stale baseline.
+                $new = (int)reset($vals);
+            } elseif (min($vals) > $last || max($vals) < $last) {
+                // Every sibling moved the same way past the baseline
+                // (e.g. direct DB/import edit of all versions, then a
+                // sale): delta-summing would multiply-count the shared
+                // move. Re-baseline conservatively at the minimum.
+                $new = min($vals);
+            } else {
+                $new = $last;
+                foreach ($vals as $v) $new += ($v - $last);
+            }
+        }
+        lyf_stock_write_all($g, (int)$new);
+        // Baseline last, after writes: crash before this only undersells.
+        update_option(lyf_stock_last_key($g), (int)$new, false);
+    } finally {
+        $syncing = false;
+        lyf_stock_lock_release($g, $owner);
+    }
 }
 // Order reduction/restoration and manual edits all funnel through set_stock.
 add_action('woocommerce_product_set_stock', function($product) {
     if (!$product || !method_exists($product, 'get_id')) return;
     $id = $product->get_id();
     if (!lyf_stock_group_for($id)) return;
-    // Use raw meta (Woo has just written it), not the filtered quantity.
     $qty = lyf_stock_raw($id);
     if ($qty !== null) lyf_stock_sync_to($id, $qty);
 }, 20);
@@ -67,28 +196,91 @@ add_filter('woocommerce_product_is_in_stock', function($in_stock, $product) {
     return $shared === null ? $in_stock : ($shared > 0);
 }, 20, 2);
 // Add-to-cart guard counting what is already in the cart for the same line.
-add_filter('woocommerce_add_to_cart_validation', function($passed, $product_id, $quantity) {
-    $g = lyf_stock_group_for($product_id);
+add_filter('woocommerce_add_to_cart_validation', function($passed, $product_id, $quantity, $variation_id = 0) {
+    if (!$passed) return $passed;
+    $eff = ($variation_id && lyf_stock_group_for($variation_id)) ? $variation_id : $product_id;
+    $g = lyf_stock_group_for($eff);
     if (!$g) return $passed;
-    $shared = lyf_stock_shared_qty($product_id);
+    $shared = lyf_stock_shared_qty($eff);
     if ($shared === null) return $passed;
     $in_cart = 0;
     if (function_exists('WC') && WC() && WC()->cart) {
         foreach (WC()->cart->get_cart() as $item) {
-            if (in_array((int)$item['product_id'], $g, true)) $in_cart += (int)$item['quantity'];
+            $item_eff = (!empty($item['variation_id']) && lyf_stock_group_for($item['variation_id']))
+                ? $item['variation_id'] : $item['product_id'];
+            if (in_array((int)$item_eff, $g, true)) $in_cart += (int)$item['quantity'];
         }
     }
     if ($in_cart + (int)$quantity > $shared) {
-        if (function_exists('wc_add_notice')) wc_add_notice(__('Sorry, there is not enough stock available.', 'woocommerce'), 'error');
+        $msg = __('Sorry, there is not enough stock available.', 'woocommerce');
+        if (function_exists('wc_add_notice')
+            && (!function_exists('wc_has_notice') || !wc_has_notice($msg, 'error'))) {
+            wc_add_notice($msg, 'error');
+        }
         return false;
     }
     return $passed;
-}, 20, 3);
-// Hourly reconciliation to the minimum level (self-healing if anything desyncs).
+}, 20, 4);
+/**
+ * Checkout guard: sum per shared line. WooCommerce core checks each cart
+ * line against stock individually, so KO x8 + JA x8 against shared 10
+ * would pass line-by-line; the sum must not exceed the shared level.
+ * (Mixed-currency guard normally prevents KO+JA in one cart; this is the
+ * second line of defence for restored/legacy carts.)
+ */
+function lyf_stock_cart_overages() {
+    $over = array();
+    if (!function_exists('WC') || !WC() || !WC()->cart) return $over;
+    $sums = array();
+    foreach (WC()->cart->get_cart() as $item) {
+        $eff = (!empty($item['variation_id']) && lyf_stock_group_for($item['variation_id']))
+            ? $item['variation_id'] : $item['product_id'];
+        $g = lyf_stock_group_for($eff);
+        if (!$g) continue;
+        $sums[$g[0]] = (isset($sums[$g[0]]) ? $sums[$g[0]] : 0) + (int)$item['quantity'];
+    }
+    foreach ($sums as $first_id => $sum) {
+        $shared = lyf_stock_shared_qty($first_id);
+        if ($shared !== null && $sum > $shared) $over[$first_id] = array($sum, $shared);
+    }
+    return $over;
+}
+add_action('woocommerce_check_cart_items', function() {
+    if (lyf_stock_cart_overages()) {
+        $msg = __('Sorry, there is not enough stock available.', 'woocommerce');
+        if (function_exists('wc_add_notice')
+            && (!function_exists('wc_has_notice') || !wc_has_notice($msg, 'error'))) {
+            wc_add_notice($msg, 'error');
+        }
+    }
+}, 20);
+add_action('woocommerce_store_api_checkout_update_order_from_request', function($order, $request) {
+    if (lyf_stock_cart_overages()) {
+        $msg = __('Sorry, there is not enough stock available.', 'woocommerce');
+        if (class_exists('Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
+            throw new Automattic\WooCommerce\StoreApi\Exceptions\RouteException(
+                'lyf_insufficient_stock', $msg, 400);
+        }
+        throw new Exception($msg);
+    }
+}, 20, 2);
+// Hourly reconciliation to the minimum level (self-healing if anything desyncs),
+// plus stale stock-lock sweep so a crashed request leaves no lock behind.
 add_action('lyf_stock_reconcile', function() {
+    global $wpdb;
     foreach (lyf_stock_groups() as $g) {
         $qty = lyf_stock_shared_qty($g[0]);
-        if ($qty !== null) lyf_stock_sync_to($g[0], $qty);
+        if ($qty !== null) lyf_stock_sync_to($g[0], $qty, true);
+        $key = lyf_stock_lock_key($g);
+        if (function_exists('wp_cache_delete')) wp_cache_delete($key, 'options');
+        $cur = (string)get_option($key, '');
+        $parts = explode('|', $cur);
+        $ts = isset($parts[1]) ? (int)$parts[1] : 0;
+        if ($cur !== '' && (!$ts || time() - $ts > 3600)) {
+            $wpdb->delete($wpdb->options,
+                array('option_name' => $key, 'option_value' => $cur));
+            if (function_exists('wp_cache_delete')) wp_cache_delete($key, 'options');
+        }
     }
 });
 add_action('init', function() {

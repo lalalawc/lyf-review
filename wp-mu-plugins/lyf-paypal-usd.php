@@ -1,23 +1,27 @@
 <?php
 /* PayPal does not support KRW: convert PPCP order to USD at fixed rate. Frontend stays KRW. */
 if (!defined('ABSPATH')) exit;
-function lyf_pp_rate(){ return (float) apply_filters('lyf_paypal_krw_usd_rate', 1450.0); } // KRW per 1 USD, update as needed
-function lyf_pp_convert($data){
-    if (!is_array($data)) return $data;
-    $rate = lyf_pp_rate();
-    foreach ($data as $k=>$v){
-        if (is_array($v)) { $data[$k]=lyf_pp_convert($v); continue; }
-        if ($k==='currency_code' && $v==='KRW') $data[$k]='USD';
+function lyf_pp_rate(){
+    $rate = (float) apply_filters('lyf_paypal_krw_usd_rate', 1450.0);
+    // A misconfigured filter must never divide by zero / invert amounts.
+    return $rate > 0 ? $rate : 1450.0;
+} // KRW per 1 USD, update as needed
+function lyf_pp_convert_amount($krw){
+    $krw = (float) $krw;
+    if ($krw == 0.0) return '0.00'; // zero stays zero: free shipping,
+    // zero discount, zero-price items and fully-discounted orders must
+    // not become USD 0.01 charges (2027-01-01).
+    $usd = $krw / lyf_pp_rate();
+    $rounded = round($usd, 2);
+    if ($rounded == 0.0) {
+        // Positive-but-tiny amounts keep PayPal's 0.01 minimum; negative
+        // amounts keep their sign instead of flipping to +0.01.
+        $rounded = $krw > 0 ? 0.01 : -0.01;
     }
-    // amount objects: currency_code + value
-    if (isset($data['currency_code'],$data['value']) && $data['currency_code']==='USD' && is_numeric($data['value'])){
-        // only convert if original was KRW: marked by sibling check below via static? handled in wrapper
-    }
-    return $data;
+    return number_format($rounded, 2, '.', '');
 }
 function lyf_pp_convert_body($data){
     if (!is_array($data)) return $data;
-    $rate=lyf_pp_rate();
     // Recurse FIRST into every child (incl. amount.breakdown.item_total/shipping/tax_total),
     // then convert this node itself if it is a KRW amount. Previous version converted
     // amount and skipped its nested breakdown, leaving item_total in KRW.
@@ -26,15 +30,22 @@ function lyf_pp_convert_body($data){
     }
     if (isset($data['currency_code'],$data['value']) && $data['currency_code']==='KRW' && is_numeric($data['value'])){
         $data['currency_code']='USD';
-        $data['value']=number_format(max(0.01, ((float)$data['value'])/$rate),2,'.','');
+        $data['value']=lyf_pp_convert_amount($data['value']);
     } elseif (isset($data['currency_code']) && $data['currency_code']==='KRW'){
         $data['currency_code']='USD';
     }
-    // Align breakdown to converted total (rounding): item_total = total - shipping - tax + discount
+    // Align breakdown to converted total (rounding):
+    // item_total = total - shipping - tax + discount.
+    // A zero total keeps a zero item_total; never invent 0.01 here.
     if (isset($data['breakdown']['item_total']['value'],$data['value']) && ($data['currency_code']??'')==='USD'){
         $b=$data['breakdown'];
         $ship=(float)($b['shipping']['value']??0); $tax=(float)($b['tax_total']['value']??0); $disc=(float)($b['discount']['value']??0);
-        $data['breakdown']['item_total']['value']=number_format(max(0.01,(float)$data['value']-$ship-$tax+$disc),2,'.','');
+        $item = round((float)$data['value']-$ship-$tax+$disc, 2);
+        if ($item == 0.0 && (float)$data['value'] > 0 && (float)$b['item_total']['value'] > 0) {
+            $item = 0.01;
+        }
+        if ($item < 0) $item = 0.0;
+        $data['breakdown']['item_total']['value']=number_format($item,2,'.','');
         $data['breakdown']['item_total']['currency_code']='USD';
     }
     return $data;

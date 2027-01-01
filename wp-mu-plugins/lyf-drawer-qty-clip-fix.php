@@ -36,7 +36,9 @@ add_action('wp_footer', function () {
     (scope||document).querySelectorAll('.lyf-cd .lyf-cd-qty').forEach(function(wrap){
       var input=wrap.querySelector('input[type="number"]');
       if(!input) return;
-      var span=wrap.querySelector('.lyf-cd-qty-value');
+      var spans=wrap.querySelectorAll('.lyf-cd-qty-value');
+      for(var i=1;i<spans.length;i++) spans[i].remove();
+      var span=spans[0]||null;
       if(!span){
         span=document.createElement('span');
         span.className='lyf-cd-qty-value';

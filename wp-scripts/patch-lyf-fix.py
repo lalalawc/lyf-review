@@ -5,11 +5,15 @@ Anchored + idempotent; not fatal if anchors differ (mu-plugin backstop
 and meta cleanup still apply), but prints what happened."""
 import sys
 
-f = '/var/www/wp-test/wp-content/mu-plugins/lyf-fix.php'
+import os
+_base = '/var/www/wp-test/wp-content/mu-plugins'
+f = os.path.join(_base, 'lyf-fix-20261227.php')
+if not os.path.exists(f):
+    f = os.path.join(_base, 'lyf-fix.php')
 try:
     s = open(f, encoding='utf-8').read()
 except FileNotFoundError:
-    print('WARN lyf-fix.php not found, skip patch')
+    print('WARN lyf-fix(-20261227).php not found, skip patch')
     sys.exit(0)
 
 orig = s

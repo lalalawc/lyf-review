@@ -323,6 +323,119 @@ function lyf_order_plaintext_pccc_values($order) {
     }
     return array_keys($values);
 }
+/** Cache-cleared fresh order reread (HPOS + CPT groups), or null. */
+function lyf_pccc_fresh_order($oid) {
+    foreach (array('post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order') as $g) {
+        if (function_exists('wp_cache_delete')) wp_cache_delete((int)$oid, $g);
+    }
+    if (function_exists('wc_delete_shop_order_transients')) {
+        wc_delete_shop_order_transients((int)$oid);
+    }
+    $order = function_exists('wc_get_order') ? wc_get_order((int)$oid) : null;
+    return ($order instanceof WC_Order) ? $order : null;
+}
+/** All stored values for a meta key (duplicate rows included). */
+function lyf_order_meta_all_values($order, $key) {
+    $rows = $order->get_meta($key, false);
+    $values = array();
+    foreach ((array) $rows as $row) {
+        $values[] = is_object($row) && isset($row->value) ? (string) $row->value : (string) $row;
+    }
+    return $values;
+}
+/**
+ * Verify, from a fresh DB reread, that ciphertext is actually persisted:
+ * every _billing_pccc_enc row decrypts to $plain and every mask row
+ * matches. In-memory encrypt/decrypt round-trip alone is NOT proof of
+ * persistence (2027-01-01: save_meta_data() result was ignored and
+ * plaintext was deleted in the same save, so a failed enc insert could
+ * still count as migrated / lose the only copy).
+ */
+function lyf_verify_pccc_ciphertext_persisted($oid, $plain) {
+    $fresh = lyf_pccc_fresh_order($oid);
+    if (!$fresh) return false;
+    $encs = lyf_order_meta_all_values($fresh, '_billing_pccc_enc');
+    if (!$encs) return false;
+    foreach ($encs as $enc) {
+        if ($enc === '' || lyf_pccc_decrypt($enc) !== $plain) return false;
+    }
+    foreach (lyf_order_meta_all_values($fresh, '_billing_pccc_mask') as $mask) {
+        if ($mask !== lyf_pccc_mask($plain)) return false;
+    }
+    return true;
+}
+/** Verify from a fresh reread that no plaintext PCCC/OTP row remains. */
+function lyf_verify_no_plaintext_persisted($oid) {
+    $fresh = lyf_pccc_fresh_order($oid);
+    if (!$fresh) return false;
+    foreach (array_merge(lyf_pccc_plaintext_order_meta_keys(),
+                         array('_billing_customs_auth')) as $k) {
+        foreach (lyf_order_meta_all_values($fresh, $k) as $v) {
+            if (trim($v) !== '') return false;
+        }
+        // Even an empty-string row counts as residual for EXISTS scans;
+        // require the row itself to be gone.
+        if (lyf_order_meta_all_values($fresh, $k)) return false;
+    }
+    return true;
+}
+/**
+ * Migrate one order, two-phase:
+ *  1) write enc+mask, save, fresh-reread verify ciphertext persisted.
+ *     Plaintext is untouched until this passes.
+ *  2) purge plaintext PCCC + plaintext OTP, save, fresh-reread verify
+ *     plaintext rows are gone AND ciphertext still decrypts.
+ * Returns array(ok, pccc_migrated, otp_purged). On any failure ok=false
+ * and nothing is counted; a phase-2 failure leaves enc + plaintext both
+ * present, which a retry safely re-verifies and finishes.
+ * Conflicting plaintext copies, or an existing ciphertext decrypting to
+ * a different value, fail without overwriting anything.
+ */
+function lyf_migrate_one_order($oid) {
+    $out = array('ok' => false, 'pccc_migrated' => 0, 'otp_purged' => 0);
+    $order = lyf_pccc_fresh_order($oid);
+    if (!$order) return $out;
+    $plain_values = lyf_order_plaintext_pccc_values($order);
+    if (count($plain_values) > 1) return $out;
+    $plain = $plain_values ? $plain_values[0] : '';
+    $had_otp = false;
+    foreach (lyf_order_meta_all_values($order, '_billing_customs_auth') as $v) {
+        if (trim($v) !== '') $had_otp = true;
+    }
+    if ($plain !== '') {
+        foreach (lyf_order_meta_all_values($order, '_billing_pccc_enc') as $enc) {
+            if ($enc !== '' && lyf_pccc_decrypt($enc) !== $plain) return $out;
+        }
+        $enc = lyf_pccc_encrypt($plain);
+        if ($enc === null || lyf_pccc_decrypt($enc) !== $plain) return $out;
+        $order->update_meta_data('_billing_pccc_enc', $enc);
+        $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($plain));
+        $order->save_meta_data();
+        if (!lyf_verify_pccc_ciphertext_persisted($oid, $plain)) {
+            error_log('LYF PCCC migration: ciphertext persistence verification failed for order '
+                . (int)$oid . '; plaintext left untouched.');
+            return $out;
+        }
+    }
+    $order = lyf_pccc_fresh_order($oid);
+    if (!$order) return $out;
+    lyf_purge_plaintext_pccc_meta($order);
+    $order->delete_meta_data('_billing_customs_auth');
+    $order->save_meta_data();
+    if (!lyf_verify_no_plaintext_persisted($oid)) {
+        error_log('LYF PCCC migration: plaintext purge verification failed for order '
+            . (int)$oid . '; ciphertext is persisted, retry will finish the purge.');
+        return $out;
+    }
+    if ($plain !== '' && !lyf_verify_pccc_ciphertext_persisted($oid, $plain)) {
+        error_log('LYF PCCC migration: ciphertext missing after purge for order ' . (int)$oid);
+        return $out;
+    }
+    $out['ok'] = true;
+    $out['pccc_migrated'] = $plain !== '' ? 1 : 0;
+    $out['otp_purged'] = $had_otp ? 1 : 0;
+    return $out;
+}
 function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
     // Bounded stable scan: processed orders lose plaintext meta and leave
     // the result set, so always take the first $limit ascending IDs.
@@ -362,39 +475,15 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
             $result['failed']++; $result['failed_ids'][] = $oid;
             break;
         }
-        $order = wc_get_order($oid);
-        if (!($order instanceof WC_Order)) {
-            $result['failed']++; $result['failed_ids'][] = $oid; break;
-        }
         $result['scanned']++;
-        $plain_values = lyf_order_plaintext_pccc_values($order);
-        if (count($plain_values) > 1) {
-            // Conflicting plaintext copies: never guess, never delete.
+        $one = lyf_migrate_one_order($oid);
+        if (!$one['ok']) {
             $result['failed']++; $result['failed_ids'][] = $oid;
             break;
         }
-        $plain_pccc = $plain_values ? $plain_values[0] : '';
-        if ($plain_pccc !== '') {
-            $enc = lyf_pccc_encrypt($plain_pccc);
-            if ($enc !== null && lyf_pccc_decrypt($enc) === $plain_pccc) {
-                $order->update_meta_data('_billing_pccc_enc', $enc);
-                $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($plain_pccc));
-                lyf_purge_plaintext_pccc_meta($order);
-                $result['migrated']++;
-            } else {
-                $result['failed']++; $result['failed_ids'][] = $oid;
-                break;
-            }
-        } else {
-            // Only empty plaintext keys / OTP: still purge customer copies.
-            lyf_purge_plaintext_pccc_meta($order);
-        }
-        if ((string) $order->get_meta('_billing_customs_auth') !== '') {
-            $order->delete_meta_data('_billing_customs_auth');
-            $result['otp_purged']++;
-        }
-        $order->save_meta_data();
-        $result['next_cursor'] = $oid; // advance only after full success
+        $result['migrated'] += $one['pccc_migrated'];
+        $result['otp_purged'] += $one['otp_purged'];
+        $result['next_cursor'] = $oid; // advance only after verified success
     }
     $result['residual_plaintext'] = lyf_plaintext_residual_exists();
     // done ONLY when: no failure this run, no recorded failures, and the
@@ -424,8 +513,9 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
     return $result;
 }
 /* Retry only previously failed orders by ID (after fixing key/cause).
-   Unreadable orders stay in still_failed and are NEVER cleared; an ID is
-   cleared only after verifying no plaintext PCCC/OTP remains on it. */
+   An ID is cleared only after the same two-phase verified migration:
+   ciphertext persisted+decryptable (when plaintext existed) and no
+   plaintext rows remain on a fresh reread. */
 function lyf_migrate_retry_failed() {
     $prev = get_option('lyf_pccc_migration_progress', array());
     $failed = isset($prev['failed_ids']) ? array_map('intval', (array) $prev['failed_ids']) : array();
@@ -442,35 +532,15 @@ function lyf_migrate_retry_failed() {
     if (lyf_pccc_key() === null) { $out['still_failed'] = $failed; return $out; }
     lyf_purge_all_customer_plaintext_pccc_meta();
     foreach ($failed as $oid) {
-        $order = wc_get_order($oid);
-        if (!($order instanceof WC_Order)) { $out['still_failed'][] = $oid; continue; }
         $out['retried']++;
-        $plain_values = lyf_order_plaintext_pccc_values($order);
-        $plain = count($plain_values) === 1 ? $plain_values[0] : '';
-        $ok = count($plain_values) <= 1;
-        if ($ok && $plain !== '') {
-            $enc = lyf_pccc_encrypt($plain);
-            if ($enc !== null && lyf_pccc_decrypt($enc) === $plain) {
-                $order->update_meta_data('_billing_pccc_enc', $enc);
-                $order->update_meta_data('_billing_pccc_mask', lyf_pccc_mask($plain));
-                lyf_purge_plaintext_pccc_meta($order);
-                $out['pccc_migrated']++;
-            } else { $ok = false; }
-        } elseif ($ok) {
-            lyf_purge_plaintext_pccc_meta($order);
-        }
-        if ($ok && (string) $order->get_meta('_billing_customs_auth') !== '') {
-            $order->delete_meta_data('_billing_customs_auth');
-            $out['otp_purged']++;
-        }
-        $order->save_meta_data();
-        // Clear only after re-reading: no plaintext of either kind remains.
-        $check = wc_get_order($oid);
-        if ($ok && $check instanceof WC_Order
-            && empty(lyf_order_plaintext_pccc_values($check))
-            && (string) $check->get_meta('_billing_customs_auth') === '') {
+        $one = lyf_migrate_one_order($oid);
+        if ($one['ok']) {
             $out['recovered']++;
-        } else { $out['still_failed'][] = $oid; }
+            $out['pccc_migrated'] += $one['pccc_migrated'];
+            $out['otp_purged'] += $one['otp_purged'];
+        } else {
+            $out['still_failed'][] = $oid;
+        }
     }
     $out['residual_plaintext'] = lyf_plaintext_residual_exists();
     $out['done'] = (empty($out['still_failed']) && $out['residual_plaintext'] === false);

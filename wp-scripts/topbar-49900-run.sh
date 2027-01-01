@@ -1,4 +1,7 @@
 #!/bin/bash
+# Migration script: every 30,000 below is the OLD free-shipping threshold
+# being replaced by 49,900 (already deployed); the residual check at the
+# end FAILs if 30,000 remains. Never use this to write 30,000 back.
 set -euo pipefail
 SITE=/var/www/wp-test
 export WP_CLI_ALLOW_ROOT=1

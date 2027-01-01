@@ -4,12 +4,19 @@ set -euo pipefail
 WP=/var/www/wp-test
 DIR="$(cd "$(dirname "$0")" && pwd)"
 export WP_CLI_ALLOW_ROOT=1
+# Repo layout: mu-plugin source lives in ../wp-mu-plugins; deployment
+# package layout: sibling file. Resolve either, fail before any backup/write.
+VISUAL_FIX="$DIR/lyf-visual-audit-fix.php"
+[ -f "$VISUAL_FIX" ] || VISUAL_FIX="$DIR/../wp-mu-plugins/lyf-visual-audit-fix.php"
+for f in "$VISUAL_FIX" "$DIR/dedupe-product-blocks.php" "$DIR/verify.sh"; do
+  [ -f "$f" ] || { echo "MISSING package file: $f"; exit 1; }
+done
 [ "$(wp --path=$WP option get siteurl)" = "https://store.littleyellowflower.com" ] || { echo "siteurl mismatch"; exit 1; }
 BK=/root/backups-visual-audit-$(date +%Y%m%d-%H%M%S); mkdir -p "$BK"
 wp --path=$WP db export "$BK/db-before.sql" >/dev/null
 cp -a "$WP/wp-content/mu-plugins" "$BK/mu-plugins-before"
 echo "BACKUP $BK"
-php -l "$DIR/lyf-visual-audit-fix.php"
+php -l "$VISUAL_FIX"
 php -l "$DIR/dedupe-product-blocks.php"
 
 # 1) Dedupe product blocks: dry-run first, show counts, then apply
@@ -37,7 +44,7 @@ else:
 PY
 
 # 3) Install visual fix mu-plugin
-cp "$DIR/lyf-visual-audit-fix.php" "$WP/wp-content/mu-plugins/lyf-visual-audit-fix.php"
+cp "$VISUAL_FIX" "$WP/wp-content/mu-plugins/lyf-visual-audit-fix.php"
 chown www-data:www-data "$WP/wp-content/mu-plugins/lyf-visual-audit-fix.php"
 chmod 644 "$WP/wp-content/mu-plugins/lyf-visual-audit-fix.php"
 for f in "$WP"/wp-content/mu-plugins/*.php; do php -l "$f" >/dev/null || { php -l "$f"; exit 1; }; done

@@ -514,6 +514,10 @@ add_action('woocommerce_admin_order_data_after_billing_address', function ($orde
     if (!($order instanceof WC_Order) || !current_user_can('manage_woocommerce')) {
         return;
     }
+    // lyf-pccc-crypto already renders mask + OTP expiry; do not duplicate.
+    if (function_exists('lyf_store_pccc_encrypted')) {
+        return;
+    }
     $mask = (string) $order->get_meta('_billing_pccc_mask');
     if ($mask === '' && (string) $order->get_meta('_billing_pccc_enc') !== '') {
         $mask = 'P************';
@@ -886,6 +890,29 @@ add_filter('woocommerce_package_rates', function ($rates, $package) {
     $skip_methods = (array) apply_filters('lyf_shipping_skip_methods', array('local_pickup'));
     $override_methods = (array) apply_filters('lyf_shipping_override_methods', array('flat_rate', 'free_shipping'));
 
+    // Free shipping is ONLY the free_shipping method (2027-01-01): never
+    // zero-out a flat_rate and call it free. When the threshold is met:
+    // keep/synthesise one free_shipping rate and drop flat_rate duplicates;
+    // when it is not met: drop free_shipping and price flat_rate normally.
+    $has_free_shipping = false;
+    $has_flat_rate = false;
+    foreach ($rates as $rate) {
+        if (!($rate instanceof WC_Shipping_Rate)) continue;
+        $mid = method_exists($rate, 'get_method_id') ? (string) $rate->get_method_id() : '';
+        if ($mid === 'free_shipping') $has_free_shipping = true;
+        if ($mid === 'flat_rate') $has_flat_rate = true;
+    }
+    if ($is_free && !$has_free_shipping && $has_flat_rate
+        && class_exists('WC_Shipping_Rate')) {
+        // Zone serves this destination (flat_rate exists) but has no
+        // free_shipping method configured: synthesise the free rate so
+        // the threshold promise still holds, as free_shipping only.
+        $rates['free_shipping:lyf'] = new WC_Shipping_Rate(
+            'free_shipping:lyf', lyf_t('free_shipping_label'), 0,
+            array(), 'free_shipping');
+        $has_free_shipping = true;
+    }
+
     foreach ($rates as $key => $rate) {
         if (!($rate instanceof WC_Shipping_Rate)) {
             continue;
@@ -894,22 +921,26 @@ add_filter('woocommerce_package_rates', function ($rates, $package) {
         if (in_array($method_id, $skip_methods, true) || !in_array($method_id, $override_methods, true)) {
             continue;
         }
-        // GPT三审A: 未达免邮门槛时按key删除free_shipping费率($key已定义,勿删错项)
         if (!$is_free && $method_id === 'free_shipping') {
+            unset($rates[$key]);
+            continue;
+        }
+        if ($is_free && $method_id === 'flat_rate' && $has_free_shipping) {
+            // Duplicate paid-method-at-zero next to real free_shipping.
             unset($rates[$key]);
             continue;
         }
 
         $old_taxes = method_exists($rate, 'get_taxes') ? (array) $rate->get_taxes() : array();
         if (method_exists($rate, 'set_cost')) {
-            $rate->set_cost($target_cost);
+            $rate->set_cost($method_id === 'free_shipping' ? 0.0 : $target_cost);
         }
 
         if ($is_free) {
             if (method_exists($rate, 'set_taxes')) {
                 $rate->set_taxes(array());
             }
-            if ($method_id === 'flat_rate' && method_exists($rate, 'set_label')) {
+            if ($method_id === 'free_shipping' && method_exists($rate, 'set_label')) {
                 $rate->set_label(lyf_t('free_shipping_label'));
             }
         } elseif (!empty($old_taxes) && class_exists('WC_Tax') && wc_tax_enabled()) {

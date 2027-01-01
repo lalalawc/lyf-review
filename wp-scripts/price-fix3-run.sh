@@ -2,12 +2,18 @@
 set -e
 WP=/var/www/wp-test
 DIR="$(cd "$(dirname "$0")" && pwd)"
+# Migration script: 30,000 below is the OLD threshold being replaced by
+# 49,900 (already deployed); re-running must never write 30,000 back.
+# Repo layout: mu-plugin source in ../wp-mu-plugins; package layout: sibling.
+PAYPAL_USD="$DIR/lyf-paypal-usd.php"
+[ -f "$PAYPAL_USD" ] || PAYPAL_USD="$DIR/../wp-mu-plugins/lyf-paypal-usd.php"
+[ -f "$PAYPAL_USD" ] || { echo "MISSING package file: lyf-paypal-usd.php"; exit 1; }
 [ "$(wp --path=$WP option get siteurl)" = "https://store.littleyellowflower.com" ] || { echo "siteurl mismatch"; exit 1; }
 BK=/root/backups-price-fix3-$(date +%Y%m%d-%H%M%S); mkdir -p $BK
 wp --path=$WP db export $BK/db-before.sql
 cp -a $WP/wp-content/mu-plugins $BK/mu-plugins-before
 echo "BACKUP $BK"
-php -l $DIR/lyf-paypal-usd.php
+php -l "$PAYPAL_USD"
 # 1) Patch source of truth: lyf-fix fixed-price table (ko IDs 10-14) in every mu-plugin containing it
 python3 - <<'PY'
 import glob,re,sys
@@ -38,7 +44,7 @@ wp --path=$WP eval '
 $map=[10=>"29900",11=>"31900",12=>"32900",13=>"34900",14=>"59900"];
 foreach($map as $id=>$p){ update_post_meta($id,"_regular_price",$p); update_post_meta($id,"_price",$p); delete_post_meta($id,"_sale_price"); delete_transient("wc_product_".$id); wc_delete_product_transients($id); echo "META $id -> $p ".get_the_title($id)."\n"; }
 '
-cp $DIR/lyf-paypal-usd.php $WP/wp-content/mu-plugins/lyf-paypal-usd.php
+cp "$PAYPAL_USD" $WP/wp-content/mu-plugins/lyf-paypal-usd.php
 chown www-data:www-data $WP/wp-content/mu-plugins/*.php; chmod 644 $WP/wp-content/mu-plugins/*.php
 wp --path=$WP cache flush || true
 wp --path=$WP transient delete --all || true

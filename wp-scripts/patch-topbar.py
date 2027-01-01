@@ -1,5 +1,8 @@
 import pathlib,sys
-p=pathlib.Path('/var/www/wp-test/wp-content/mu-plugins/lyf-fix.php'); s=p.read_text()
+base=pathlib.Path('/var/www/wp-test/wp-content/mu-plugins')
+p=base/'lyf-fix-20261227.php'
+if not p.exists(): p=base/'lyf-fix.php'
+s=p.read_text()
 reps=[
  ("sprintf('주문 후 1–2영업일 이내 출고 · 배송 5–12영업일 · %s원 이상 무료배송 · 만 14세 이상 성인용', lyf_fix_format_amount($thresholds['KRW']))",
   "sprintf('주문 후 1–2영업일 이내 출고 · 배송 5–12영업일 · %s원 이상 무료배송 · 만 14세 이상 성인용 · 미화 150달러 이하 목록통관 시 별도 관세 없음(품목별 상이) · 초과 시 관세·부가세 수령인 부담 가능 · PCCC 필수 안내', lyf_fix_format_amount($thresholds['KRW']))"),

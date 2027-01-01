@@ -570,7 +570,9 @@ if (!function_exists('lyf_fixed_price_config')) {
     function lyf_fixed_price_current_lang() {
         if (did_action('wp_loaded') && function_exists('WC') && WC() && WC()->cart && !WC()->cart->is_empty()) {
             foreach (WC()->cart->get_cart() as $item) {
-                $found = lyf_fixed_price_for_product($item['product_id']);
+                $eff = !empty($item['variation_id']) ? $item['variation_id'] : $item['product_id'];
+                $found = lyf_fixed_price_for_product($eff);
+                if (!$found && $eff !== $item['product_id']) $found = lyf_fixed_price_for_product($item['product_id']);
                 if ($found) return $found[0];
             }
         }
@@ -620,25 +622,64 @@ add_filter('woocommerce_get_price_html', function($html,$product){
     if (!$found) return $html;
     return wc_price($found[2], array('currency'=>$found[1]['currency'],'decimals'=>$found[1]['decimals']));
 }, 99, 2);
-add_filter('woocommerce_add_to_cart_validation', function($passed,$product_id){
-    $new = lyf_fixed_price_for_product($product_id);
-    if (!$new || !function_exists('WC') || !WC()->cart) return $passed;
+/* Mixed-currency guard: effective ID (variation first), unknown products
+   form their own bucket so known+unknown can never share a cart/order.
+   Unknown alone is left to store-base-currency handling; adding it to a
+   fixed-price cart (or vice versa) is blocked at add, cart-check,
+   classic checkout, Store API checkout and order creation. */
+function lyf_fixed_price_bucket_for_id($product_id) {
+    $found = lyf_fixed_price_for_product($product_id);
+    return $found ? $found[1]['currency'] : '__unknown__';
+}
+function lyf_fixed_price_effective_id($product_id, $variation_id = 0) {
+    $variation_id = (int) $variation_id;
+    if ($variation_id > 0 && lyf_fixed_price_for_product($variation_id)) return $variation_id;
+    return (int) $product_id;
+}
+function lyf_mixed_currency_message() {
+    $lang = function_exists('lyf_fix_current_lang') ? lyf_fix_current_lang() : 'ko';
+    if ($lang === 'ja') return '言語・通貨が混在したカートはご注文いただけません。カートを空にして、1つの言語・通貨の商品のみを追加してください。';
+    if ($lang === 'en') return 'Mixed-currency carts cannot be checked out. Please clear your cart and add products in a single language/currency.';
+    return '다른 언어/통화가 섞인 장바구니는 결제할 수 없습니다. 장바구니를 비우고 한 가지 언어/통화의 상품만 담아 주세요.';
+}
+function lyf_mixed_currency_notice_once() {
+    $msg = lyf_mixed_currency_message();
+    if (!function_exists('wc_has_notice') || !wc_has_notice($msg, 'error')) {
+        wc_add_notice($msg, 'error');
+    }
+}
+add_filter('woocommerce_add_to_cart_validation', function($passed,$product_id,$quantity,$variation_id = 0){
+    if (!$passed || !function_exists('WC') || !WC()->cart) return $passed;
+    $new_bucket = lyf_fixed_price_bucket_for_id(lyf_fixed_price_effective_id($product_id, $variation_id));
     foreach (WC()->cart->get_cart() as $item) {
-        $old = lyf_fixed_price_for_product($item['product_id']);
-        if ($old && $old[0] !== $new[0]) {
-            wc_add_notice((lyf_fix_current_lang()==='ja' ? '別の言語・通貨の商品を追加する前に、現在のカートのご注文を完了するか、カートを空にしてください。' : (lyf_fix_current_lang()==='en' ? 'Please complete or clear your current cart before adding products in another language/currency.' : '다른 언어/통화의 상품을 담기 전에 현재 장바구니를 먼저 결제하거나 비워 주세요.')), 'error');
+        $old_bucket = lyf_fixed_price_bucket_for_id(
+            lyf_fixed_price_effective_id($item['product_id'], isset($item['variation_id']) ? $item['variation_id'] : 0));
+        if ($old_bucket !== $new_bucket) {
+            $lang = function_exists('lyf_fix_current_lang') ? lyf_fix_current_lang() : 'ko';
+            $msg = ($lang === 'ja'
+                ? '別の言語・通貨の商品を追加する前に、現在のカートのご注文を完了するか、カートを空にしてください。'
+                : ($lang === 'en'
+                    ? 'Please complete or clear your current cart before adding products in another language/currency.'
+                    : '다른 언어/통화의 상품을 담기 전에 현재 장바구니를 먼저 결제하거나 비워 주세요.'));
+            if (!function_exists('wc_has_notice') || !wc_has_notice($msg, 'error')) wc_add_notice($msg, 'error');
             return false;
         }
     }
     return $passed;
-}, 99, 2);
+}, 99, 4);
 /* lyf-p1-20261227: block mixed-currency checkout (classic + Store API + order creation). */
 function lyf_fixed_price_item_currencies($items, $is_order = false) {
     $currencies = array();
     foreach ((array) $items as $item) {
-        $pid = $is_order ? $item->get_product_id() : (isset($item['product_id']) ? $item['product_id'] : 0);
-        $found = $pid ? lyf_fixed_price_for_product($pid) : null;
-        if ($found) $currencies[$found[1]['currency']] = true;
+        if ($is_order) {
+            $pid = lyf_fixed_price_effective_id($item->get_product_id(),
+                method_exists($item, 'get_variation_id') ? $item->get_variation_id() : 0);
+        } else {
+            $pid = isset($item['product_id'])
+                ? lyf_fixed_price_effective_id($item['product_id'], isset($item['variation_id']) ? $item['variation_id'] : 0)
+                : 0;
+        }
+        if ($pid) $currencies[lyf_fixed_price_bucket_for_id($pid)] = true;
     }
     return array_keys($currencies);
 }
@@ -646,24 +687,29 @@ function lyf_fixed_price_cart_is_mixed() {
     if (!function_exists('WC') || !WC() || !WC()->cart) return false;
     return count(lyf_fixed_price_item_currencies(WC()->cart->get_cart())) > 1;
 }
+add_action('woocommerce_check_cart_items', function(){
+    if (lyf_fixed_price_cart_is_mixed()) lyf_mixed_currency_notice_once();
+}, 1);
 add_action('woocommerce_checkout_process', function(){
-    if (lyf_fixed_price_cart_is_mixed()) wc_add_notice((lyf_fix_current_lang()==='ja' ? '言語・通貨が混在したカートはご注文いただけません。カートを空にして、1つの言語・通貨の商品のみを追加してください。' : (lyf_fix_current_lang()==='en' ? 'Mixed-currency carts cannot be checked out. Please clear your cart and add products in a single language/currency.' : '다른 언어/통화가 섞인 장바구니는 결제할 수 없습니다. 장바구니를 비우고 한 가지 언어/통화의 상품만 담아 주세요.')), 'error');
+    if (lyf_fixed_price_cart_is_mixed()) lyf_mixed_currency_notice_once();
 }, 1);
 add_action('woocommerce_store_api_checkout_update_order_from_request', function($order, $request){
     if (count(lyf_fixed_price_item_currencies($order->get_items(), true)) > 1 || lyf_fixed_price_cart_is_mixed()) {
-        $msg = (lyf_fix_current_lang()==='ja' ? '言語・通貨が混在したカートはご注文いただけません。カートを空にして、1つの言語・通貨の商品のみを追加してください。' : (lyf_fix_current_lang()==='en' ? 'Mixed-currency carts cannot be checked out. Please clear your cart and add products in a single language/currency.' : '다른 언어/통화가 섞인 장바구니는 결제할 수 없습니다. 장바구니를 비우고 한 가지 언어/통화의 상품만 담아 주세요.'));
+        $msg = lyf_mixed_currency_message();
         if (class_exists('Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) throw new Automattic\WooCommerce\StoreApi\Exceptions\RouteException('lyf_mixed_currency_cart', $msg, 400);
         throw new Exception($msg);
     }
 }, 1, 2);
 add_action('woocommerce_checkout_create_order', function($order){
-    if (count(lyf_fixed_price_item_currencies($order->get_items(), true)) > 1) throw new Exception('Mixed-currency carts cannot be checked out.');
+    $buckets = lyf_fixed_price_item_currencies($order->get_items(), true);
+    if (count($buckets) > 1) throw new Exception('Mixed-currency carts cannot be checked out.');
     foreach ($order->get_items() as $item) {
-        $found = lyf_fixed_price_for_product($item->get_product_id());
+        $eff = lyf_fixed_price_effective_id($item->get_product_id(),
+            method_exists($item, 'get_variation_id') ? $item->get_variation_id() : 0);
+        $found = lyf_fixed_price_for_product($eff);
         if ($found) { $order->set_currency($found[1]['currency']); break; }
     }
 }, 99);
-
 
 
 /* lyf-guide-20261227 */

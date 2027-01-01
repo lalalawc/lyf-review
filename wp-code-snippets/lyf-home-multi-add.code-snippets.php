@@ -1,0 +1,98 @@
+<?php
+
+/**
+ * LYF 首页多商品一起加购 (Code Snippets #9, active=true, modified 2027-01-01 06:55:30)
+ * Synced from lyf-home-multi-add.code-snippets.json export; edit the snippet in WP admin and re-export,
+ * do not edit this .php copy independently.
+ */
+
+add_action('wp_footer', function () {
+    if (is_admin() || !is_front_page()) return;
+    $lyf_nonce = wp_create_nonce('wc_store_api');
+    ?>
+<style>
+.lyf-multi-busy{opacity:.55!important;pointer-events:none!important}
+</style>
+<script>
+(function(){
+'use strict';
+var API='/wp-json/wc/store/v1/cart',NONCE='<?php echo esc_js($lyf_nonce); ?>',busy=false,interacted=false;
+function cards(){return Array.prototype.slice.call(document.querySelectorAll('li.product')).filter(function(c){return btnOf(c)&&qtyOf(c);});}
+function btnOf(c){return c.querySelector('a.add_to_cart_button,button.add_to_cart_button');}
+function btnsOf(c){return Array.prototype.slice.call(c.querySelectorAll('a.add_to_cart_button,button.add_to_cart_button'));}
+function qtyOf(c){return c.querySelector('input.qty,input[type="number"]');}
+function idOf(b){if(b.dataset&&b.dataset.product_id)return parseInt(b.dataset.product_id,10);var m=(b.getAttribute('href')||'').match(/[?&]add-to-cart=(\d+)/);return m?parseInt(m[1],10):0;}
+function qtyVal(c){var q=qtyOf(c),v=q?parseInt(q.value,10):0;if(isNaN(v)||v<0)v=0;var max=q?parseInt(q.max,10):0;if(max>0&&v>max)v=max;return v;}
+function selected(){return cards().filter(function(c){return qtyVal(c)>0;});}
+function updateButtons(){var n=selected().length;cards().forEach(function(c){c.querySelectorAll('.lyf-trash-btn').forEach(function(t){t.remove();});btnsOf(c).forEach(function(b){if(!b.dataset.lyfOrig)b.dataset.lyfOrig=b.textContent.trim();if(busy)return;b.textContent=n>=2?('선택한 '+n+'개 상품 장바구니 담기'):(n===1?'선택한 상품 장바구니 담기':b.dataset.lyfOrig);});});}
+function scheduleUpdate(){[0,50,300,900].forEach(function(ms){setTimeout(updateButtons,ms);});}
+function syncCard(c){if(!c)return;var on=qtyVal(c)>0;c.dataset.lyfSelected=on?'1':'0';c.classList.toggle('lyf-multi-selected',on);updateButtons();}
+function resetCard(c){var q=qtyOf(c);if(q){q.min='0';q.value='0';}syncCard(c);}
+function init(){cards().forEach(function(c){var q=qtyOf(c);if(q){q.min='0';if(!interacted)q.value='0';}syncCard(c);});updateButtons();}
+function cardOf(el){return el&&el.closest?el.closest('li.product'):null;}
+document.addEventListener('input',function(e){var c=cardOf(e.target);if(c&&e.target===qtyOf(c)){interacted=true;syncCard(c);scheduleUpdate();}},true);
+document.addEventListener('change',function(e){var c=cardOf(e.target);if(c&&e.target===qtyOf(c)){interacted=true;var q=qtyOf(c);q.value=String(qtyVal(c));syncCard(c);scheduleUpdate();}},true);
+document.addEventListener('click',function(e){
+  var t=e.target.closest?e.target.closest('button'):null;
+  if(!t)return;
+  var txt=t.textContent.trim();
+  if(txt!=='+'&&txt!=='-'&&txt!=='−')return;
+  var c=cardOf(t);if(!c)return;
+  e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();
+  interacted=true;
+  var q=qtyOf(c),v=qtyVal(c)+(txt==='+'?1:-1);
+  var max=q?parseInt(q.max,10):0;
+  if(v<0)v=0;if(max>0&&v>max)v=max;
+  q.min='0';q.value=String(v);
+  q.dispatchEvent(new Event('input',{bubbles:true}));
+  q.dispatchEvent(new Event('change',{bubbles:true}));
+  q.value=String(v);syncCard(c);scheduleUpdate();
+},true);
+function getCart(){return fetch(API,{credentials:'same-origin',headers:{'Accept':'application/json'}}).then(function(r){var nonce=r.headers.get('Nonce')||NONCE;var token=r.headers.get('Cart-Token')||'';return r.json().then(function(cart){return{cart:cart,nonce:nonce,token:token};});});}
+function addItem(g,id,qty){var h={'Accept':'application/json','Content-Type':'application/json','Nonce':g.nonce};if(g.token)h['Cart-Token']=g.token;return fetch(API+'/add-item',{method:'POST',credentials:'same-origin',headers:h,body:JSON.stringify({id:id,quantity:qty})}).then(function(r){return r.text().then(function(txt){var data=null;try{data=txt?JSON.parse(txt):null;}catch(e){}if(!r.ok)throw new Error((data&&data.message)||('HTTP '+r.status));return data;});});}
+function openCartDrawer(btn){
+  return fetch('/?wc-ajax=get_refreshed_fragments',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'time='+Date.now()})
+  .then(function(r){return r.json();})
+  .then(function(data){if(window.jQuery&&data&&data.fragments){window.jQuery(document.body).trigger('added_to_cart',[data.fragments,data.cart_hash,window.jQuery(btn)]);}else if(window.jQuery){window.jQuery(document.body).trigger('wc_fragment_refresh');}scheduleUpdate();})
+  .catch(function(){if(window.jQuery)window.jQuery(document.body).trigger('wc_fragment_refresh');scheduleUpdate();});
+}
+document.addEventListener('click',function(e){
+  var btn=e.target.closest?e.target.closest('a.add_to_cart_button,button.add_to_cart_button'):null;
+  if(!btn)return;
+  var card=cardOf(btn);
+  if(!card||!qtyOf(card))return;
+  if(btn.classList.contains('product_type_variable')||btn.classList.contains('product_type_grouped'))return;
+  e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();
+  if(busy)return;
+  interacted=true;
+  var list=selected(),fallback=!list.length;
+  if(fallback)list=[card];
+  var items=list.map(function(c){return{card:c,id:idOf(btnOf(c)),qty:qtyVal(c)||(fallback?1:0)};}).filter(function(it){return it.id>0&&it.qty>0;});
+  if(!items.length)return;
+  busy=true;
+  var allBtns=[];cards().forEach(function(c){btnsOf(c).forEach(function(b){allBtns.push(b);});});
+  allBtns.forEach(function(b){b.classList.add('lyf-multi-busy');});
+  btn.textContent='장바구니 담기 중…';
+  var added=0,failed=[];
+  getCart().then(function(g){
+    var chain=Promise.resolve();
+    items.forEach(function(it){chain=chain.then(function(){return addItem(g,it.id,it.qty).then(function(){added++;resetCard(it.card);}).catch(function(err){failed.push(err.message);});});});
+    return chain;
+  }).catch(function(err){failed.push(err.message);}).then(function(){
+    busy=false;
+    allBtns.forEach(function(b){b.classList.remove('lyf-multi-busy');});
+    updateButtons();scheduleUpdate();
+    if(added>0){
+      document.dispatchEvent(new CustomEvent('lyf-cart-updated'));
+      openCartDrawer(btn);
+    }
+    if(failed.length)alert('일부 상품을 장바구니에 담지 못했습니다. 수량을 확인한 뒤 다시 시도해 주세요.');
+  });
+},true);
+init();
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);
+setTimeout(init,300);setTimeout(init,900);
+})();
+</script>
+    <?php
+}, 100);

@@ -9,10 +9,11 @@ function lyf_cart_qty(){
     if (!isset($_POST['nonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['nonce'])), 'lyf_cart_qty')) wp_send_json_error(array('msg'=>'nonce'), 403);
     if (!function_exists('WC') || !WC()->cart) wp_send_json_error(array('msg'=>'no cart'), 400);
     $key = isset($_POST['key']) ? sanitize_text_field(wp_unslash($_POST['key'])) : '';
-    $qty = isset($_POST['qty']) ? max(0, intval($_POST['qty'])) : 1;
+    $qty = isset($_POST['qty']) ? max(0, min(99, intval($_POST['qty']))) : 1;
     if ($key === '' || !isset(WC()->cart->get_cart()[$key])) wp_send_json_error(array('msg'=>'bad key'), 400);
-    WC()->cart->set_quantity($key, $qty, true);
+    $ok = WC()->cart->set_quantity($key, $qty, true);
     $fragments = apply_filters('woocommerce_add_to_cart_fragments', array());
+    if ($ok === false) wp_send_json_error(array('msg'=>'set_quantity failed','fragments'=>$fragments), 409);
     wp_send_json_success(array('fragments' => $fragments, 'count' => WC()->cart->get_cart_contents_count()));
 }
 
@@ -59,22 +60,53 @@ jQuery(function($){
     if(wrap.hasClass('lyf-single-qty')){ wrap.closest('form.cart').find('input[name=quantity]').val(v); }
     else { var card=wrap.closest('li.product,.wc-block-grid__product'); card.find('a.add_to_cart_button').attr('data-quantity', v); }
   });
-  // Drawer quantity +/- (delegated, survives fragment replacement)
-  $(document).on('click','.lyf-cd-qty button',function(){
-    var wrap=$(this).closest('.lyf-cd-qty'), input=wrap.find('input'), v=parseInt(input.val())||1;
-    v += $(this).hasClass('lyf-cd-plus') ? 1 : -1;
-    v = Math.max(0, Math.min(99, v));
-    input.val(v);
-    $.post(ajaxurl, {key: wrap.data('key'), qty: v, nonce: nonce}, function(r){
-      if(r && r.success && r.data.fragments){ $.each(r.data.fragments,function(k,val){ $(k).replaceWith(val); }); }
+  // Drawer quantity/trash: SINGLE handler, keyed by data-key only
+  // (2027-01-01 dedupe: the old Code Snippet #8 Store-API handler matched
+  // rows by product-name heuristics and raced this ajax handler; it is
+  // now inert. Per-key busy flag drops double clicks / double binding.)
+  if (!window.__lyfCdQtyBound) {
+    window.__lyfCdQtyBound = 1;
+    var cdBusy = {};
+    function cdSetQty(key, v) {
+      if (!key || cdBusy[key]) return;
+      cdBusy[key] = 1;
+      var row = $('.lyf-cd-items li[data-key="' + key + '"]');
+      row.attr('data-lyf-busy', '1');
+      $.post(ajaxurl, {key: key, qty: v, nonce: nonce}, function(r){
+        if (r && r.success && r.data.fragments) {
+          $.each(r.data.fragments, function(k, val){ $(k).replaceWith(val); });
+          $(document.body).trigger('wc_fragment_refresh');
+        }
+      }).fail(function(xhr){
+        var r = xhr && xhr.responseJSON;
+        if (r && r.data && r.data.fragments) {
+          $.each(r.data.fragments, function(k, val){ $(k).replaceWith(val); });
+        } else {
+          $(document.body).trigger('wc_fragment_refresh');
+        }
+      }).always(function(){
+        delete cdBusy[key];
+        $('.lyf-cd-items li[data-key="' + key + '"]').removeAttr('data-lyf-busy');
+      });
+    }
+    $(document).on('click', '.lyf-cd .lyf-cd-qty button', function(){
+      var wrap = $(this).closest('.lyf-cd-qty'), input = wrap.find('input');
+      var v = parseInt(input.val(), 10) || 0;
+      v += $(this).hasClass('lyf-cd-plus') ? 1 : -1;
+      v = Math.max(0, Math.min(99, v));
+      input.val(v);
+      cdSetQty(wrap.attr('data-key'), v);
     });
-  });
-  $(document).on('change','.lyf-cd-qty input',function(){
-    var wrap=$(this).closest('.lyf-cd-qty'), v=Math.max(0,Math.min(99,parseInt($(this).val())||0));
-    $.post(ajaxurl, {key: wrap.data('key'), qty: v, nonce: nonce}, function(r){
-      if(r && r.success && r.data.fragments){ $.each(r.data.fragments,function(k,val){ $(k).replaceWith(val); }); }
+    $(document).on('click', '.lyf-cd .lyf-cd-trash', function(){
+      cdSetQty($(this).attr('data-key'), 0);
     });
-  });
+    $(document).on('change', '.lyf-cd .lyf-cd-qty input', function(){
+      var wrap = $(this).closest('.lyf-cd-qty');
+      var v = Math.max(0, Math.min(99, parseInt($(this).val(), 10) || 0));
+      $(this).val(v);
+      cdSetQty(wrap.attr('data-key'), v);
+    });
+  }
 });
 </script>
     <?php
