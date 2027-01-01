@@ -1,4 +1,4 @@
-/* lyf-fast-checkout v6 (2027-01-01)
+/* lyf-fast-checkout v7 (2027-01-01)
  * Single source of truth for product-card quantity + add-to-cart.
  * Previously duplicated by an inline <script> in templates/index.json
  * (custom_liquid_PzLX9W); that inline copy is removed, do not re-add it.
@@ -16,6 +16,12 @@
  *   cannot start a parallel add. The lock is released on error and on
  *   pageshow (bfcache restore); on success it stays locked while the
  *   browser navigates to /cart.
+ * - Perf (2027-01-01, measured from VM): add.js ~0.96s, /cart page
+ *   ~0.8s, /checkout 302 ~0.71s; cold first add spiked 5.1s. Success
+ *   path no longer reads/parses the response body, and the mutation
+ *   observer ignores DOM churn without new product cards. Destination
+ *   stays /cart (buyer can delete/edit there, per store rule); direct
+ *   /checkout would save one page load but removes that edit step.
  * - Success goes to /cart (fresh server render: items, free-shipping
  *   progress and the PCCC notice are all current). It deliberately does
  *   not open the cart drawer, whose contents are rendered at page load
@@ -23,8 +29,8 @@
  */
 (function () {
   'use strict';
-  if (window.__lyfFastCheckoutV6) return;
-  window.__lyfFastCheckoutV6 = true;
+  if (window.__lyfFastCheckoutV7) return;
+  window.__lyfFastCheckoutV7 = true;
 
   var busy = false;
   var MAX_QTY = 99;
@@ -185,18 +191,23 @@
       return;
     }
     setBusy(true, btn);
+    var t0 = (window.performance && performance.now) ? performance.now() : 0;
     fetch('/cart/add.js', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
       body: JSON.stringify({ items: items })
     }).then(function (r) {
+      if (r.ok) { // success: do not wait to read/parse the body
+        if (r.body && r.body.cancel) r.body.cancel().catch(function () {});
+        return null;
+      }
       return r.text().then(function (txt) {
         var data = null;
         try { data = txt ? JSON.parse(txt) : null; } catch (err) { /* non-JSON error body */ }
-        if (!r.ok) throw new Error((data && (data.description || data.message)) || ('HTTP ' + r.status));
-        return data;
+        throw new Error((data && (data.description || data.message)) || ('HTTP ' + r.status));
       });
     }).then(function () {
+      try { sessionStorage.setItem('lyf-add-ms', String(Math.round(((window.performance && performance.now) ? performance.now() : 0) - t0))); } catch (err) {}
       // Reset before navigating so a bfcache "back" cannot re-add the
       // same selection with one more click. Lock stays on during nav.
       allButtons().forEach(function (b) { if (b._lyfInp) b._lyfInp.value = '0'; });
@@ -245,7 +256,20 @@
   function start() {
     init();
     if (document.body) {
-      new MutationObserver(scheduleInit).observe(document.body, { childList: true, subtree: true });
+      // Only re-scan when a new product card actually appears; drawer /
+      // header DOM churn previously re-ran init() over every card.
+      new MutationObserver(function (muts) {
+        for (var i = 0; i < muts.length; i++) {
+          var nodes = muts[i].addedNodes;
+          for (var j = 0; j < nodes.length; j++) {
+            var n = nodes[j];
+            if (n.nodeType === 1 && (n.matches('product-card,quick-add-component') ||
+                (n.querySelector && n.querySelector('product-card,quick-add-component')))) {
+              scheduleInit(); return;
+            }
+          }
+        }
+      }).observe(document.body, { childList: true, subtree: true });
     }
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);

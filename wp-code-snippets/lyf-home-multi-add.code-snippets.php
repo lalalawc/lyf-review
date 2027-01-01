@@ -25,7 +25,7 @@ function idOf(b){if(b.dataset&&b.dataset.product_id)return parseInt(b.dataset.pr
 function qtyVal(c){var q=qtyOf(c),v=q?parseInt(q.value,10):0;if(isNaN(v)||v<0)v=0;var max=q?parseInt(q.max,10):0;if(max>0&&v>max)v=max;return v;}
 function selected(){return cards().filter(function(c){return qtyVal(c)>0;});}
 function updateButtons(){var n=selected().length;cards().forEach(function(c){c.querySelectorAll('.lyf-trash-btn').forEach(function(t){t.remove();});btnsOf(c).forEach(function(b){if(!b.dataset.lyfOrig)b.dataset.lyfOrig=b.textContent.trim();if(busy)return;b.textContent=n>=2?('선택한 '+n+'개 상품 장바구니 담기'):(n===1?'선택한 상품 장바구니 담기':b.dataset.lyfOrig);});});}
-function scheduleUpdate(){[0,50,300,900].forEach(function(ms){setTimeout(updateButtons,ms);});}
+var updPending=false;function scheduleUpdate(){if(updPending)return;updPending=true;var run=function(){updPending=false;updateButtons();};if(window.requestAnimationFrame)requestAnimationFrame(run);else setTimeout(run,16);}
 function syncCard(c){if(!c)return;var on=qtyVal(c)>0;c.dataset.lyfSelected=on?'1':'0';c.classList.toggle('lyf-multi-selected',on);updateButtons();}
 function resetCard(c){var q=qtyOf(c);if(q){q.min='0';q.value='0';}syncCard(c);}
 function init(){cards().forEach(function(c){var q=qtyOf(c);if(q){q.min='0';if(!interacted)q.value='0';}syncCard(c);});updateButtons();}
@@ -48,8 +48,26 @@ document.addEventListener('click',function(e){
   q.dispatchEvent(new Event('change',{bubbles:true}));
   q.value=String(v);syncCard(c);scheduleUpdate();
 },true);
-function getCart(){return fetch(API,{credentials:'same-origin',headers:{'Accept':'application/json'}}).then(function(r){var nonce=r.headers.get('Nonce')||NONCE;var token=r.headers.get('Cart-Token')||'';return r.json().then(function(cart){return{cart:cart,nonce:nonce,token:token};});});}
-function addItem(g,id,qty){var h={'Accept':'application/json','Content-Type':'application/json','Nonce':g.nonce};if(g.token)h['Cart-Token']=g.token;return fetch(API+'/add-item',{method:'POST',credentials:'same-origin',headers:h,body:JSON.stringify({id:id,quantity:qty})}).then(function(r){return r.text().then(function(txt){var data=null;try{data=txt?JSON.parse(txt):null;}catch(e){}if(!r.ok)throw new Error((data&&data.message)||('HTTP '+r.status));return data;});});}
+/* Perf 2027-01-01: one batch request for all selected items instead of
+   GET cart + N sequential add-item calls (measured warm: ~6.4s -> batch
+   2.25s + fragments; each Store API RTT here is ~1.5s). Cookie session
+   only -- no Cart-Token (that split visitor cart from drawer, 15:38 fix).
+   Batch verified live: 3 items, 207, all 201, items land in cookie cart. */
+var nonce=NONCE;
+function batchAdd(items){
+  var reqs=items.map(function(it){return{method:'POST',path:'/wc/store/v1/cart/add-item',headers:{'Nonce':nonce},body:{id:it.id,quantity:it.qty}};});
+  return fetch('/wp-json/wc/store/v1/batch',{method:'POST',credentials:'same-origin',headers:{'Accept':'application/json','Content-Type':'application/json','Nonce':nonce},body:JSON.stringify({requests:reqs})})
+  .then(function(r){return r.text().then(function(txt){
+    var data=null;try{data=txt?JSON.parse(txt):null;}catch(e){}
+    if(r.status===401){var err=new Error('nonce');err.lyfNonce=true;throw err;}
+    if(!data||!data.responses)throw new Error('HTTP '+r.status);
+    return data.responses;
+  });});
+}
+function refreshNonce(){
+  return fetch(API,{credentials:'same-origin',headers:{'Accept':'application/json'}})
+  .then(function(r){var n=r.headers.get('Nonce');if(n)nonce=n;return r.text();});
+}
 function openCartDrawer(btn){
   return fetch('/?wc-ajax=get_refreshed_fragments',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'time='+Date.now()})
   .then(function(r){return r.json();})
@@ -73,12 +91,19 @@ document.addEventListener('click',function(e){
   var allBtns=[];cards().forEach(function(c){btnsOf(c).forEach(function(b){allBtns.push(b);});});
   allBtns.forEach(function(b){b.classList.add('lyf-multi-busy');});
   btn.textContent='장바구니 담기 중…';
-  var added=0,failed=[];
-  getCart().then(function(g){
-    var chain=Promise.resolve();
-    items.forEach(function(it){chain=chain.then(function(){return addItem(g,it.id,it.qty).then(function(){added++;resetCard(it.card);}).catch(function(err){failed.push(err.message);});});});
-    return chain;
+  var added=0,failed=[],t0=(window.performance&&performance.now)?performance.now():0;
+  batchAdd(items).catch(function(err){
+    /* 401 = stale nonce from cached page; nothing was added, safe to
+       refresh nonce and retry the batch exactly once. */
+    if(err&&err.lyfNonce)return refreshNonce().then(function(){return batchAdd(items);});
+    throw err;
+  }).then(function(responses){
+    responses.forEach(function(resp,i){
+      if(resp.status>=200&&resp.status<300){added++;resetCard(items[i].card);}
+      else failed.push((resp.body&&resp.body.message)||('HTTP '+resp.status));
+    });
   }).catch(function(err){failed.push(err.message);}).then(function(){
+    try{sessionStorage.setItem('lyf-add-ms',String(Math.round(((window.performance&&performance.now)?performance.now():0)-t0)));}catch(e){}
     busy=false;
     allBtns.forEach(function(b){b.classList.remove('lyf-multi-busy');});
     updateButtons();scheduleUpdate();
