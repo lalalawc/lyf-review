@@ -20,10 +20,16 @@ for f in $FILES; do [ -f "$SRC/$f" ] || { echo "ERROR: missing $SRC/$f" >&2; exi
 for f in "$SRC"/lyf-*.php; do
   b=$(basename "$f"); case "$KEEP" in *" $b "*) ;; *) echo "ERROR: $b in wp-mu-plugins but not in deploy FILES; update deploy.sh first" >&2; exit 1;; esac
 done
+# Site identity check is mandatory (GPT 9d1e734 P2): never deploy to an
+# unverified WP dir just because wp-cli is missing.
 if command -v wp >/dev/null 2>&1; then
   SITEURL=$(wp --path="$WP" option get siteurl 2>/dev/null || echo "")
   case "$SITEURL" in *store.littleyellowflower.com*) echo "siteurl ok: $SITEURL";;
     *) echo "ERROR: siteurl '$SITEURL' is not store.littleyellowflower.com; refusing" >&2; exit 1;; esac
+elif [ "${LYF_SKIP_SITEURL_CHECK:-}" = "1" ]; then
+  echo "WARNING: wp-cli missing and LYF_SKIP_SITEURL_CHECK=1 set by operator; siteurl NOT verified for $WP" >&2
+else
+  echo "ERROR: wp-cli not found, cannot verify siteurl of $WP; refusing (install wp-cli or set LYF_SKIP_SITEURL_CHECK=1 explicitly)" >&2; exit 1
 fi
 grep -Eq "^[[:space:]]*define\([[:space:]]*['\"]LYF_PCCC_KEY['\"]" "$WP/wp-config.php" \
   || { echo "ERROR: LYF_PCCC_KEY not defined; refusing (key generation is a separate, supervised step)" >&2; exit 1; }
@@ -48,7 +54,7 @@ for f in $FILES; do cp "$SRC/$f" "$STAGE/$f"; php -l "$STAGE/$f"; done
 # Move stale/duplicate lyf-*.php (incl. old lyf-fix.php / lyf-store-custom.php
 # renamed copies that caused the 2027-01-01 redeclare fatal) OUT, never delete.
 shopt -s nullglob
-for f in "$MU"/lyf-*.php "$MU"/*.bak "$MU"/*.bak-* "$MU"/*.bak.* "$MU"/lyf-*.php.*; do
+for f in "$MU"/lyf-*.php "$MU"/lyf-*.bak "$MU"/lyf-*.bak-* "$MU"/lyf-*.bak.* "$MU"/lyf-*.php.*; do
   [ -e "$f" ] || continue; base=$(basename "$f")
   case "$KEEP" in *" $base "*) continue;; esac
   echo "moving stale file out: $base -> $BK/mu-plugins-removed/"

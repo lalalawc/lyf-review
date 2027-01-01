@@ -66,7 +66,35 @@ function batchAdd(items){
 }
 function refreshNonce(){
   return fetch(API,{credentials:'same-origin',headers:{'Accept':'application/json'}})
-  .then(function(r){var n=r.headers.get('Nonce');if(n)nonce=n;return r.text();});
+  .then(function(r){
+    var n=r.headers.get('Nonce');
+    if(!r.ok||!n)throw new Error('nonce refresh failed (HTTP '+r.status+')');
+    nonce=n;return r.text();
+  });
+}
+/* Batch with per-item validation (GPT 9d1e734 P1): response count must
+   match submitted count; sub-responses with 401 (stale nonce) are
+   retried once after a verified nonce refresh, only those items --
+   already-succeeded items are never resubmitted. Partial success is
+   reported item by item by the caller. */
+function batchAddChecked(items){
+  return batchAdd(items).catch(function(err){
+    if(err&&err.lyfNonce)return refreshNonce().then(function(){return batchAdd(items);});
+    throw err;
+  }).then(function(responses){
+    if(!Array.isArray(responses))throw new Error('batch: bad response');
+    var retryIdx=[];
+    responses.forEach(function(resp,i){if(resp&&resp.status===401)retryIdx.push(i);});
+    if(!retryIdx.length)return responses;
+    return refreshNonce().then(function(){
+      return batchAdd(retryIdx.map(function(i){return items[i];}));
+    }).then(function(retryRes){
+      retryIdx.forEach(function(origIdx,k){
+        if(retryRes&&retryRes[k])responses[origIdx]=retryRes[k];
+      });
+      return responses;
+    });
+  });
 }
 function openCartDrawer(btn){
   return fetch('/?wc-ajax=get_refreshed_fragments',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'time='+Date.now()})
@@ -92,16 +120,13 @@ document.addEventListener('click',function(e){
   allBtns.forEach(function(b){b.classList.add('lyf-multi-busy');});
   btn.textContent='장바구니 담기 중…';
   var added=0,failed=[],t0=(window.performance&&performance.now)?performance.now():0;
-  batchAdd(items).catch(function(err){
-    /* 401 = stale nonce from cached page; nothing was added, safe to
-       refresh nonce and retry the batch exactly once. */
-    if(err&&err.lyfNonce)return refreshNonce().then(function(){return batchAdd(items);});
-    throw err;
-  }).then(function(responses){
-    responses.forEach(function(resp,i){
-      if(resp.status>=200&&resp.status<300){added++;resetCard(items[i].card);}
-      else failed.push((resp.body&&resp.body.message)||('HTTP '+resp.status));
+  batchAddChecked(items).then(function(responses){
+    items.forEach(function(it,i){
+      var resp=responses[i];
+      if(resp&&resp.status>=200&&resp.status<300){added++;resetCard(it.card);}
+      else failed.push(resp?((resp.body&&resp.body.message)||('HTTP '+resp.status)):'no response for item '+(i+1));
     });
+    if(responses.length!==items.length)failed.push('batch count mismatch: '+responses.length+'/'+items.length);
   }).catch(function(err){failed.push(err.message);}).then(function(){
     try{sessionStorage.setItem('lyf-add-ms',String(Math.round(((window.performance&&performance.now)?performance.now():0)-t0)));}catch(e){}
     busy=false;
@@ -111,7 +136,7 @@ document.addEventListener('click',function(e){
       document.dispatchEvent(new CustomEvent('lyf-cart-updated'));
       openCartDrawer(btn);
     }
-    if(failed.length)alert('일부 상품을 장바구니에 담지 못했습니다. 수량을 확인한 뒤 다시 시도해 주세요.');
+    if(failed.length)alert('일부 상품을 장바구니에 담지 못했습니다 ('+failed.length+'건). 수량을 확인한 뒤 다시 시도해 주세요.');
   });
 },true);
 init();

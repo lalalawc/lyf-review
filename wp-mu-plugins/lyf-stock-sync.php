@@ -48,11 +48,11 @@ function lyf_stock_raw($product_id, $fresh = false) {
     $v = get_post_meta((int)$product_id, '_stock', true);
     return ($v === '' || $v === null) ? null : (int)$v;
 }
-function lyf_stock_shared_qty($product_id) {
+function lyf_stock_shared_qty($product_id, $fresh = false) {
     $g = lyf_stock_group_for($product_id);
-    if (!$g) return lyf_stock_raw($product_id);
+    if (!$g) return lyf_stock_raw($product_id, $fresh);
     $vals = array();
-    foreach ($g as $id) { $v = lyf_stock_raw($id); if ($v !== null) $vals[] = $v; }
+    foreach ($g as $id) { $v = lyf_stock_raw($id, $fresh); if ($v !== null) $vals[] = $v; }
     return $vals ? min($vals) : null;
 }
 function lyf_stock_lock_key($group) { return 'lyf_stock_lock_' . (int)$group[0]; }
@@ -327,26 +327,45 @@ function lyf_stock_reserve_cart() {
         $sums[$g[0]] = (isset($sums[$g[0]]) ? $sums[$g[0]] : 0) + (int)$item['quantity'];
     }
     $token = lyf_stock_res_token(); $now = time();
+    $done = array(); // groups reserved in this call, for rollback on failure
+    $rollback = function() use (&$done, $token) {
+        foreach ($done as $d) {
+            $owner = lyf_stock_lock_acquire($d['g'], 5);
+            if ($owner === null) continue;
+            try {
+                $res = lyf_stock_res_load($d['g']);
+                if ($d['prev'] === null) unset($res[$token]);
+                else $res[$token] = $d['prev'];
+                update_option(lyf_stock_res_key($d['g']), $res, false);
+            } finally { lyf_stock_lock_release($d['g'], $owner); }
+        }
+    };
     foreach ($sums as $first_id => $qty) {
         $g = $groups[$first_id];
-        $shared = lyf_stock_shared_qty($first_id);
-        if ($shared === null) continue;
         $owner = lyf_stock_lock_acquire($g, 5);
-        if ($owner === null) return false; // cannot prove availability: fail closed
+        if ($owner === null) { $rollback(); return false; } // fail closed
         try {
+            // Reread shared stock INSIDE the lock, cache-cleared: a sale
+            // that completed while we waited for the lock must count.
+            $shared = lyf_stock_shared_qty($first_id, true);
+            if ($shared === null) continue;
             $res = lyf_stock_res_load($g); $others = 0;
+            $prev = isset($res[$token]) ? $res[$token] : null;
             foreach ($res as $tok => $e) {
                 if (!isset($e['expires']) || $e['expires'] < $now) { unset($res[$tok]); continue; }
                 if ($tok !== $token) $others += (int)$e['qty'];
             }
             if ($qty > $shared - $others) {
                 update_option(lyf_stock_res_key($g), $res, false);
+                lyf_stock_lock_release($g, $owner); $owner = null;
+                $rollback();
                 return false;
             }
             $res[$token] = array('qty' => $qty, 'expires' => $now + 900,
                 'order_id' => isset($res[$token]['order_id']) ? (int)$res[$token]['order_id'] : 0);
             update_option(lyf_stock_res_key($g), $res, false);
-        } finally { lyf_stock_lock_release($g, $owner); }
+            $done[] = array('g' => $g, 'prev' => $prev);
+        } finally { if ($owner) lyf_stock_lock_release($g, $owner); }
     }
     return true;
 }
@@ -415,10 +434,16 @@ foreach (array('woocommerce_order_status_cancelled', 'woocommerce_order_status_f
 add_action('lyf_stock_reconcile', function() {
     $now = time();
     foreach (lyf_stock_groups() as $g) {
-        $res = lyf_stock_res_load($g); $changed = false;
-        foreach ($res as $tok => $e) {
-            if (!isset($e['expires']) || $e['expires'] < $now) { unset($res[$tok]); $changed = true; }
-        }
-        if ($changed) update_option(lyf_stock_res_key($g), $res, false);
+        // Same per-group lock as reserve: an unlocked read-modify-write
+        // here could overwrite a reservation created concurrently.
+        $owner = lyf_stock_lock_acquire($g, 5);
+        if ($owner === null) continue; // next hourly run retries
+        try {
+            $res = lyf_stock_res_load($g); $changed = false;
+            foreach ($res as $tok => $e) {
+                if (!isset($e['expires']) || $e['expires'] < $now) { unset($res[$tok]); $changed = true; }
+            }
+            if ($changed) update_option(lyf_stock_res_key($g), $res, false);
+        } finally { lyf_stock_lock_release($g, $owner); }
     }
 }, 30);
