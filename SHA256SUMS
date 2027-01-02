@@ -44,7 +44,7 @@ c0c971dbae3c0a7260ea6051b7a719bf48adb6a62c5e57558bf300c6d38209a2  wp-mu-plugins/
 3a743073ba5978f2774139d63012846e3c25912d7468bf161c52ec9d0d9f2e90  wp-mu-plugins/lyf-free-shipping-auto.php
 612f7bcc8786f5b4074cad7e661b2a945fd81e29c4a5b35d6381adc895912286  wp-mu-plugins/lyf-na-cm-fix.php
 71b5af1089449a1fa557fc7c0bdf70ddb2ef7257e2a9afb11f01f43d1b2ce0b8  wp-mu-plugins/lyf-notice.php
-3d55004e0cd4ee237286b9501b4dd888760a9eb1f3f092ebdf103f826f934e2f  wp-mu-plugins/lyf-paypal-usd.php
+cf0c4b651ae7a55eb244acc4423ff291c0562ed9dab5721796d218d90d842ed9  wp-mu-plugins/lyf-paypal-usd.php
 7a0ea2ec86ad2c728f7746e00346b6f3612ef234d29a0a121629e9b64c32dc61  wp-mu-plugins/lyf-pccc-confirm.php
 7f11783b84fd7d14dfb4cc8269b484eb55054fcd1eebae0d76c908de754ba40f  wp-mu-plugins/lyf-pccc-crypto.php
 69de0c267ed2fdce9b607f365b8eb2009e3e9540f7c01bf7c2fe3602fad4bb5c  wp-mu-plugins/lyf-quantity.php
@@ -61,7 +61,7 @@ a7a46903ad5d4506022ea366f819bbc0772829684bbf56c4cf5ce0f07a9e4fcb  wp-scripts/fix
 96ef23f8fa76873ad630bbea1f5629f61e3fa9eba4d1172f212293546bd0d192  wp-scripts/lyf-korean-checkout-review-strings.code-snippets.php
 fe9fa994ecb5944ba712ba744153a8e7b69d5df68831bb68be99e0d28eff901a  wp-scripts/patch-lyf-fix.py
 842021133604f19efc757d64f8797bc188500d26d4fac1bf401a5f72fca47cdf  wp-scripts/patch-topbar.py
-ec695f9ee8301def52bc81258e15fbd6850743e16a335f5234859c6eee3d1577  wp-scripts/paypal-usd-test.php
+0317b6cc864cc6fab15dba84bf7b75a4f301f760ba4e514757b1ed36ff8160a7  wp-scripts/paypal-usd-test.php
 336af0a929a068f5a4971838c8658fa0843ba16b22a1d7bd19dc90de4a23e512  wp-scripts/pccc-otp-test.php
 e1f7cfc11c88bb8c1d1deb01bb47e40f055995a36406cf7d23c1d50341945bba  wp-scripts/price-fix3-run.sh
 17c06a8f2790c9c370978ec39fefe736d734b0f719fa7b89fc5eea1415d74663  wp-scripts/prod-hash-compare.sh

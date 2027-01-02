@@ -4,7 +4,7 @@ define('ABSPATH', '/tmp/');
 define('HOUR_IN_SECONDS', 3600);
 $GLOBALS['__filters'] = array();
 function add_action() {}
-function add_filter($tag, $fn = null, $prio = 10, $args = 1) { $GLOBALS['__filters'][$tag] = $fn; }
+function add_filter($tag, $fn = null, $prio = 10, $args = 1) { $GLOBALS['__filters'][$tag][] = array($fn, $prio); }
 function apply_filters($tag, $val) { return $val; }
 function get_transient($k) { return false; }
 $GLOBALS['lyf_pp_opts'] = array('lyf_pp_rate_meta' => array(
@@ -326,5 +326,38 @@ try { lyf_pp_convert_amount(59900); check('stale FX pauses charging', 'no-throw'
 catch (Exception $e) { check('stale FX pauses charging', 'throw', 'throw'); }
 check('stale FX display rate last good', lyf_pp_rate(), 1450.0);
 $GLOBALS['lyf_pp_opts']['lyf_pp_rate_meta']['updated'] = time();
+
+// Hook names (2027-01-02 CURRENCY_NOT_SUPPORTED): PPCP fires
+// ppcp_* filters; woocommerce_paypal_payments_* spellings never fire.
+foreach (array('ppcp_create_order_request_body_data', 'ppcp_patch_order_request_body_data') as $tag) {
+    $fns = array_map(function ($e) { return $e[0]; }, $GLOBALS['__filters'][$tag] ?? array());
+    check("$tag guard registered", in_array($tag === 'ppcp_create_order_request_body_data'
+        ? 'lyf_pp_express_guard' : 'lyf_pp_express_guard_patch', $fns, true), true);
+    check("$tag convert registered", in_array('lyf_pp_convert_body', $fns, true), true);
+}
+check('dead wrong-prefix create filter absent',
+    isset($GLOBALS['__filters']['woocommerce_paypal_payments_create_order_request_body_data']), false);
+check('dead wrong-prefix patch filter absent',
+    isset($GLOBALS['__filters']['woocommerce_paypal_payments_patch_order_request_body_data']), false);
+// Patch-shape body (ops list, value = purchase unit) converts too.
+$patch = array(array('op' => 'replace',
+    'path' => '/purchase_units/@reference_id==default',
+    'value' => array(
+        'amount' => array('currency_code' => 'KRW', 'value' => '1600',
+            'breakdown' => array(
+                'item_total' => array('currency_code' => 'KRW', 'value' => '1600'),
+                'shipping' => array('currency_code' => 'KRW', 'value' => '0'))),
+        'items' => array(array('name' => 'Cheese', 'quantity' => '1',
+            'unit_amount' => array('currency_code' => 'KRW', 'value' => '1600'))))));
+$out = lyf_pp_convert_body($patch);
+check('patch amount USD', $out[0]['value']['amount']['currency_code'], 'USD');
+check('patch amount value', $out[0]['value']['amount']['value'],
+    number_format(round(1600 / 1450, 2), 2, '.', ''));
+check('patch item USD', $out[0]['value']['items'][0]['unit_amount']['currency_code'], 'USD');
+check('patch items sum == item_total',
+    lyf_pp_items_sum_cents($out[0]['value']['items']),
+    (int)round((float)$out[0]['value']['amount']['breakdown']['item_total']['value'] * 100));
+// No KRW currency_code survives anywhere in create or patch output.
+check('no KRW left in patch', strpos(json_encode($out), 'KRW'), false);
 
 exit($fail ? 1 : 0);

@@ -206,10 +206,12 @@ add_filter('woocommerce_paypal_payments_sdk_script_args', function($args){
     if (isset($args['currency']) && $args['currency']==='KRW') $args['currency']='USD';
     return $args;
 }, 99);
-add_filter('woocommerce_paypal_payments_create_order_request_body_data', 'lyf_pp_convert_body', 99);
-add_filter('woocommerce_paypal_payments_patch_order_request_body_data', 'lyf_pp_convert_body', 99);
-// Some versions use these names
-add_filter('woocommerce_paypal_payments_create_order_request_data', 'lyf_pp_convert_body', 99);
+// PPCP's real filter names are ppcp_* (wiki Actions-and-Filters).
+// The woocommerce_paypal_payments_* spellings used before never fire,
+// so KRW reached PayPal unconverted -> CURRENCY_NOT_SUPPORTED on the
+// first real checkout (2027-01-02, tan's ₩1,600 test).
+add_filter('ppcp_create_order_request_body_data', 'lyf_pp_convert_body', 99);
+add_filter('ppcp_patch_order_request_body_data', 'lyf_pp_convert_body', 99);
 // Order note/meta (GPT 629e78f #6): at checkout_processed nothing has
 // been captured yet, so this is an ESTIMATE only -- never label it
 // "charged". The charged meta/note is written exclusively from
@@ -546,9 +548,11 @@ function lyf_pp_express_guard($data, $mode = 'create'){
     return $data;
 }
 function lyf_pp_express_guard_patch($data){ return lyf_pp_express_guard($data, 'patch'); }
-add_filter('woocommerce_paypal_payments_create_order_request_body_data', 'lyf_pp_express_guard', 1);
-add_filter('woocommerce_paypal_payments_patch_order_request_body_data', 'lyf_pp_express_guard_patch', 1);
-add_filter('woocommerce_paypal_payments_create_order_request_data', 'lyf_pp_express_guard', 1);
+// Same ppcp_* names as conversion above; guard at priority 1 runs
+// before conversion at 99. Wrong-prefix names never fired, so the
+// PCCC/stock guard was also dead code until 2027-01-02.
+add_filter('ppcp_create_order_request_body_data', 'lyf_pp_express_guard', 1);
+add_filter('ppcp_patch_order_request_body_data', 'lyf_pp_express_guard_patch', 1);
 // Backstop at WC order creation (express + classic PPCP).
 add_action('woocommerce_checkout_create_order', function($order, $data){
     if (!($order instanceof WC_Order)) return;
