@@ -36,6 +36,26 @@ function lyf_sync_backup_readable($name) {
     return $back !== false && $back !== null && $back !== array() && $back !== '';
 }
 
+// GPT c8fda98 P2: rollback is only "restored" once caches are
+// cleared, rows are re-read directly from DB, and every field
+// matches the pre-run snapshot item by item.
+function lyf_sync_rollback_verify($pages) {
+    global $wpdb;
+    $errors = array(); $checked = 0;
+    foreach ($pages as $slug => $p) {
+        clean_post_cache($p->ID);
+        wp_cache_delete($p->ID, 'posts');
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT ID,post_title,post_content FROM {$wpdb->posts} WHERE ID=%d", $p->ID));
+        if (!$row) { $errors[] = "$slug id={$p->ID} missing in DB after rollback"; continue; }
+        if ($row->post_title !== $p->post_title) $errors[] = "$slug title mismatch after rollback";
+        if (!hash_equals(hash('sha256', $row->post_content), hash('sha256', $p->post_content)))
+            $errors[] = "$slug content hash mismatch after rollback";
+        $checked++;
+    }
+    return array($checked, $errors);
+}
+
 $slugs = array('about-us','customer-service','shipping-return','safety-notice',
                'privacy-policy','faq','tactile-guide','intellectual-property-rights');
 $candidates = array(__DIR__ . '/cleaned.json',
@@ -104,12 +124,23 @@ foreach ($slugs as $slug) {
     if (!$ok) $fail++;
 }
 if ($fail > 0) {
-    // Roll back every page to the pre-run snapshot taken above.
+    // Roll back every page to the pre-run snapshot taken above, then
+    // verify: clear cache + DB re-read + item-by-item comparison.
+    $rb_errors = array();
     foreach ($pages as $slug => $p) {
-        wp_update_post(array('ID' => $p->ID, 'post_title' => $p->post_title, 'post_content' => $p->post_content));
+        $res = wp_update_post(array('ID' => $p->ID, 'post_title' => $p->post_title, 'post_content' => $p->post_content), true);
+        if (is_wp_error($res) || !$res) $rb_errors[] = "$slug rollback write failed";
         echo "ROLLBACK $slug id={$p->ID}\n";
     }
-    echo "WP KOREAN PAGES SYNC FAIL=$fail rolled back\n";
+    list($rb_checked, $rb_verify_errors) = lyf_sync_rollback_verify($pages);
+    $rb_errors = array_merge($rb_errors, $rb_verify_errors);
+    if ($rb_errors) {
+        foreach ($rb_errors as $e) fwrite(STDERR, "ROLLBACK FAIL ALARM $e\n");
+        fwrite(STDERR, "WP KOREAN PAGES SYNC FAIL=$fail ROLLBACK NOT VERIFIED checked=$rb_checked/" . count($pages) . " errors=" . count($rb_errors) . " manual restore required\n");
+        exit(1);
+    }
+    echo "ROLLBACK VERIFIED $rb_checked/" . count($pages) . " pages match pre-run snapshot (cache cleared, DB re-read)\n";
+    echo "WP KOREAN PAGES SYNC FAIL=$fail rolled back and verified\n";
     exit(1);
 }
 echo "WP KOREAN PAGES SYNC OK 8/8\n";

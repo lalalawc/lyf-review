@@ -239,6 +239,9 @@ if (!function_exists('lyf_purge_store_api_pccc_meta')) {
         if (function_exists('lyf_purge_plaintext_pccc_meta')) {
             lyf_purge_plaintext_pccc_meta($order);
             $order->save_meta_data();
+            // GPT c8fda98 P1: remaining() returns null (not array())
+            // when a DB check fails, so this strict comparison is
+            // fail-closed -- only a confirmed-clean scan is true.
             return function_exists('lyf_pccc_plaintext_remaining')
                 ? lyf_pccc_plaintext_remaining($order) === array() : false;
         }
@@ -741,6 +744,12 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
     // WooCommerce already wrote (_wc_billing/lyf/pccc,
     // _wc_shipping/lyf/pccc) is deleted from order + customer and the
     // deletion is persisted before any exception propagates.
+    // GPT c8fda98 P1: the finally block CHECKS the cleanup result --
+    // checkout may only complete normally when the DB proves no
+    // plaintext remains. $lyf_pending_exception lets finally tell
+    // "body already failed (checkout already blocked, do not mask
+    // that error)" apart from "body succeeded / returned normally".
+    $lyf_pending_exception = null;
     try {
     $target_country = lyf_normalize_country($order->get_shipping_country());
     if ($target_country === '') {
@@ -860,10 +869,47 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
     } else {
         $order->delete_meta_data('_billing_customs_auth');
     }
+    } catch (Throwable $lyf_body_exception) {
+        $lyf_pending_exception = $lyf_body_exception;
+        throw $lyf_body_exception;
     } finally {
         // P1-2: purge + DB-verify; failure is flagged/logged and a
         // retry is scheduled inside the verified purge.
-        lyf_purge_store_api_pccc_meta($order);
+        // GPT c8fda98 P1: never ignore that result. Only an explicit
+        // true (postmeta/HPOS/usermeta all confirmed clean; a DB
+        // verification error returns false, not zero-remaining) lets
+        // checkout complete. Anything else -- false, an exception
+        // from the cleanup itself, no verifier available -- blocks
+        // normal completion with a 503. When the body already threw,
+        // checkout is already blocked, so the original error is left
+        // unmasked and the cleanup failure is only logged (the
+        // verified purge has already flagged the order + scheduled
+        // its retry).
+        $lyf_cleanup_verified = false;
+        try {
+            $lyf_cleanup_verified = lyf_purge_store_api_pccc_meta($order) === true;
+        } catch (Throwable $lyf_cleanup_exception) {
+            error_log(sprintf('[lyf] Store API PCCC cleanup threw order=%d: %s',
+                (int) $order->get_id(), $lyf_cleanup_exception->getMessage()));
+            $lyf_cleanup_verified = false;
+        }
+        if (!$lyf_cleanup_verified) {
+            error_log(sprintf('[lyf] Store API PCCC plaintext cleanup NOT verified order=%d; %s',
+                (int) $order->get_id(),
+                $lyf_pending_exception === null
+                    ? 'blocking checkout completion (fail-closed)'
+                    : 'checkout already blocked by: ' . $lyf_pending_exception->getMessage()));
+            if ($lyf_pending_exception === null) {
+                if (class_exists('\Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
+                    throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException(
+                        'lyf_pccc_cleanup_unverified',
+                        'PCCC secure storage unavailable. Please try again later.',
+                        503
+                    );
+                }
+                throw new Exception('PCCC secure storage unavailable. Please try again later.');
+            }
+        }
     }
 }, 99, 2);
 

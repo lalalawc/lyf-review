@@ -107,39 +107,93 @@ function lyf_purge_plaintext_pccc_meta($order) {
 }
 
 /**
+ * GPT c8fda98 P1: HPOS table presence as a tri-state. Returns true
+ * (table exists), false (confirmed absent), or null (the existence
+ * check itself failed). get_var() returns null both for "no such
+ * table" and for a failed query, so $wpdb->last_error -- cleared
+ * before the query -- is what tells them apart; a failed check must
+ * never be read as "no HPOS table, nothing to verify".
+ */
+function lyf_pccc_hpos_table_state() {
+    global $wpdb;
+    if (!isset($wpdb) || !is_object($wpdb)
+        || !method_exists($wpdb, 'get_var') || !method_exists($wpdb, 'prepare')) {
+        return null;
+    }
+    $hpos = $wpdb->prefix . 'wc_orders_meta';
+    // esc_like: '_' in the table name is a LIKE wildcard otherwise.
+    $like = method_exists($wpdb, 'esc_like') ? $wpdb->esc_like($hpos) : $hpos;
+    $sql = $wpdb->prepare('SHOW TABLES LIKE %s', $like);
+    if (!is_string($sql) || $sql === '') return null;
+    $wpdb->last_error = '';
+    $found = $wpdb->get_var($sql);
+    if ((string) $wpdb->last_error !== '') return null;
+    if (is_string($found) && $found !== '') return true;
+    if ($found === null || $found === '') return false;
+    return null;
+}
+
+/**
  * GPT 65c2e91 P1-2: deletion is not proof. Re-read the DATABASE
  * (postmeta + HPOS wc_orders_meta when present + usermeta, bypassing
  * object caches) and return every plaintext key still present.
+ *
+ * GPT c8fda98 P1 (fail-closed): returns null -- a distinct error
+ * state, NOT an empty array -- whenever any of the three checks
+ * (postmeta / HPOS / usermeta) cannot be confirmed successful:
+ * prepare() failure, get_col() returning null/non-array, a non-empty
+ * $wpdb->last_error after the query, a failed HPOS existence check,
+ * a missing $wpdb, a non-order argument, or an order with no ID yet
+ * (its rows cannot be DB-verified). An empty array therefore means
+ * exactly one thing: every applicable check ran successfully and
+ * found zero plaintext rows. Callers must treat null as "plaintext
+ * may still exist", never as zero remaining.
  */
 function lyf_pccc_plaintext_remaining($order) {
     global $wpdb;
-    $remaining = array();
-    if (!($order instanceof WC_Order)) return $remaining;
+    if (!($order instanceof WC_Order)) return null;
+    if (!isset($wpdb) || !is_object($wpdb)
+        || !method_exists($wpdb, 'get_col') || !method_exists($wpdb, 'prepare')) {
+        return null;
+    }
     $oid = (int) $order->get_id();
+    if ($oid <= 0) return null;
+    // One confirmed-successful get_col(), or null on any failure.
+    $query_keys = function ($sql, $args) use ($wpdb) {
+        $prepared = $wpdb->prepare($sql, $args);
+        if (!is_string($prepared) || $prepared === '') return null;
+        $wpdb->last_error = '';
+        $found = $wpdb->get_col($prepared);
+        if (!is_array($found) || (string) $wpdb->last_error !== '') return null;
+        return $found;
+    };
+    $remaining = array();
     $keys = lyf_pccc_plaintext_order_meta_keys();
     $placeholders = implode(',', array_fill(0, count($keys), '%s'));
-    if ($oid > 0) {
-        $found = $wpdb->get_col($wpdb->prepare(
-            "SELECT meta_key FROM {$wpdb->postmeta} WHERE post_id=%d AND meta_key IN ($placeholders)",
-            array_merge(array($oid), $keys)));
-        foreach ((array) $found as $k) $remaining[] = 'order:' . $k;
+    $found = $query_keys(
+        "SELECT meta_key FROM {$wpdb->postmeta} WHERE post_id=%d AND meta_key IN ($placeholders)",
+        array_merge(array($oid), $keys));
+    if ($found === null) return null;
+    foreach ($found as $k) $remaining[] = 'order:' . $k;
+    $hpos_state = lyf_pccc_hpos_table_state();
+    if ($hpos_state === null) return null;
+    if ($hpos_state) {
         $hpos = $wpdb->prefix . 'wc_orders_meta';
-        $hpos_exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $hpos));
-        if ($hpos_exists) {
-            $found = $wpdb->get_col($wpdb->prepare(
-                "SELECT meta_key FROM $hpos WHERE order_id=%d AND meta_key IN ($placeholders)",
-                array_merge(array($oid), $keys)));
-            foreach ((array) $found as $k) $remaining[] = 'order-hpos:' . $k;
-        }
+        $found = $query_keys(
+            "SELECT meta_key FROM $hpos WHERE order_id=%d AND meta_key IN ($placeholders)",
+            array_merge(array($oid), $keys));
+        if ($found === null) return null;
+        foreach ($found as $k) $remaining[] = 'order-hpos:' . $k;
     }
     $customer_id = (int) $order->get_customer_id();
     if ($customer_id > 0) {
         $ukeys = lyf_pccc_plaintext_customer_meta_keys();
         $uph = implode(',', array_fill(0, count($ukeys), '%s'));
-        $found = $wpdb->get_col($wpdb->prepare(
+        $found = $query_keys(
             "SELECT meta_key FROM {$wpdb->usermeta} WHERE user_id=%d AND meta_key IN ($uph)",
-            array_merge(array($customer_id), $ukeys)));
-        foreach ((array) $found as $k) $remaining[] = 'user:' . $k;
+            array_merge(array($customer_id), $ukeys));
+        if ($found === null) return null;
+        foreach ($found as $k) $remaining[] = 'user:' . $k;
     }
     return array_values(array_unique($remaining));
 }
@@ -149,6 +203,12 @@ function lyf_pccc_plaintext_remaining($order) {
  * once with direct row deletion, then flag + log + schedule a
  * retry instead of silently assuming success. Returns true only
  * when the database proves no plaintext key remains.
+ *
+ * GPT c8fda98 P1: a null from lyf_pccc_plaintext_remaining() (a DB
+ * check failed, so zero remaining was NOT proven) takes exactly the
+ * same fail-closed path as residual rows -- direct-delete retry,
+ * re-verify, then flag + log + scheduled retry + false. It is never
+ * read as an empty result.
  */
 function lyf_purge_plaintext_pccc_verified($order) {
     global $wpdb;
@@ -156,35 +216,49 @@ function lyf_purge_plaintext_pccc_verified($order) {
     lyf_purge_plaintext_pccc_meta($order);
     $order->save_meta_data();
     $remaining = lyf_pccc_plaintext_remaining($order);
-    if ($remaining) {
-        // Direct row deletion retry (object-layer delete did not stick).
+    if ($remaining === null || $remaining) {
+        // Direct row deletion retry (object-layer delete did not
+        // stick, or the first verification query failed). Deletes are
+        // idempotent; the re-verification below is what decides.
         $oid = (int) $order->get_id();
-        foreach (lyf_pccc_plaintext_order_meta_keys() as $k) {
-            $wpdb->delete($wpdb->postmeta, array('post_id' => $oid, 'meta_key' => $k));
-            $hpos = $wpdb->prefix . 'wc_orders_meta';
-            if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $hpos))) {
-                $wpdb->delete($hpos, array('order_id' => $oid, 'meta_key' => $k));
+        if ($oid > 0 && isset($wpdb) && is_object($wpdb)
+            && method_exists($wpdb, 'delete')) {
+            // null (existence check failed): still attempt the HPOS
+            // delete -- if the table truly is absent the delete just
+            // errors, and the re-verification stays fail-closed.
+            $hpos_state = lyf_pccc_hpos_table_state();
+            foreach (lyf_pccc_plaintext_order_meta_keys() as $k) {
+                $wpdb->delete($wpdb->postmeta, array('post_id' => $oid, 'meta_key' => $k));
+                if ($hpos_state !== false) {
+                    $wpdb->delete($wpdb->prefix . 'wc_orders_meta',
+                        array('order_id' => $oid, 'meta_key' => $k));
+                }
             }
-        }
-        $customer_id = (int) $order->get_customer_id();
-        if ($customer_id > 0) {
-            foreach (lyf_pccc_plaintext_customer_meta_keys() as $k) {
-                $wpdb->delete($wpdb->usermeta, array('user_id' => $customer_id, 'meta_key' => $k));
+            $customer_id = (int) $order->get_customer_id();
+            if ($customer_id > 0) {
+                foreach (lyf_pccc_plaintext_customer_meta_keys() as $k) {
+                    $wpdb->delete($wpdb->usermeta, array('user_id' => $customer_id, 'meta_key' => $k));
+                }
             }
         }
         wp_cache_delete($oid, 'post_meta');
         $remaining = lyf_pccc_plaintext_remaining($order);
     }
-    if ($remaining) {
-        error_log(sprintf('[lyf] PCCC plaintext purge NOT persisted order=%d remaining=%s',
-            (int) $order->get_id(), implode(',', $remaining)));
-        $order->update_meta_data('_lyf_pccc_purge_failed', 'yes');
-        $order->add_order_note('LYF: PCCC plaintext purge could not be verified; retry scheduled.');
-        $order->save_meta_data();
-        if (function_exists('wp_schedule_single_event')
-            && !wp_next_scheduled('lyf_pccc_purge_retry', array((int) $order->get_id()))) {
-            wp_schedule_single_event(time() + 300, 'lyf_pccc_purge_retry',
-                array((int) $order->get_id()));
+    if ($remaining === null || $remaining) {
+        error_log(sprintf('[lyf] PCCC plaintext purge NOT verified order=%d remaining=%s',
+            (int) $order->get_id(),
+            $remaining === null
+                ? 'DB-VERIFICATION-ERROR (fail-closed, zero remaining not proven)'
+                : implode(',', $remaining)));
+        if ((int) $order->get_id() > 0) {
+            $order->update_meta_data('_lyf_pccc_purge_failed', 'yes');
+            $order->add_order_note('LYF: PCCC plaintext purge could not be verified; retry scheduled.');
+            $order->save_meta_data();
+            if (function_exists('wp_schedule_single_event')
+                && !wp_next_scheduled('lyf_pccc_purge_retry', array((int) $order->get_id()))) {
+                wp_schedule_single_event(time() + 300, 'lyf_pccc_purge_retry',
+                    array((int) $order->get_id()));
+            }
         }
         return false;
     }

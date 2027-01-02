@@ -181,9 +181,13 @@ if (function_exists('wp_update_term_count_now')) {
 if ($p = lyf_page('tokushoho')) {
     lyf_rep($p, array(
         array('引渡時期: 決済確認後、通常5–10営業日以内の発送を予定します。',
-              '引渡時期: 決済確認後1〜2営業日以内に発送し、発送後5〜12営業日でお届け予定です。'),
+              '引渡時期: 決済確認後1〜2営業日以内に発送し、発送後5〜10営業日でお届け予定です。'),
         array('引渡時期: 決済確認後、通常5-10営業日以内の発送を予定します。',
-              '引渡時期: 決済確認後1〜2営業日以内に発送し、発送後5〜12営業日でお届け予定です。'),
+              '引渡時期: 決済確認後1〜2営業日以内に発送し、発送後5〜10営業日でお届け予定です。'),
+        // GPT c8fda98 P2: pages already converted by an earlier run carry
+        // the old 5〜12 target; match that source too so re-runs converge.
+        array('引渡時期: 決済確認後1〜2営業日以内に発送し、発送後5〜12営業日でお届け予定です。',
+              '引渡時期: 決済確認後1〜2営業日以内に発送し、発送後5〜10営業日でお届け予定です。'),
     ), 'ja tokushoho timing');
     if (strpos($p->post_content, '990円') === false) echo "WARN tokushoho still lacks 990\n"; else echo "OK tokushoho has 990\n";
 }
@@ -196,9 +200,18 @@ if ($p = lyf_page('shipping-returns-ja')) {
 if ($p = lyf_page('terms-ja')) {
     $c = $p->post_content;
     if (strpos($c, '990円') === false) {
+        // GPT c8fda98 P2: target transit is 5〜10; match both the old
+        // 5〜12 source and an already-5〜10 source (wp-shipping-5-10 may
+        // have run first), otherwise the ¥990 sentence never lands.
         $c = str_replace('お届けは発送後5〜12営業日が目安です。</p>',
-            'お届けは発送後5〜12営業日が目安です。日本国内の送料は990円（税込）、税込6,000円以上のご注文で送料無料です。</p>', $c);
+            'お届けは発送後5〜10営業日が目安です。日本国内の送料は990円（税込）、税込6,000円以上のご注文で送料無料です。</p>', $c);
+        $c = str_replace('お届けは発送後5〜10営業日が目安です。</p>',
+            'お届けは発送後5〜10営業日が目安です。日本国内の送料は990円（税込）、税込6,000円以上のご注文で送料無料です。</p>', $c);
         lyf_update($p, $c, 'ja terms 990');
+    } elseif (strpos($c, 'お届けは発送後5〜12営業日が目安です。') !== false) {
+        // Earlier run already added ¥990 with the old 5〜12 target.
+        lyf_update($p, str_replace('お届けは発送後5〜12営業日が目安です。',
+            'お届けは発送後5〜10営業日が目安です。', $c), 'ja terms transit 5-10');
     } else echo "SKIP ja terms 990 already\n";
 }
 

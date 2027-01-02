@@ -33,6 +33,44 @@ function lyf_510_backup_verified($name, $value) {
     return hash_equals(hash('sha256', serialize($back)),
                        hash('sha256', serialize($value)));
 }
+// GPT c8fda98 P2: rollback is only "restored" once caches are
+// cleared, rows are re-read directly from DB, and posts
+// (content+excerpt), postmeta (post_id+key+raw value) and options
+// (raw option_value) all match the in-run snapshot item by item.
+function lyf_510_rollback_verify($snap) {
+    global $wpdb;
+    $errors = array(); $checked = 0;
+    foreach ($snap['posts'] as $id => $orig) {
+        clean_post_cache($id);
+        wp_cache_delete($id, 'posts');
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT ID,post_content,post_excerpt FROM {$wpdb->posts} WHERE ID=%d", $id));
+        if (!$row) { $errors[] = "post $id missing in DB after rollback"; continue; }
+        if ($row->post_content !== $orig['content']) $errors[] = "post $id content mismatch after rollback";
+        if ($row->post_excerpt !== $orig['excerpt']) $errors[] = "post $id excerpt mismatch after rollback";
+        $checked++;
+    }
+    foreach ($snap['meta'] as $meta_id => $orig) {
+        clean_post_cache($orig['post_id']);
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT meta_id,post_id,meta_key,meta_value FROM {$wpdb->postmeta} WHERE meta_id=%d", $meta_id));
+        if (!$row) { $errors[] = "meta $meta_id missing in DB after rollback"; continue; }
+        if ((int) $row->post_id !== (int) $orig['post_id']) $errors[] = "meta $meta_id post_id mismatch after rollback";
+        if ($row->meta_key !== $orig['key']) $errors[] = "meta $meta_id key mismatch after rollback";
+        if ($row->meta_value !== $orig['raw']) $errors[] = "meta $meta_id raw value mismatch after rollback";
+        $checked++;
+    }
+    foreach ($snap['options'] as $name => $raw) {
+        wp_cache_delete($name, 'options');
+        wp_cache_delete('alloptions', 'options');
+        $back = $wpdb->get_var($wpdb->prepare(
+            "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name));
+        if ($back === null) { $errors[] = "option $name missing in DB after rollback"; continue; }
+        if ($back !== $raw) $errors[] = "option $name raw value mismatch after rollback";
+        $checked++;
+    }
+    return array($checked, $errors);
+}
 $backup = get_option('lyf_shipping_510_backup_20270102', array());
 if (!is_array($backup)) $backup = array();
 foreach (array('posts','meta','options') as $k) if (!isset($backup[$k]) || !is_array($backup[$k])) $backup[$k] = array();
@@ -115,19 +153,35 @@ foreach ($patterns as $p) {
 $total_remain = $remain['posts'] + $remain['meta'] + $remain['options'];
 echo "CHANGED=$changed REMAIN posts={$remain['posts']} meta={$remain['meta']} options={$remain['options']}\n";
 if ($fail > 0 || $total_remain > 0) {
+    $rb_errors = array();
     foreach ($snap['posts'] as $id => $orig) {
-        $wpdb->update($wpdb->posts, array('post_content' => $orig['content'], 'post_excerpt' => $orig['excerpt']), array('ID' => $id));
+        $upd = $wpdb->update($wpdb->posts, array('post_content' => $orig['content'], 'post_excerpt' => $orig['excerpt']), array('ID' => $id));
+        if ($upd === false) $rb_errors[] = "post $id rollback write failed: {$wpdb->last_error}";
         clean_post_cache($id);
     }
     foreach ($snap['meta'] as $meta_id => $orig) {
-        $wpdb->update($wpdb->postmeta, array('meta_value' => $orig['raw']), array('meta_id' => $meta_id));
+        $upd = $wpdb->update($wpdb->postmeta, array('meta_value' => $orig['raw']), array('meta_id' => $meta_id));
+        if ($upd === false) $rb_errors[] = "meta $meta_id rollback write failed: {$wpdb->last_error}";
         clean_post_cache($orig['post_id']);
     }
     foreach ($snap['options'] as $name => $raw) {
-        $wpdb->update($wpdb->options, array('option_value' => $raw), array('option_name' => $name));
+        $upd = $wpdb->update($wpdb->options, array('option_value' => $raw), array('option_name' => $name));
+        if ($upd === false) $rb_errors[] = "option $name rollback write failed: {$wpdb->last_error}";
         wp_cache_delete($name, 'options');
+        wp_cache_delete('alloptions', 'options');
     }
-    echo "WP SHIPPING 5-10 FAIL fail=$fail remain=$total_remain rolled back\n";
+    list($rb_checked, $rb_verify_errors) = lyf_510_rollback_verify($snap);
+    $rb_errors = array_merge($rb_errors, $rb_verify_errors);
+    $rb_total = count($snap['posts']) + count($snap['meta']) + count($snap['options']);
+    if ($rb_errors) {
+        foreach ($rb_errors as $e) fwrite(STDERR, "ROLLBACK FAIL ALARM $e\n");
+        fwrite(STDERR, "WP SHIPPING 5-10 FAIL fail=$fail remain=$total_remain ROLLBACK NOT VERIFIED checked=$rb_checked/$rb_total errors=" . count($rb_errors) . " manual restore required\n");
+        exit(1);
+    }
+    echo "ROLLBACK VERIFIED $rb_checked/$rb_total items (posts=" . count($snap['posts'])
+        . " meta=" . count($snap['meta']) . " options=" . count($snap['options'])
+        . ") match pre-run snapshot (cache cleared, DB re-read)\n";
+    echo "WP SHIPPING 5-10 FAIL fail=$fail remain=$total_remain rolled back and verified\n";
     exit(1);
 }
 echo "WP SHIPPING 5-10 OK\n";

@@ -96,13 +96,176 @@ function lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids) {
             if (function_exists('pll_set_post_language') && $snap['pll_lang']) {
                 pll_set_post_language($snap['ID'], $snap['pll_lang']);
             }
-            if (function_exists('pll_save_post_translations')
-                && is_array($snap['pll_translations']) && $snap['pll_translations']) {
-                pll_save_post_translations($snap['pll_translations']);
+            if (function_exists('pll_save_post_translations')) {
+                if (is_array($snap['pll_translations']) && $snap['pll_translations']) {
+                    pll_save_post_translations($snap['pll_translations']);
+                } else {
+                    // Originally ungrouped: clear any group created this run.
+                    pll_save_post_translations(array($lang => $snap['ID']));
+                }
             }
             echo "ROLLBACK IP restored {$cfg['slug']} id={$snap['ID']}\n";
         }
     }
+}
+
+// GPT c8fda98 P2: rollback is only "restored" once caches are
+// cleared, rows are re-read directly from DB, and every item
+// matches the original snapshot. Menu item IDs legitimately change
+// on restore, so parent links are compared through the snapshot
+// item order (parent must point at the restored row occupying the
+// original parent's position); all other fields compare exactly.
+function lyf_footer_verify_ip_rollback($ip_pages, $ip_snapshot, $ip_ids) {
+    global $wpdb;
+    $errors = array(); $checked = 0;
+    foreach ($ip_pages as $lang => $cfg) {
+        $snap = $ip_snapshot[$lang];
+        if (!$snap['existed']) {
+            if (!empty($ip_ids[$lang])) {
+                clean_post_cache($ip_ids[$lang]);
+                wp_cache_delete($ip_ids[$lang], 'posts');
+                $gone = $wpdb->get_var($wpdb->prepare(
+                    "SELECT ID FROM {$wpdb->posts} WHERE ID=%d", $ip_ids[$lang]));
+                if ($gone !== null) $errors[] = "IP {$cfg['slug']} created id={$ip_ids[$lang]} still in DB after rollback";
+            }
+            $slug_row = $wpdb->get_var($wpdb->prepare(
+                "SELECT ID FROM {$wpdb->posts} WHERE post_name=%s AND post_type='page' AND post_status NOT IN ('trash','auto-draft')",
+                $cfg['slug']));
+            if ($slug_row !== null) $errors[] = "IP {$cfg['slug']} slug still present id=$slug_row after rollback (originally absent)";
+            $checked++;
+            continue;
+        }
+        clean_post_cache($snap['ID']);
+        wp_cache_delete($snap['ID'], 'posts');
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT ID,post_title,post_content,post_status,post_name,post_type FROM {$wpdb->posts} WHERE ID=%d",
+            $snap['ID']));
+        if (!$row) { $errors[] = "IP {$cfg['slug']} id={$snap['ID']} missing in DB after rollback"; continue; }
+        if ($row->post_title !== $snap['title']) $errors[] = "IP {$cfg['slug']} title mismatch after rollback";
+        if (!hash_equals(hash('sha256', $row->post_content), hash('sha256', $snap['content'])))
+            $errors[] = "IP {$cfg['slug']} content hash mismatch after rollback";
+        if ($row->post_status !== $snap['status']) $errors[] = "IP {$cfg['slug']} status mismatch after rollback";
+        if ($row->post_name !== $cfg['slug']) $errors[] = "IP {$cfg['slug']} slug mismatch after rollback";
+        if ($row->post_type !== 'page') $errors[] = "IP {$cfg['slug']} post_type mismatch after rollback";
+        if (function_exists('pll_get_post_language')) {
+            $pl = pll_get_post_language($snap['ID']);
+            $pl = $pl ? $pl : null;
+            $orig_pl = !empty($snap['pll_lang']) ? $snap['pll_lang'] : null;
+            if ($pl !== $orig_pl) $errors[] = "IP {$cfg['slug']} polylang language mismatch after rollback";
+        }
+        if (function_exists('pll_get_post_translations')) {
+            $now_tr = pll_get_post_translations($snap['ID']);
+            $now_tr = is_array($now_tr) ? array_map('intval', $now_tr) : array();
+            $orig_tr = (is_array($snap['pll_translations']) && $snap['pll_translations'])
+                ? array_map('intval', $snap['pll_translations'])
+                : array($lang => (int) $snap['ID']);
+            ksort($now_tr); ksort($orig_tr);
+            if ($now_tr !== $orig_tr) $errors[] = "IP {$cfg['slug']} polylang translations mismatch after rollback";
+        }
+        $checked++;
+    }
+    return array($checked, $errors);
+}
+function lyf_footer_verify_menu_rollback($mid, $items) {
+    global $wpdb;
+    $errors = array();
+    if (function_exists('clean_term_cache')) clean_term_cache($mid, 'nav_menu');
+    wp_cache_delete($mid, 'terms');
+    $rows = $wpdb->get_results($wpdb->prepare(
+        "SELECT p.ID,p.post_title,p.post_excerpt,p.post_content,p.menu_order,p.post_parent,p.post_status"
+        . " FROM {$wpdb->posts} p"
+        . " INNER JOIN {$wpdb->term_relationships} tr ON tr.object_id=p.ID"
+        . " INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id=tr.term_taxonomy_id"
+        . " WHERE tt.term_id=%d AND tt.taxonomy='nav_menu' AND p.post_type='nav_menu_item'"
+        . " ORDER BY p.menu_order ASC, p.ID ASC", $mid));
+    $expected = array_values((array) $items);
+    usort($expected, function ($a, $b) {
+        $pa = isset($a['position']) ? (int) $a['position'] : 0;
+        $pb = isset($b['position']) ? (int) $b['position'] : 0;
+        if ($pa !== $pb) return $pa < $pb ? -1 : 1;
+        $ia = isset($a['item_id']) ? (int) $a['item_id'] : 0;
+        $ib = isset($b['item_id']) ? (int) $b['item_id'] : 0;
+        return $ia === $ib ? 0 : ($ia < $ib ? -1 : 1);
+    });
+    if (count($rows) !== count($expected)) {
+        $errors[] = "menu $mid item count mismatch after rollback: DB=" . count($rows)
+            . " snapshot=" . count($expected);
+        return array(count($rows), $errors);
+    }
+    // Original item_id -> index, for parent comparison via position.
+    $orig_index = array();
+    foreach ($expected as $i => $it) {
+        if (!empty($it['item_id'])) $orig_index[(int) $it['item_id']] = $i;
+    }
+    foreach ($expected as $i => $it) {
+        $row = $rows[$i];
+        clean_post_cache($row->ID);
+        $meta = array();
+        foreach ($wpdb->get_results($wpdb->prepare(
+            "SELECT meta_key,meta_value FROM {$wpdb->postmeta} WHERE post_id=%d", $row->ID)) as $m) {
+            $meta[$m->meta_key] = $m->meta_value;
+        }
+        $label = "menu $mid item[$i] {$it['title']}";
+        if ($row->post_title !== $it['title']) $errors[] = "$label title mismatch after rollback";
+        if ((int) $row->menu_order !== (int) $it['position']) $errors[] = "$label position mismatch after rollback";
+        if ($row->post_excerpt !== (isset($it['attr_title']) ? $it['attr_title'] : ''))
+            $errors[] = "$label attr_title mismatch after rollback";
+        if ($row->post_content !== (isset($it['description']) ? $it['description'] : ''))
+            $errors[] = "$label description mismatch after rollback";
+        $mtype = isset($meta['_menu_item_type']) ? $meta['_menu_item_type'] : '';
+        $mobject = isset($meta['_menu_item_object']) ? $meta['_menu_item_object'] : '';
+        $moid = isset($meta['_menu_item_object_id']) ? (int) $meta['_menu_item_object_id'] : 0;
+        if ($row->post_status !== 'publish') $errors[] = "$label status mismatch after rollback";
+        if ($mtype !== $it['type']) $errors[] = "$label type mismatch after rollback";
+        if ($mobject !== $it['object']) $errors[] = "$label object mismatch after rollback";
+        // Custom links carry no meaningful object_id (WP may rewrite
+        // it); their url below is the exact-compared field instead.
+        if ($it['type'] !== 'custom' && $moid !== (int) $it['object_id'])
+            $errors[] = "$label object_id mismatch after rollback";
+        if ($it['type'] === 'custom') {
+            $murl = isset($meta['_menu_item_url']) ? $meta['_menu_item_url'] : '';
+            if ($murl !== $it['url']) $errors[] = "$label url mismatch after rollback";
+        }
+        $mtarget = isset($meta['_menu_item_target']) ? $meta['_menu_item_target'] : '';
+        if ($mtarget !== (isset($it['target']) ? $it['target'] : ''))
+            $errors[] = "$label target mismatch after rollback";
+        $mxfn = isset($meta['_menu_item_xfn']) ? $meta['_menu_item_xfn'] : '';
+        if ($mxfn !== (isset($it['xfn']) ? $it['xfn'] : ''))
+            $errors[] = "$label xfn mismatch after rollback";
+        $mclasses = isset($meta['_menu_item_classes']) ? maybe_unserialize($meta['_menu_item_classes']) : array();
+        $mclasses = array_values(array_filter(array_map('strval', (array) $mclasses), 'strlen'));
+        $oclasses = array_values(array_filter(array_map('strval',
+            isset($it['classes']) ? (array) $it['classes'] : array()), 'strlen'));
+        if ($mclasses !== $oclasses) $errors[] = "$label classes mismatch after rollback";
+        $orig_parent = isset($it['parent']) ? (int) $it['parent'] : 0;
+        $meta_parent = isset($meta['_menu_item_menu_item_parent'])
+            ? (int) $meta['_menu_item_menu_item_parent'] : 0;
+        if ($orig_parent === 0) {
+            if ($meta_parent !== 0) $errors[] = "$label parent mismatch after rollback (expected top-level)";
+        } elseif (!isset($orig_index[$orig_parent])) {
+            $errors[] = "$label parent id=$orig_parent not in snapshot, cannot verify";
+        } elseif ($meta_parent !== (int) $rows[$orig_index[$orig_parent]]->ID) {
+            $errors[] = "$label parent mismatch after rollback";
+        }
+        if ((int) $row->post_parent !== $meta_parent)
+            $errors[] = "$label post_parent mismatch after rollback";
+    }
+    return array(count($rows), $errors);
+}
+// Roll back IP pages, then verify; prints VERIFIED only when every
+// item matches, otherwise alarms on STDERR. Returns bool.
+function lyf_footer_rollback_ip_verified($ip_pages, $ip_snapshot, $ip_ids) {
+    lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids);
+    list($checked, $errors) = lyf_footer_verify_ip_rollback($ip_pages, $ip_snapshot, $ip_ids);
+    if ($errors) {
+        foreach ($errors as $e) fwrite(STDERR, "ROLLBACK FAIL ALARM $e\n");
+        fwrite(STDERR, "ROLLBACK NOT VERIFIED IP pages checked=$checked/" . count($ip_pages)
+            . " errors=" . count($errors) . " manual restore required\n");
+        return false;
+    }
+    echo "ROLLBACK VERIFIED IP pages $checked/" . count($ip_pages)
+        . " match original snapshot (cache cleared, DB re-read)\n";
+    return true;
 }
 
 // Same 8 items/order as Shopify footer menu; JA/EN mirror in translation.
@@ -221,8 +384,10 @@ foreach ($footer as $lang => $items) {
 }
 if ($errors) {
     foreach ($errors as $e) fwrite(STDERR, "PREFLIGHT FAIL $e\n");
-    lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids);
-    fwrite(STDERR, "PREFLIGHT FAIL menus untouched, IP pages rolled back\n");
+    $rb_ok = lyf_footer_rollback_ip_verified($ip_pages, $ip_snapshot, $ip_ids);
+    fwrite(STDERR, $rb_ok
+        ? "PREFLIGHT FAIL menus untouched, IP pages rolled back and verified\n"
+        : "PREFLIGHT FAIL menus untouched, IP ROLLBACK FAIL ALARM see above, manual restore required\n");
     exit(1);
 }
 
@@ -254,18 +419,24 @@ if ($backup_ok) {
     if ($backup_ok) echo "BACKUP saved+verified lyf_footer_backup_latest\n";
 }
 if (!$backup_ok) {
-    lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids);
-    fwrite(STDERR, "BACKUP FAIL footer snapshot; aborting, menus untouched, IP pages rolled back\n");
+    $rb_ok = lyf_footer_rollback_ip_verified($ip_pages, $ip_snapshot, $ip_ids);
+    fwrite(STDERR, $rb_ok
+        ? "BACKUP FAIL footer snapshot; aborting, menus untouched, IP pages rolled back and verified\n"
+        : "BACKUP FAIL footer snapshot; aborting, menus untouched, IP ROLLBACK FAIL ALARM see above, manual restore required\n");
     exit(1);
 }
 
 function lyf_footer_restore($mid, $items) {
+    global $wpdb;
     foreach ((array) wp_get_nav_menu_items($mid) as $item) wp_delete_post($item->ID, true);
-    $pos = 1; $id_map = array();
+    $pos = 1; $id_map = array(); $created = array();
     foreach ($items as $it) {
         $args = array(
             'menu-item-title' => $it['title'], 'menu-item-status' => 'publish',
-            'menu-item-position' => $pos++,
+            // Preserve original position so rollback verification can
+            // compare it exactly against the snapshot.
+            'menu-item-position' => (isset($it['position']) && (int) $it['position'] > 0)
+                ? (int) $it['position'] : $pos,
             'menu-item-parent-id' => (isset($it['parent']) && isset($id_map[(int) $it['parent']])) ? $id_map[(int) $it['parent']] : 0,
             'menu-item-attr-title' => isset($it['attr_title']) ? $it['attr_title'] : '',
             'menu-item-target' => isset($it['target']) ? $it['target'] : '',
@@ -273,22 +444,36 @@ function lyf_footer_restore($mid, $items) {
             'menu-item-xfn' => isset($it['xfn']) ? $it['xfn'] : '',
             'menu-item-description' => isset($it['description']) ? $it['description'] : '',
         );
-        if (!empty($it['object_id']) && $it['type'] === 'post_type') {
+        $pos++;
+        if (!empty($it['object_id']) && $it['type'] !== 'custom') {
             $args['menu-item-object-id'] = $it['object_id'];
             $args['menu-item-object'] = $it['object'];
-            $args['menu-item-type'] = 'post_type';
+            $args['menu-item-type'] = $it['type'];
         } else {
             $args['menu-item-url'] = $it['url'];
             $args['menu-item-type'] = 'custom';
         }
         $new_id = wp_update_nav_menu_item($mid, 0, $args);
-        if ($new_id && !is_wp_error($new_id) && !empty($it['item_id'])) {
-            $id_map[(int) $it['item_id']] = (int) $new_id;
+        if ($new_id && !is_wp_error($new_id)) {
+            if (!empty($it['item_id'])) $id_map[(int) $it['item_id']] = (int) $new_id;
+            $created[] = array($it, (int) $new_id);
         }
     }
+    // Second pass: parent may appear after its child in the snapshot,
+    // so re-point every parent link through the completed id map.
+    foreach ($created as $pair) {
+        list($it, $new_id) = $pair;
+        $orig_parent = isset($it['parent']) ? (int) $it['parent'] : 0;
+        $new_parent = ($orig_parent && isset($id_map[$orig_parent])) ? $id_map[$orig_parent] : 0;
+        update_post_meta($new_id, '_menu_item_menu_item_parent', $new_parent);
+        $wpdb->update($wpdb->posts, array('post_parent' => $new_parent), array('ID' => $new_id));
+        clean_post_cache($new_id);
+    }
+    if (function_exists('clean_term_cache')) clean_term_cache($mid, 'nav_menu');
+    wp_cache_delete($mid, 'terms');
 }
 
-$fail = 0;
+$fail = 0; $restored_mids = array(); $rb_errors = array();
 foreach ($footer_menu_ids as $mid) {
     $menu = wp_get_nav_menu_object($mid);
     $name = $menu ? $menu->name : '';
@@ -313,12 +498,47 @@ foreach ($footer_menu_ids as $mid) {
     if ($menu_fail > 0) {
         echo "ROLLBACK menu=$name restoring snapshot\n";
         lyf_footer_restore($mid, isset($snapshot[$mid]) ? $snapshot[$mid] : array());
+        $restored_mids[] = $mid;
+        list($rb_checked, $rb_menu_errors) = lyf_footer_verify_menu_rollback(
+            $mid, isset($snapshot[$mid]) ? $snapshot[$mid] : array());
+        if ($rb_menu_errors) {
+            foreach ($rb_menu_errors as $e) fwrite(STDERR, "ROLLBACK FAIL ALARM $e\n");
+            $rb_errors = array_merge($rb_errors, $rb_menu_errors);
+        } else {
+            echo "ROLLBACK VERIFIED menu=$name items=$rb_checked match original snapshot (cache cleared, DB re-read)\n";
+        }
         $fail += $menu_fail;
     }
 }
 if ($fail > 0) {
-    lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids);
-    echo "WP FOOTER SHOPIFY SYNC FAIL=$fail rolled back\n";
+    // Restore menus that rebuilt successfully too, so the whole
+    // footer + IP pages return to the original snapshot together;
+    // then verify ALL menus item by item before claiming restored.
+    foreach ($footer_menu_ids as $mid) {
+        if (in_array($mid, $restored_mids, true)) continue;
+        echo "ROLLBACK menu id=$mid restoring snapshot (sibling menu failed)\n";
+        lyf_footer_restore($mid, isset($snapshot[$mid]) ? $snapshot[$mid] : array());
+        $restored_mids[] = $mid;
+    }
+    $rb_total_items = 0;
+    foreach ($footer_menu_ids as $mid) {
+        list($rb_checked, $rb_menu_errors) = lyf_footer_verify_menu_rollback(
+            $mid, isset($snapshot[$mid]) ? $snapshot[$mid] : array());
+        $rb_total_items += $rb_checked;
+        if ($rb_menu_errors) {
+            foreach ($rb_menu_errors as $e) fwrite(STDERR, "ROLLBACK FAIL ALARM $e\n");
+            $rb_errors = array_merge($rb_errors, $rb_menu_errors);
+        }
+    }
+    $rb_ip_ok = lyf_footer_rollback_ip_verified($ip_pages, $ip_snapshot, $ip_ids);
+    if ($rb_errors || !$rb_ip_ok) {
+        fwrite(STDERR, "WP FOOTER SHOPIFY SYNC FAIL=$fail ROLLBACK NOT VERIFIED menu_items_checked=$rb_total_items"
+            . " menu_errors=" . count($rb_errors) . " ip_verified=" . ($rb_ip_ok ? 'yes' : 'no')
+            . " manual restore required\n");
+        exit(1);
+    }
+    echo "ROLLBACK VERIFIED all menus items=$rb_total_items + IP pages match original snapshot (cache cleared, DB re-read)\n";
+    echo "WP FOOTER SHOPIFY SYNC FAIL=$fail rolled back and verified\n";
     exit(1);
 }
 echo "WP FOOTER SHOPIFY SYNC DONE\n";

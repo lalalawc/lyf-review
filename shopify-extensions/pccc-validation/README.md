@@ -24,12 +24,23 @@ CLI auto-build requires src/index.js/.ts; GPT 3dbd1f7 P1-1). Canonical
 template aliases src/cart_validations_generate_run.js/.graphql point
 at the same single implementation. Build deps (GPT b5634805 P1-2):
 package.json (@shopify/shopify_function ~2.0.0 + graphql-codegen
-config) and schema.graphql are now in-repo. Verified 2027-01-01 with
-@shopify/cli 5.2.10 in a scratch app: `npm install` in this directory,
-then `shopify app function build --path extensions/pccc-validation`
--> "Function built successfully", dist/function.wasm generated.
-Deploy/activation still needs the real app + store auth
-(shopify app deploy + admin activation, blockOnFailure=true).
+config), package-lock.json (lockfile IS in-repo; `npm ci` installs
+from it) and schema.graphql are in-repo. Local build verified
+2027-01-01 with @shopify/cli 5.2.10 in a scratch app
+(`shopify app function build --path extensions/pccc-validation`
+-> "Function built successfully") and again 2027-01-02
+(function.wasm 2890 bytes). Local build success is NOT deployment
+and NOT activation: dist/function.wasm is NOT in-repo, nothing was
+`shopify app deploy`-ed, and the current Basic plan cannot enable a
+custom-app Function at all (Plus-only), so deploy/activation is
+plan-blocked, not merely pending. Live empty-PCCC gate today
+(visitor-tested 2027-01-02) is the third-party BoomGate Checkout
+Validation free plan: 1 rule, blocks checkout when shipping
+country=KR and native SHIPPING_CREDENTIAL_KR is empty, Korean error
+on the field; empty blocked / P+12 clears / re-empty blocks again,
+no payment/order. BoomGate checks emptiness only, not P+12/passport
+format -- this Function's format check is still not live. Tonggwan
+remains the post-order hold.
 
 Storage (#3): the native field value lands on the Shopify order
 (order details page, per Shopify help "Shipping to South Korea") in
@@ -40,7 +51,8 @@ notes/attributes/logs, review retention (delete/redact per Shopify
 privacy tools after delivery + dispute window). Cart/theme never
 store the full number.
 
-Deploy (owner/Shopify CLI, needs app + store auth):
+Deploy (owner/Shopify CLI, needs app + store auth; plan-blocked on
+Basic -- Plus/custom-distribution prerequisite, see DEPLOY.md):
   shopify app generate extension --template cart_checkout_validation
   copy src/ (incl. index.js) + shopify.extension.toml (api_version 2026-01),
   shopify app deploy, activate validation with blockOnFailure=true,
@@ -48,6 +60,9 @@ Deploy (owner/Shopify CLI, needs app + store auth):
   PayPal Express, Shop Pay, KR valid/invalid/empty PCCC, KR passport, non-KR.
 Local logic test: node shopify-extensions/pccc-validation/test/run.test.mjs
 
-Deployment package / step-by-step (CLI vs browser, completion criteria):
+Deployment package / step-by-step (CLI vs browser, completion criteria,
+WP PCCC email-token log-redaction acceptance checklist):
 see DEPLOY.md in this directory. Status 2027-01-02: logic tests 14/14
-PASS locally; NOT deployed, NOT activated.
+PASS locally, package-lock.json in-repo, local build verified
+(wasm not in-repo); NOT deployed, NOT activated, Basic cannot enable
+custom Function; live empty-value gate = BoomGate free plan (1 rule).

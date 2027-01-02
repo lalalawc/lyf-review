@@ -129,5 +129,96 @@ $lock = json_decode(file_get_contents(
     $root . '/shopify-extensions/pccc-validation/package-lock.json'), true);
 ok(is_array($lock) && !empty($lock['packages']), 'function lockfile parses with packages');
 
+// 6) GPT c8fda98 P2: rollback verification in all four scripts.
+// After rollback writes each script must clear caches, re-read rows
+// directly from DB, compare item by item against the original
+// snapshot, report ROLLBACK VERIFIED only when everything matches,
+// and alarm on STDERR (ROLLBACK FAIL ALARM / NOT VERIFIED) with a
+// non-zero exit otherwise. No unconditional "rolled back" claim.
+$rb_checks = array(
+    'wp-scripts/wp-sync-korean-pages.php' => array(
+        'lyf_sync_rollback_verify', 'clean_post_cache', "wp_cache_delete(\$p->ID, 'posts')",
+        'SELECT ID,post_title,post_content FROM', 'title mismatch after rollback',
+        'content hash mismatch after rollback', 'missing in DB after rollback'),
+    'wp-scripts/wp-tax-korean-sync.php' => array(
+        'lyf_tax_rollback_verify', 'clean_post_cache', "wp_cache_delete(\$p->ID, 'posts')",
+        'SELECT ID,post_title,post_content FROM', 'SELECT id,name,code,active FROM',
+        'snippet9 name mismatch after rollback', 'snippet9 code hash mismatch after rollback',
+        'snippet9 active mismatch after rollback'),
+    'wp-scripts/wp-footer-shopify-sync.php' => array(
+        'lyf_footer_verify_ip_rollback', 'lyf_footer_verify_menu_rollback',
+        'lyf_footer_rollback_ip_verified', 'clean_post_cache', 'clean_term_cache',
+        'term_relationships', '_menu_item_object_id', '_menu_item_classes',
+        '_menu_item_menu_item_parent', 'item count mismatch after rollback',
+        'polylang translations mismatch after rollback',
+        'still in DB after rollback', 'sibling menu failed'),
+    'wp-scripts/wp-shipping-5-10.php' => array(
+        'lyf_510_rollback_verify', 'clean_post_cache',
+        "wp_cache_delete('alloptions', 'options')",
+        'SELECT ID,post_content,post_excerpt FROM',
+        'SELECT meta_id,post_id,meta_key,meta_value FROM',
+        'SELECT option_value FROM', 'raw value mismatch after rollback',
+        'excerpt mismatch after rollback'),
+);
+foreach ($rb_checks as $file => $markers) {
+    $src = file_get_contents($root . '/' . $file);
+    foreach ($markers as $m) ok(strpos($src, $m) !== false, "$file rollback-verify: $m");
+    ok(strpos($src, 'ROLLBACK VERIFIED') !== false, "$file reports ROLLBACK VERIFIED only on match");
+    ok(strpos($src, 'ROLLBACK FAIL ALARM') !== false
+        && strpos($src, 'ROLLBACK NOT VERIFIED') !== false
+        && strpos($src, 'manual restore required') !== false,
+        "$file rollback failure alarms explicitly");
+    ok(strpos($src, 'fwrite(STDERR, "ROLLBACK FAIL ALARM') !== false,
+        "$file rollback alarm goes to STDERR");
+    // Verified message is gated behind the error check, and the
+    // failure branch exits non-zero before any success claim.
+    $alarm = strpos($src, 'ROLLBACK NOT VERIFIED');
+    $verified = strpos($src, 'rolled back and verified');
+    ok($alarm !== false && $verified !== false && $alarm < $verified,
+        "$file alarm branch precedes verified claim");
+    ok(preg_match('/ROLLBACK NOT VERIFIED[^"]*".*?exit\(1\)/s', $src) === 1,
+        "$file rollback failure exits non-zero");
+    // Rollback write results are checked, not ignored.
+    ok(strpos($src, 'rollback write failed') !== false
+        || $file === 'wp-scripts/wp-footer-shopify-sync.php',
+        "$file rollback write result checked");
+}
+// Footer: every IP rollback site goes through the verified wrapper
+// (only the wrapper itself may call the raw rollback).
+$footer_src = file_get_contents($root . '/wp-scripts/wp-footer-shopify-sync.php');
+ok(substr_count($footer_src, 'lyf_footer_rollback_ip(') === 2,
+    'footer raw IP rollback only defined + called by verified wrapper');
+ok(substr_count($footer_src, 'lyf_footer_rollback_ip_verified(') >= 4,
+    'footer all IP rollback sites verified (preflight/backup/final)');
+ok(strpos($footer_src, "'menu-item-position' => (isset(\$it['position'])") !== false,
+    'footer restore preserves original menu position for exact compare');
+// Failure injection: item-by-item snapshot comparison semantics the
+// scripts implement (identical passes; any field drift, missing row
+// or count drift fails, so VERIFIED can never print).
+$rb_compare = function ($snapshot, $db_rows) {
+    if (count($snapshot) !== count($db_rows)) return false;
+    foreach ($snapshot as $k => $orig) {
+        if (!isset($db_rows[$k])) return false;
+        foreach ($orig as $field => $value) {
+            if (!array_key_exists($field, $db_rows[$k])
+                || $db_rows[$k][$field] !== $value) return false;
+        }
+    }
+    return true;
+};
+$snap_sim = array('a' => array('title' => 'T', 'content' => 'C', 'active' => 1),
+                  'b' => array('title' => 'U', 'content' => 'D', 'active' => 0));
+ok($rb_compare($snap_sim, $snap_sim) === true,
+    'rollback compare identical snapshot verifies');
+$drift = $snap_sim; $drift['b']['active'] = 1;
+ok($rb_compare($snap_sim, $drift) === false,
+    'rollback compare single-field drift rejected');
+$missing = $snap_sim; unset($missing['b']);
+ok($rb_compare($snap_sim, $missing) === false,
+    'rollback compare missing row rejected');
+$extra = $snap_sim; $extra['c'] = array('title' => 'X', 'content' => 'Y', 'active' => 1);
+ok($rb_compare($snap_sim, $extra) === false,
+    'rollback compare extra row rejected');
+
 echo "MIGRATION SCRIPTS TEST pass=$pass fail=$fail\n";
 exit($fail === 0 ? 0 : 1);

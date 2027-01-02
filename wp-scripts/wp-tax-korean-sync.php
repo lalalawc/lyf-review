@@ -40,6 +40,39 @@ function lyf_tax_backup_readable($name) {
     return $back !== false && $back !== null && $back !== array() && $back !== '';
 }
 
+// GPT c8fda98 P2: rollback is only "restored" once caches are
+// cleared, rows are re-read directly from DB, and pages (title+
+// content) AND snippet (name+code+active) match the pre-run
+// snapshot item by item.
+function lyf_tax_rollback_verify($pages, $table, $orig_row) {
+    global $wpdb;
+    $errors = array(); $checked = 0;
+    foreach ($pages as $slug => $p) {
+        clean_post_cache($p->ID);
+        wp_cache_delete($p->ID, 'posts');
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT ID,post_title,post_content FROM {$wpdb->posts} WHERE ID=%d", $p->ID));
+        if (!$row) { $errors[] = "page $slug id={$p->ID} missing in DB after rollback"; continue; }
+        if ($row->post_title !== $p->post_title) $errors[] = "page $slug title mismatch after rollback";
+        if (!hash_equals(hash('sha256', $row->post_content), hash('sha256', $p->post_content)))
+            $errors[] = "page $slug content hash mismatch after rollback";
+        $checked++;
+    }
+    $srow = $wpdb->get_row($wpdb->prepare(
+        "SELECT id,name,code,active FROM $table WHERE id=%d", 9));
+    if (!$srow) {
+        $errors[] = 'snippet9 missing in DB after rollback';
+    } else {
+        if ($srow->name !== $orig_row->name) $errors[] = 'snippet9 name mismatch after rollback';
+        if (!hash_equals(hash('sha256', $srow->code), hash('sha256', $orig_row->code)))
+            $errors[] = 'snippet9 code hash mismatch after rollback';
+        if ((int) $srow->active !== (int) $orig_row->active)
+            $errors[] = 'snippet9 active mismatch after rollback';
+        $checked++;
+    }
+    return array($checked, $errors);
+}
+
 function lyf_tax_load_json($candidates, $label, &$errors) {
     foreach ($candidates as $c) {
         if (!is_readable($c)) continue;
@@ -150,13 +183,25 @@ echo $match ? "SNIPPET9 MATCH active\n" : "SNIPPET9 STILL DIFF\n";
 if (!$match) $fail++;
 
 if ($fail > 0) {
+    $rb_errors = array();
     foreach ($pages as $slug => $p) {
-        wp_update_post(array('ID' => $p->ID, 'post_title' => $p->post_title, 'post_content' => $p->post_content));
+        $res = wp_update_post(array('ID' => $p->ID, 'post_title' => $p->post_title, 'post_content' => $p->post_content), true);
+        if (is_wp_error($res) || !$res) $rb_errors[] = "page $slug rollback write failed";
         echo "ROLLBACK page $slug\n";
     }
-    $wpdb->update($table, array('code' => $row->code, 'active' => (int) $row->active), array('id' => 9));
+    $upd = $wpdb->update($table, array('code' => $row->code, 'active' => (int) $row->active), array('id' => 9));
+    if ($upd === false) $rb_errors[] = "snippet9 rollback write failed: {$wpdb->last_error}";
     echo "ROLLBACK snippet9\n";
-    echo "WP TAX-KOREAN-SNIPPET9 FAIL=$fail rolled back\n";
+    list($rb_checked, $rb_verify_errors) = lyf_tax_rollback_verify($pages, $table, $row);
+    $rb_errors = array_merge($rb_errors, $rb_verify_errors);
+    $rb_total = count($pages) + 1;
+    if ($rb_errors) {
+        foreach ($rb_errors as $e) fwrite(STDERR, "ROLLBACK FAIL ALARM $e\n");
+        fwrite(STDERR, "WP TAX-KOREAN-SNIPPET9 FAIL=$fail ROLLBACK NOT VERIFIED checked=$rb_checked/$rb_total errors=" . count($rb_errors) . " manual restore required\n");
+        exit(1);
+    }
+    echo "ROLLBACK VERIFIED $rb_checked/$rb_total items (8 pages + snippet9) match pre-run snapshot (cache cleared, DB re-read)\n";
+    echo "WP TAX-KOREAN-SNIPPET9 FAIL=$fail rolled back and verified\n";
     exit(1);
 }
 echo "WP TAX-KOREAN-SNIPPET9 OK\n";
