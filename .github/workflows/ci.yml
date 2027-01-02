@@ -1,0 +1,135 @@
+name: CI
+on: [push, pull_request]
+permissions: {contents: read}
+concurrency: {group: ci-${{ github.ref }}, cancel-in-progress: true}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with: { php-version: '8.2' }
+      - name: PHP lint (all PHP in repo, incl. wp/ and root copies)
+        run: |
+          find . -path ./.git -prune -o -name '*.php' -print0 |
+            while IFS= read -r -d '' f; do php -l "$f" || exit 1; done
+      - name: Python compile (all .py)
+        run: |
+          find . -path ./.git -prune -o -name '*.py' -print0 |
+            xargs -0 python3 -m py_compile
+      - name: JS syntax (all .js)
+        run: |
+          find . -path ./.git -prune -o -name '*.js' -print0 |
+            while IFS= read -r -d '' f; do node --check "$f" || exit 1; done
+      - name: Shell syntax (all .sh)
+        run: |
+          find . -path ./.git -prune -o -name '*.sh' -print0 |
+            while IFS= read -r -d '' f; do bash -n "$f" || exit 1; done
+      - name: Stock sync tests
+        run: php wp-scripts/stock-sync-test.php
+      - name: PayPal USD tests
+        run: php wp-scripts/paypal-usd-test.php
+      - name: Frontend guards tests
+        run: php wp-scripts/frontend-guards-test.php
+      - name: PCCC OTP tests
+        run: php wp-scripts/pccc-otp-test.php
+      - name: Shopify validation Function logic test
+        run: node shopify-extensions/pccc-validation/test/run.test.mjs
+      - name: Shopify Function GraphQL sanity (native field, no attributes)
+        run: |
+          grep -q 'SHIPPING_CREDENTIAL_KR' shopify-extensions/pccc-validation/src/run.graphql
+          ! grep -q 'attribute(' shopify-extensions/pccc-validation/src/run.graphql
+          grep -q 'localizedField.SHIPPING_CREDENTIAL_KR' shopify-extensions/pccc-validation/src/run.js
+          # GPT 3dbd1f7 P1-1: CLI auto-build entry must exist
+          test -f shopify-extensions/pccc-validation/src/index.js
+          grep -q 'export { run }' shopify-extensions/pccc-validation/src/index.js
+          # GPT b5634805 P1-2: build deps must exist (package.json with
+          # @shopify/shopify_function + codegen config, schema.graphql)
+          test -f shopify-extensions/pccc-validation/package.json
+          test -f shopify-extensions/pccc-validation/schema.graphql
+          grep -q '@shopify/shopify_function' shopify-extensions/pccc-validation/package.json
+          grep -q '"codegen"' shopify-extensions/pccc-validation/package.json
+          grep -q 'SHIPPING_CREDENTIAL_KR' shopify-extensions/pccc-validation/schema.graphql
+          # GPT b5634805 P1-1: Express guard must reserve stock
+          grep -q 'lyf_stock_reserve_cart' wp-mu-plugins/lyf-paypal-usd.php
+          # GPT aa86352 P1-1: PATCH scalar country_code + UNKNOWN fail-safe
+          grep -q 'lyf_pp_norm_country' wp-mu-plugins/lyf-paypal-usd.php
+          grep -q 'lyf_pp_express_guard_patch' wp-mu-plugins/lyf-paypal-usd.php
+          # GPT aa86352 P1-2: per-attempt reservations, claim mode hooks
+          grep -q 'lyf_stock_res_find_reusable' wp-mu-plugins/lyf-stock-sync.php
+          grep -q "lyf_stock_reserve_cart('claim')" wp-mu-plugins/lyf-stock-sync.php
+          grep -q 'lyf_stock_res_rollback_entry' wp-mu-plugins/lyf-stock-sync.php
+          # GPT bd41a5b P1/P2: exact PayPal-order attempt association,
+          # lock renew, FX stale pause, deploy maintenance window
+          grep -q 'lyf_stock_res_note_paypal_order' wp-mu-plugins/lyf-stock-sync.php
+          grep -q 'lyf_stock_order_fingerprint' wp-mu-plugins/lyf-stock-sync.php
+          grep -q 'lyf_stock_lock_renew' wp-mu-plugins/lyf-stock-sync.php
+          grep -q 'lyf_pp_rate_or_fail' wp-mu-plugins/lyf-paypal-usd.php
+          grep -q 'lyf_pp_passport_patterns' wp-mu-plugins/lyf-paypal-usd.php
+          # GPT 6791bc P1/P2: open-order protection, unified passport,
+          # lock fencing during write, sequential Shopify add
+          grep -q 'lyf_stock_order_is_open' wp-mu-plugins/lyf-stock-sync.php
+          grep -q 'rollback_and_clear' deploy-20270101/deploy.sh
+          grep -q 'addOne' shopify-theme/assets/lyf-fast-checkout.js
+          ! grep -q 'preg_match(./\[A-Z\]/., \$v)' wp-mu-plugins/lyf-paypal-usd.php
+          grep -q '.maintenance' deploy-20270101/deploy.sh
+          # NOTE: real Function build needs Shopify CLI + app auth:
+          #   shopify app build / deploy -- cannot run in generic CI
+          #   without store credentials; logic test above is not a build.
+      - name: No tracked Python bytecode (GPT 3dbd1f7 P2-5)
+        run: |
+          if git ls-files | grep -E '__pycache__|\.pyc$'; then
+            echo 'tracked .pyc found'; exit 1; fi
+      - name: Deploy sync check
+        run: bash wp-scripts/check-deploy-sync.sh
+      - name: JSON templates parse
+        run: |
+          python3 - <<'PY'
+          import json,pathlib,re,sys
+          bad=0
+          for p in pathlib.Path('shopify-theme').rglob('*.json'):
+              t=re.sub(r'^/\*.*?\*/','',p.read_text(encoding='utf-8'),flags=re.S)
+              try: json.loads(t)
+              except Exception as e: print('BAD',p,e); bad+=1
+          sys.exit(1 if bad else 0)
+          PY
+      - name: Liquid tag balance + Theme Schema JSON
+        # Lightweight structural check (no Shopify CLI dependency):
+        # paired Liquid block tags must balance, and every
+        # {% schema %}...{% endschema %} body must be valid JSON with a
+        # name. This does NOT replace `shopify theme check` / a real
+        # theme publish preview.
+        run: |
+          python3 - <<'PY'
+          import json,pathlib,re,sys
+          PAIRS={'if':'endif','unless':'endunless','for':'endfor',
+                 'case':'endcase','comment':'endcomment','capture':'endcapture',
+                 'form':'endform','schema':'endschema','stylesheet':'endstylesheet',
+                 'javascript':'endjavascript','doc':'enddoc','raw':'endraw',
+                 'tablerow':'endtablerow','paginate':'endpaginate'}
+          bad=0
+          for p in sorted(pathlib.Path('shopify-theme').rglob('*.liquid')):
+              text=p.read_text(encoding='utf-8')
+              for m in re.finditer(r'{%-?\s*schema\s*-?%}(.*?){%-?\s*endschema\s*-?%}',
+                                   text,flags=re.S):
+                  try:
+                      schema=json.loads(m.group(1))
+                      if not schema.get('name'): raise ValueError('schema missing name')
+                  except Exception as e:
+                      print('BAD SCHEMA',p,e); bad+=1
+              # strip raw/comment bodies so example tags inside don't count
+              stripped=re.sub(r'{%-?\s*(raw|comment)\s*-?%}.*?{%-?\s*end\1\s*-?%}',
+                              '',text,flags=re.S)
+              stack=[]
+              for m in re.finditer(r'{%-?\s*(\w+)',stripped):
+                  tag=m.group(1)
+                  if tag in PAIRS: stack.append(tag)
+                  elif tag in PAIRS.values():
+                      if not stack or PAIRS[stack[-1]]!=tag:
+                          print('BAD LIQUID',p,'unexpected',tag,'stack',stack); bad+=1; break
+                      stack.pop()
+              else:
+                  if stack: print('BAD LIQUID',p,'unclosed',stack); bad+=1
+          print('liquid/schema check:', 'FAIL' if bad else 'PASS')
+          sys.exit(1 if bad else 0)
+          PY
