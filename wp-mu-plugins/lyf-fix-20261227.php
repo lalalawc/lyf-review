@@ -536,15 +536,25 @@ if (!function_exists('lyf_fix_render_trust')) {
         echo '<section class="lyf-trust" aria-label="trust"><div class="lyf-trust__grid">';
         foreach ($list as $item) echo '<div class="lyf-trust__item">' . esc_html($item) . '</div>';
         echo '</div>';
+        // 2027-01-02 tan: WP footer identical to Shopify footer menu
+        // (titles/order/items). KO below is byte-for-byte the Shopify
+        // footer menu; JA/EN mirror the same 8 items in translation.
+        // Third element = slug fallback when no fixed page ID is known
+        // (intellectual-property page is created by the sync script).
         $policies = array(
-            'ko' => array(array(111,'브랜드 이야기'),array(15,'배송·교환·반품'),array(114,'안전 안내'),array(19,'자주 묻는 질문'),array(17,'이용약관'),array(3,'개인정보처리방침'),array(18,'사업자 정보')),
-            'ja' => array(array(112,'ブランドストーリー'),array(50,'配送・交換・返品'),array(115,'安全に関するご注意'),array(117,'よくある質問'),array(54,'利用規約'),array(55,'プライバシーポリシー'),array(49,'特定商取引法に基づく表記')),
-            'en' => array(array(113,'Our Story'),array(51,'Shipping, Exchanges & Returns'),array(116,'Safety Information'),array(118,'FAQ'),array(52,'Terms'),array(53,'Privacy Policy'),array(119,'Business Information')),
+            'ko' => array(array(111,'브랜드 소개'),array(15,'배송 · 교환 · 반품 안내'),array(114,'안전 및 관리 안내'),array(19,'자주 묻는 질문'),array(17,'이용약관'),array(3,'개인정보 처리방침'),array(18,'사업자 정보'),array(0,'지식재산권','intellectual-property-rights')),
+            'ja' => array(array(112,'ブランド紹介'),array(50,'配送・交換・返品のご案内'),array(115,'安全・管理のご案内'),array(117,'よくある質問'),array(54,'利用規約'),array(55,'プライバシーポリシー'),array(49,'特定商取引法に基づく表記'),array(0,'知的財産権','intellectual-property-rights-ja')),
+            'en' => array(array(113,'About the Brand'),array(51,'Shipping, Exchanges & Returns'),array(116,'Safety & Care'),array(118,'FAQ'),array(52,'Terms'),array(53,'Privacy Policy'),array(119,'Business Information'),array(0,'Intellectual Property','intellectual-property-rights-en')),
         );
         $links = isset($policies[$lang]) ? $policies[$lang] : $policies['ko'];
         echo '<nav class="lyf-policy-links" aria-label="policies">';
         foreach ($links as $link) {
-            if ('publish' === get_post_status($link[0])) echo '<a href="' . esc_url(get_permalink($link[0])) . '">' . esc_html($link[1]) . '</a>';
+            $pid = (int) $link[0];
+            if (!$pid && !empty($link[2])) {
+                $page = get_page_by_path($link[2]);
+                if ($page) $pid = (int) $page->ID;
+            }
+            if ($pid && 'publish' === get_post_status($pid)) echo '<a href="' . esc_url(get_permalink($pid)) . '">' . esc_html($link[1]) . '</a>';
         }
         echo '</nav></section>';
     }
