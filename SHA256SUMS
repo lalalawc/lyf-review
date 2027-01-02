@@ -64,7 +64,7 @@ a7a46903ad5d4506022ea366f819bbc0772829684bbf56c4cf5ce0f07a9e4fcb  wp-scripts/fix
 64ed86118f59fc8952e4c81494ab21e29a250520e4271de74d7cdbf83a48f412  wp-scripts/frontend-guards-test.php
 98d8d68a63a47df90263f9106c6699d68e8a5ceaa68ae66d52c12c10d2c7c438  wp-scripts/lyf-home-multi-add.code-snippets.json
 96ef23f8fa76873ad630bbea1f5629f61e3fa9eba4d1172f212293546bd0d192  wp-scripts/lyf-korean-checkout-review-strings.code-snippets.php
-7e43d15013bf15b7dda3ef0481a157f0f6baa89cc9b829ff5cefd756def2c2d6  wp-scripts/migration-scripts-test.php
+361dbc7d85cf60548fc4b41ded2b09a9d472811eb7165a014ceae2d0a371dcfb  wp-scripts/migration-scripts-test.php
 fe9fa994ecb5944ba712ba744153a8e7b69d5df68831bb68be99e0d28eff901a  wp-scripts/patch-lyf-fix.py
 513880de84fbe68ed7e074543e44d1c8a5724c90a1adcae67b2681482391e4b3  wp-scripts/patch-topbar.py
 e9caa171dc0851dd16672f2c8c6fff44baaf0d267e6a2d4c4623a83ab3cf07d4  wp-scripts/paypal-usd-test.php
