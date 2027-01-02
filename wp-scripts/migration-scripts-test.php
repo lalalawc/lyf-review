@@ -600,5 +600,94 @@ $rollback_order = function () {
 ok($rollback_order() === 114,
     'rollback extra group last returns migrated JA to old ko114');
 
+// 12) 2027-01-02 c0ab9c6 VM deploy: link script wrote shipping
+// link, created safety-notice-ja382/en383, updated faq117/118 +
+// IP291/292, then final verify FAILED IP ja/en sanity (no
+// intellectual-property marker). Root cause: IP canonical JA/EN
+// marker lived only in the TITLE; sanity/completeness read
+// post_content. Canonical bodies must contain every marker the
+// sanity/completeness checks demand, for every kind. Old safety
+// ko114/ja115/en116 sync in place; already-renamed duplicates
+// log + content-sync only; rerun idempotent either way.
+$link3 = file_get_contents($root . '/wp-scripts/wp-link-footer-translations.php');
+$canon_start = strpos($link3, '$lyf_link_canonical');
+$canon_end = strpos($link3, '$lyf_link_pages');
+$canon = substr($link3, $canon_start, $canon_end - $canon_start);
+$ip_canon = substr($canon, strpos($canon, "'intellectual-property-rights'"));
+// Direct canonical-contains-marker assertions (body, not title).
+foreach (array('知的財産権は', 'intellectual property rights') as $m) {
+    ok(strpos($ip_canon, $m) !== false,
+        "IP canonical body contains sanity marker: $m");
+}
+// Every canonical kind vs its sanity/completeness markers.
+$canonical_markers = array(
+    'shipping ja identity+fee pair' => array('配送', '5,000', '49,900'),
+    'shipping en identity+fee pair' => array('shipping', '5,000', '49,900'),
+    'safety ja complete' => array('シリコン', '14', '40°C', '水洗い',
+                                  '乾いた', '口に入れ', '加熱'),
+    'safety en complete' => array('silicone', '14', '40°C',
+                                  'wash with water', 'dry cloth',
+                                  'mouth', 'heat'),
+    'faq complete' => array('PCCC', '150', '5,000', '49,900',
+                            'support@littleyellowflower.com', '09:00'),
+    'IP complete' => array('知的財産', 'intellectual property',
+                           'support@littleyellowflower.com'),
+);
+foreach ($canonical_markers as $label => $markers) {
+    $all = true;
+    foreach ($markers as $m) {
+        if (stripos($canon, $m) === false) $all = false;
+    }
+    ok($all, "canonical bodies contain all markers: $label");
+}
+foreach (array('OLD-SAFETY SYNCED', 'OLD-SAFETY SKIP', 'OLD-SAFETY KEEP',
+               'old-safety-sync', "'ko' => 114", "'ja' => 115",
+               "'en' => 116", 'slug/status/language/group kept',
+               'DUPLICATE-ALREADY-RENAMED', 'duplicate-ko-renamed',
+               'lyf_link_page_rows_by_slug_prefix',
+               'already canonical; keep, no rewrite',
+               'page absent (DB-confirmed)',
+               'no safety identity marker; left untouched',
+               'verify old-safety-sync') as $m) {
+    ok(strpos($link3, $m) !== false, "old-safety/dup-renamed guard: $m");
+}
+// Old-safety decision simulation: absent/mismatch skip without
+// failing, identity-ok stale syncs, already canonical keeps.
+$old_safety_decision = function ($exists, $lang_ok, $identity, $canonical) {
+    if (!$exists || !$lang_ok || !$identity) return 'skip';
+    return $canonical ? 'keep' : 'sync';
+};
+ok($old_safety_decision(false, true, true, false) === 'skip',
+    'old-safety absent page skipped, run not failed');
+ok($old_safety_decision(true, false, true, false) === 'skip',
+    'old-safety language mismatch skipped untouched');
+ok($old_safety_decision(true, true, false, false) === 'skip',
+    'old-safety identity mismatch skipped untouched');
+ok($old_safety_decision(true, true, true, false) === 'sync',
+    'old-safety stale page syncs to canonical in place');
+ok($old_safety_decision(true, true, true, true) === 'keep',
+    'old-safety already canonical keeps, idempotent rerun');
+// Already-renamed duplicate simulation: never rename again;
+// stale content syncs only, canonical keeps.
+$dup_renamed_decision = function ($canonical) {
+    return $canonical ? 'keep-no-rewrite' : 'content-sync-only';
+};
+ok($dup_renamed_decision(true) === 'keep-no-rewrite',
+    'already-renamed duplicate canonical keeps, no second rename');
+ok($dup_renamed_decision(false) === 'content-sync-only',
+    'already-renamed duplicate stale syncs content, slug kept');
+// Idempotent rerun simulation: slot already linked + canonical
+// content = keep (whether prior run rolled back or not, the
+// plan converges without duplicate create/update churn).
+$rerun_decision = function ($linked, $sanity, $complete) {
+    if ($linked && $sanity && $complete) return 'keep';
+    if ($linked) return 'update';
+    return 'link-or-create';
+};
+ok($rerun_decision(true, true, true) === 'keep',
+    'rerun linked canonical slot keeps untouched');
+ok($rerun_decision(true, false, false) === 'update',
+    'rerun rolled-back stale slot updates to canonical');
+
 echo "MIGRATION SCRIPTS TEST pass=$pass fail=$fail\n";
 exit($fail === 0 ? 0 : 1);

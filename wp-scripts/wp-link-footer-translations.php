@@ -67,6 +67,33 @@
 // migration from old ko114 with old page content synced, IP
 // duplicate-KO resolution (publish + canonical-content page wins,
 // duplicates renamed + content-synced, never silently wrong).
+//
+// 2027-01-02 VM deploy of c0ab9c6: deploy OK (backup
+// backups-deploy-20270102-092255), this script wrote shipping
+// link 50/51, created safety-notice-ja id=382 / -en id=383 (old
+// ja115/en116 refused: old ko114 not validated as old safety
+// page), updated faq ja117/en118 and IP ja291/en292, linked IP
+// group ko290/ja291/en292 -- then final verify FAILED on IP
+// ja/en: content sanity rejected, no intellectual-property
+// marker. Root cause: the IP canonical JA/EN bodies carried the
+// marker only in the TITLE (知的財産権について / Intellectual
+// Property); sanity/completeness read post_content, whose body
+// said only 権利 / "the rights". Canonical bodies now contain
+// 知的財産権 / "intellectual property rights" in the body itself.
+// All other canonical bodies were rechecked marker-by-marker
+// against lyf_link_sanity + lyf_link_complete (shipping fee
+// pairs, safety, faq, about brand sentence, privacy identity).
+// Rerun is idempotent whether the c0ab9c6 run rolled back or
+// not: correct slots keep, stale slots update, created safety
+// pages are found by slug and kept. Old safety pages ko114 /
+// ja115 / en116 (still visitor-visible with old content when
+// not migrated) are content-synced to canonical in place,
+// slug/status/language/group kept, logged OLD-SAFETY SYNCED;
+// absent or identity-mismatched pages are logged OLD-SAFETY
+// SKIP and do not fail the run (query failure still fails
+// closed). Already-renamed duplicate pages (<slug>-dup-<id>)
+// are logged DUPLICATE-ALREADY-RENAMED and only content-synced
+// if stale -- never renamed again.
 if (!defined('ABSPATH')) { fwrite(STDERR, "run via wp eval-file\n"); exit(1); }
 
 function lyf_link_db_get_var($sql, &$err) {
@@ -142,6 +169,17 @@ function lyf_link_cleaned_ko($slug) {
         || !is_string($data[$slug]['body']) || trim($data[$slug]['body']) === '')
         return null;
     return array('title' => $data[$slug]['title'], 'body' => $data[$slug]['body']);
+}
+// Pages whose slug starts with a prefix (already-renamed
+// duplicates <slug>-dup-<id>): rows, or null only on query
+// failure ($err set). Empty array = DB-confirmed none.
+function lyf_link_page_rows_by_slug_prefix($prefix, &$err) {
+    global $wpdb;
+    return lyf_link_db_get_results($wpdb->prepare(
+        "SELECT ID, post_title, post_content, post_status, post_name"
+        . " FROM {$wpdb->posts} WHERE post_name LIKE %s"
+        . " AND post_type='page' ORDER BY ID ASC",
+        $wpdb->esc_like($prefix) . '%'), $err);
 }
 function lyf_link_page_row_by_id($pid, &$err) {
     global $wpdb;
@@ -333,11 +371,11 @@ $lyf_link_canonical = array(
     'intellectual-property-rights' => array(
         'ja' => array(
             'title' => '知的財産権について',
-            'body' => '<p>別途表示がない限り、本ウェブサイトのオリジナルコンテンツ（文言、製品写真、動画、デザイン等）に関する権利は、이야기 속 작은 노란꽃または正当な権利者に帰属します。事前の書面による許可なく、複製、配布、商業的利用はできません。</p><p>権利侵害が疑われる場合は、注文情報と根拠資料を添えて support@littleyellowflower.com までご連絡ください。確認後、営業日以内に回答いたします。</p>',
+            'body' => '<p>別途表示がない限り、本ウェブサイトのオリジナルコンテンツ（文言、製品写真、動画、デザイン等）に関する知的財産権は、이야기 속 작은 노란꽃または正当な権利者に帰属します。事前の書面による許可なく、複製、配布、商業的利用はできません。</p><p>権利侵害が疑われる場合は、注文情報と根拠資料を添えて support@littleyellowflower.com までご連絡ください。確認後、営業日以内に回答いたします。</p>',
         ),
         'en' => array(
             'title' => 'Intellectual Property',
-            'body' => '<p>Unless otherwise indicated, the rights to the original content on this website (text, product photos, videos, designs, etc.) belong to 이야기 속 작은 노란꽃 or the legitimate rights holder. Reproduction, distribution, or commercial use without prior written permission is not allowed.</p><p>If you suspect an infringement, please contact support@littleyellowflower.com with your order information and supporting materials. We will reply within one business day after review.</p>',
+            'body' => '<p>Unless otherwise indicated, the intellectual property rights to the original content on this website (text, product photos, videos, designs, etc.) belong to 이야기 속 작은 노란꽃 or the legitimate rights holder. Reproduction, distribution, or commercial use without prior written permission is not allowed.</p><p>If you suspect an infringement, please contact support@littleyellowflower.com with your order information and supporting materials. We will reply within one business day after review.</p>',
         ),
     ),
 );
@@ -703,6 +741,142 @@ foreach ($lyf_link_pages as $slug => $old_ids) {
             $errors[] = "$slug $lang translation unresolved, no usable candidate and no canonical body in this script; refusing to invent a partial translation";
         }
     }
+
+    // Already-renamed duplicates from an earlier run
+    // (<slug>-dup-<id>, e.g. IP ko376): log their state explicitly
+    // and content-sync only if stale. Never rename again, never
+    // error just because the rename already happened (idempotent
+    // rerun after a partial/rolled-back run either way).
+    $err = '';
+    $dup_rows = lyf_link_page_rows_by_slug_prefix($slug . '-dup-', $err);
+    if ($err !== '' || $dup_rows === null) {
+        $errors[] = "$slug already-renamed duplicate lookup query failed: $err";
+    } else {
+        foreach ($dup_rows as $r) {
+            $rid = (int) $r->ID;
+            if (in_array($r->post_status, array('trash', 'auto-draft', 'inherit'), true))
+                continue;
+            $rl = pll_get_post_language($rid);
+            echo "DUPLICATE-ALREADY-RENAMED $slug id=$rid slug={$r->post_name}"
+                . " status={$r->post_status} polylang=" . ($rl ?: 'none') . "\n";
+            if ($rl && $rl !== 'ko') {
+                echo "DUPLICATE-ALREADY-RENAMED $slug id=$rid language $rl; content left untouched\n";
+                continue;
+            }
+            if (!$cleaned_ko) {
+                echo "DUPLICATE-ALREADY-RENAMED $slug id=$rid no cleaned canonical; content left untouched\n";
+                continue;
+            }
+            if ($r->post_title === $cleaned_ko['title']
+                && hash_equals(hash('sha256', $r->post_content),
+                               hash('sha256', $cleaned_ko['body']))) {
+                echo "DUPLICATE-ALREADY-RENAMED $slug id=$rid already canonical; keep, no rewrite\n";
+                continue;
+            }
+            if (isset($snapshot[$slug]['extra_pages'][$rid])) continue;
+            $snapshot[$slug]['extra_pages'][$rid] = array(
+                'ID' => $rid, 'slug' => $r->post_name,
+                'title' => $r->post_title, 'content' => $r->post_content,
+                'status' => $r->post_status, 'language' => $rl ?: '',
+                'role' => 'duplicate-ko-renamed');
+            $dup_group = (array) pll_get_post_translations($rid);
+            if ($dup_group) $snapshot[$slug]['extra_groups'][$rid] = $dup_group;
+            $plans[$slug]['extra_actions'][] = array(
+                'kind' => 'duplicate-ko-renamed', 'id' => $rid);
+            echo "PLAN $slug duplicate-ko-renamed id=$rid slug {$r->post_name} kept"
+                . " + content-sync canonical (stale duplicate content)\n";
+        }
+    }
+
+    // Old safety pages ko114 / ja115 / en116: when JA/EN were not
+    // migrated into the safety-notice group (VM c0ab9c6: old ko114
+    // failed old-safety validation, safety-notice-ja/en were
+    // created instead), the old trio stays visitor-visible with
+    // old content. Sync each in place to its language canonical
+    // (ko = cleaned safety-notice, ja/en = canonical safety
+    // translation), keeping slug/status/language/original group,
+    // never deleting. Absent or identity-mismatched pages are
+    // logged OLD-SAFETY SKIP and do not fail the run; a query
+    // failure still fails closed (never read as absent).
+    if ($slug === 'safety-notice') {
+        $old_safety_ids = array('ko' => 114, 'ja' => 115, 'en' => 116);
+        foreach ($old_safety_ids as $olang => $oid) {
+            if ($oid === $ko_id || in_array($oid, $duplicate_ids, true)) {
+                echo "OLD-SAFETY SKIP id=$oid lang=$olang is the chosen ko/duplicate page\n";
+                continue;
+            }
+            $is_slot = false;
+            foreach (array('ja', 'en') as $l) {
+                if (isset($plans[$slug]['slots'][$l]['id'])
+                    && (int) $plans[$slug]['slots'][$l]['id'] === $oid)
+                    $is_slot = true;
+            }
+            if ($is_slot) {
+                echo "OLD-SAFETY SKIP id=$oid lang=$olang already the planned $olang slot page\n";
+                continue;
+            }
+            if (isset($snapshot[$slug]['extra_pages'][$oid])) {
+                echo "OLD-SAFETY SKIP id=$oid lang=$olang already planned as extra page sync\n";
+                continue;
+            }
+            $err = '';
+            $orow = lyf_link_page_row_by_id($oid, $err);
+            if ($err !== '') {
+                $errors[] = "old-safety id=$oid lang=$olang lookup query failed: $err";
+                continue;
+            }
+            if (!$orow) {
+                echo "OLD-SAFETY SKIP id=$oid lang=$olang page absent (DB-confirmed)\n";
+                continue;
+            }
+            $opl = pll_get_post_language($oid);
+            if ($opl && $opl !== $olang) {
+                echo "OLD-SAFETY SKIP id=$oid lang=$olang slug={$orow->post_name}"
+                    . " polylang=$opl language mismatch; left untouched\n";
+                continue;
+            }
+            if (in_array($orow->post_name, $lyf_link_old_brand_slugs, true)) {
+                echo "OLD-SAFETY SKIP id=$oid lang=$olang slug={$orow->post_name} is old brand slug; left untouched\n";
+                continue;
+            }
+            $identity_text = $orow->post_title . "\n" . $orow->post_content;
+            $identity = false;
+            foreach (array('안전', '安全', 'safety', '실리콘', 'シリコン',
+                           'silicone', '14') as $marker) {
+                if (stripos($identity_text, $marker) !== false) { $identity = true; break; }
+            }
+            if (!$identity) {
+                echo "OLD-SAFETY SKIP id=$oid lang=$olang slug={$orow->post_name}"
+                    . " no safety identity marker; left untouched\n";
+                continue;
+            }
+            $target = ($olang === 'ko') ? $cleaned_ko
+                : (isset($lyf_link_canonical['safety-notice'][$olang])
+                   ? $lyf_link_canonical['safety-notice'][$olang] : null);
+            if (!$target) {
+                $errors[] = "old-safety id=$oid lang=$olang canonical safety content missing; refusing partial sync";
+                continue;
+            }
+            if ($orow->post_title === $target['title']
+                && hash_equals(hash('sha256', $orow->post_content),
+                               hash('sha256', $target['body']))) {
+                echo "OLD-SAFETY KEEP id=$oid lang=$olang slug={$orow->post_name} already canonical\n";
+                continue;
+            }
+            $snapshot[$slug]['extra_pages'][$oid] = array(
+                'ID' => $oid, 'slug' => $orow->post_name,
+                'title' => $orow->post_title, 'content' => $orow->post_content,
+                'status' => $orow->post_status, 'language' => $opl ?: '',
+                'role' => 'old-safety-sync');
+            $ogroup = (array) pll_get_post_translations($oid);
+            if ($ogroup) $snapshot[$slug]['extra_groups'][$oid] = $ogroup;
+            $plans[$slug]['extra_actions'][] = array(
+                'kind' => 'old-safety-sync', 'id' => $oid, 'lang' => $olang);
+            echo "PLAN safety-notice old-safety-sync id=$oid lang=$olang"
+                . " slug={$orow->post_name} status={$orow->post_status}"
+                . " content -> canonical, slug/status/language/group kept\n";
+        }
+    }
 }
 if ($errors) {
     foreach ($errors as $e) fwrite(STDERR, "PREFLIGHT FAIL $e\n");
@@ -855,16 +1029,23 @@ foreach ($plans as $slug => $plan) {
     // the canonical source; missing cleaned entry fails the run.
     foreach ((array) $plan['extra_actions'] as $extra) {
         $epid = (int) $extra['id'];
-        $cleaned_ko = lyf_link_cleaned_ko($slug);
-        if (!$cleaned_ko) {
-            $fail[] = "extra {$extra['kind']} $slug id=$epid cleaned.json canonical missing; refusing partial sync";
+        // Old-safety JA/EN pages sync to their language canonical;
+        // every other extra action syncs to the cleaned KO body.
+        $target = null;
+        if ($extra['kind'] === 'old-safety-sync'
+            && isset($extra['lang']) && $extra['lang'] !== 'ko'
+            && isset($lyf_link_canonical[$slug][$extra['lang']]))
+            $target = $lyf_link_canonical[$slug][$extra['lang']];
+        if (!$target) $target = lyf_link_cleaned_ko($slug);
+        if (!$target) {
+            $fail[] = "extra {$extra['kind']} $slug id=$epid canonical content missing; refusing partial sync";
             continue;
         }
         $snap_page = isset($snapshot[$slug]['extra_pages'][$epid])
             ? $snapshot[$slug]['extra_pages'][$epid] : null;
         $update = array('ID' => $epid,
-            'post_title' => $cleaned_ko['title'],
-            'post_content' => $cleaned_ko['body']);
+            'post_title' => $target['title'],
+            'post_content' => $target['body']);
         if ($extra['kind'] === 'duplicate-ko') {
             $update['post_name'] = $extra['new_slug'];
             if ($snap_page) $update['post_status'] = $snap_page['status'];
@@ -880,7 +1061,10 @@ foreach ($plans as $slug => $plan) {
         clean_post_cache($epid);
         echo "EXTRA {$extra['kind']} $slug id=$epid done"
             . ($extra['kind'] === 'duplicate-ko' ? " slug -> {$extra['new_slug']}" : '')
-            . " content=cleaned-canonical\n";
+            . " content=canonical\n";
+        if ($extra['kind'] === 'old-safety-sync')
+            echo "OLD-SAFETY SYNCED id=$epid lang={$extra['lang']}"
+                . ' slug/status/language/group kept' . "\n";
     }
     foreach (array('ja', 'en') as $lang) {
         $slot = $plan['slots'][$lang];
@@ -972,18 +1156,36 @@ if (!$fail) {
         // old safety KO / chosen KO carry cleaned canonical content.
         foreach ((array) $plan['extra_actions'] as $extra) {
             $epid = (int) $extra['id'];
-            $cleaned_ko = lyf_link_cleaned_ko($slug);
+            $target = null;
+            if ($extra['kind'] === 'old-safety-sync'
+                && isset($extra['lang']) && $extra['lang'] !== 'ko'
+                && isset($lyf_link_canonical[$slug][$extra['lang']]))
+                $target = $lyf_link_canonical[$slug][$extra['lang']];
+            if (!$target) $target = lyf_link_cleaned_ko($slug);
             $err = '';
             $erow = lyf_link_db_get_row($GLOBALS['wpdb']->prepare(
                 "SELECT post_title, post_content, post_status, post_name FROM {$GLOBALS['wpdb']->posts} WHERE ID=%d",
                 $epid), $err);
             if ($err !== '') { $fail[] = "verify extra {$extra['kind']} $slug id=$epid readback query failed: $err"; continue; }
             if (!$erow) { $fail[] = "verify extra {$extra['kind']} $slug id=$epid missing in DB"; continue; }
-            if (!$cleaned_ko || $erow->post_title !== $cleaned_ko['title']
-                || !hash_equals(hash('sha256', $erow->post_content), hash('sha256', $cleaned_ko['body'])))
-                $fail[] = "verify extra {$extra['kind']} $slug id=$epid content != cleaned canonical";
+            if (!$target || $erow->post_title !== $target['title']
+                || !hash_equals(hash('sha256', $erow->post_content), hash('sha256', $target['body'])))
+                $fail[] = "verify extra {$extra['kind']} $slug id=$epid content != canonical";
             if ($extra['kind'] === 'duplicate-ko' && $erow->post_name !== $extra['new_slug'])
                 $fail[] = "verify duplicate-ko $slug id=$epid slug {$erow->post_name} != {$extra['new_slug']}";
+            if ($extra['kind'] === 'old-safety-sync') {
+                $snap_page = isset($snapshot[$slug]['extra_pages'][$epid])
+                    ? $snapshot[$slug]['extra_pages'][$epid] : null;
+                if ($snap_page && ($erow->post_name !== $snap_page['slug']
+                    || $erow->post_status !== $snap_page['status']))
+                    $fail[] = "verify old-safety-sync id=$epid slug/status not kept";
+                if (isset($extra['lang']) && $extra['lang'] !== 'ko') {
+                    $why = ''; $fee_ok = true;
+                    if (!lyf_link_sanity($slug, $extra['lang'], $erow->post_content, $why, $fee_ok)
+                        || !lyf_link_complete($slug, $extra['lang'], $erow->post_content))
+                        $fail[] = "verify old-safety-sync id=$epid lang={$extra['lang']} markers incomplete";
+                }
+            }
             echo "VERIFIED extra {$extra['kind']} $slug id=$epid slug={$erow->post_name} status={$erow->post_status}\n";
         }
     }

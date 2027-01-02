@@ -180,3 +180,10 @@ Production acceptance still open: Function deploy/enable/bypass, PayPal capture/
 - ⚠️ a10f2af 已部署 VM（deploy OK 备份 backups-deploy-20270102-091135），link 脚本预检退出1零写入：about ko173/ja377/en378 keep；shipping ko176、ja50/en51 可 link；safety ko175、ja115/en116 在旧组 ko114 被拒抢页计划 create；faq ko19 组 ja117/en118 已关联但内容过期缺 PCCC/14 且无 FAQ canonical 停摆；privacy ko3/ja55/en53 keep；IP 源 ko290 组 ja291/en292 过期，韩文同步写 id=376，同 slug 重复 KO 页。
 - ✅ 源头已修：FAQ 日英 canonical 全文（忠实 cleaned 韩文：150美元、PCCC+护照格式句、出库1–2/运输5–10、韩国运费₩5,000/满₩49,900、禁水洗、7天质量退款免退回+开箱视频、变心未拆封、KC未认证明示、无香、support@ 09:00-18:00 KST），已关联过期 faq/IP 原地 update 不建重复页；safety 日英从校验过的旧 ko114 组迁移、旧页内容同步新版、过期 update canonical，不建 safety-notice-ja/en；同 slug 重复 KO 页全列（id/status/语言/哈希）、publish+canonical 内容优先选源、重复页改名 <slug>-dup-<id>+内容同步、IP 选中 KO 同步 canonical、无 publish KO fail-closed 列清不猜；完整性标记（faq PCCC/150/5,000/49,900/support@/09:00、IP support@、safety 硅胶/14/40°C/禁水洗/干布）防身份 sanity 放行过期页；shipping link 50/51 不变；备份先写回读、回滚删新建/恢复槽位+extra+KO 页与原翻译组（extra 组最后恢复）、DB 回读、查询失败≠不存在、报警 exit1。
 - ⏳ 本轮提交尚未部署，待父代理 VM 重跑 link→footer→清缓存→三语访客复核。
+
+## Footer link IP-verify repair (2027-01-02, after c0ab9c6)
+- ⚠️ c0ab9c6 已部署 VM（deploy OK 备份 backups-deploy-20270102-092255），link 脚本已写入 shipping link 50/51、新建 safety-notice-ja382/en383（旧115/116 因旧 ko114 未通过校验被拒）、update faq117/118 与 IP291/292、IP 组 290/291/292，但末尾 verify IP 日英 sanity 失败退出1；footer/清缓存/访客复核未跑。
+- ✅ 根因：IP canonical 日英 marker 只在标题（知的財産権について/Intellectual Property），sanity/完整性读 post_content 正文只有権利/the rights。canonical 正文已补知的財産権/intellectual property rights；其余 canonical（shipping 数字对/safety/faq/about 品牌句/privacy）逐 marker 复核一致。
+- ✅ 旧安全页 ko114/ja115/en116 原地内容同步对应语言 canonical（韩 cleaned safety-notice、日英 canonical 安全译文），保留 slug/status/语言/原组不删页，日志 OLD-SAFETY SYNCED；不存在/身份或语言不符日志 OLD-SAFETY SKIP 不 fail 全脚本（查询失败仍 fail-closed）；已 canonical 日志 KEEP。备份/回滚/回读覆盖。
+- ✅ 已改名重复页（<slug>-dup-<id>，如 IP ko376）日志 DUPLICATE-ALREADY-RENAMED 明示 id/slug/status/语言，过期只同步内容不重复改名，canonical 不重写；无论 c0ab9c6 那轮回滚与否重跑幂等。
+- ⏳ 本轮提交尚未部署，待父代理 VM 重跑 link→footer→清缓存→三语访客复核。
