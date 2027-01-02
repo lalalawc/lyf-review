@@ -184,11 +184,11 @@ if (!function_exists('lyf_fix_render_topbar')) {
         $thresholds = lyf_fix_get_thresholds();
 
         /* Banner must carry BOTH segments (2026-12-31 v2): dispatch
-           1-2 business days + transit 5-12 business days, not transit only. */
+           1-2 business days + transit 5-10 business days, not transit only. */
         $bar = array(
-            'ko' => sprintf('주문 후 1–2영업일 이내 출고 · 배송 5–12영업일 · %s원 이상 무료배송 · 만 14세 이상 성인용 · 150달러 이하 주문은 일반적으로 관부가세 면제 · PCCC 필수 안내', lyf_fix_format_amount($thresholds['KRW'])),
-            'ja' => sprintf('ご注文後1–2営業日以内に発送 · 配送5–12営業日 · %s円以上で送料無料 · 14歳以上対象 · 150米ドル以下のご注文は通常、関税・付加価値税が免除されます', lyf_fix_format_amount($thresholds['JPY'])),
-            'en' => sprintf('Ships in 1–2 business days · Delivery 5–12 business days · Free shipping on orders $%s+ · Ages 14+ · Orders up to US$150 are generally exempt from customs duty and VAT', lyf_fix_format_amount($thresholds['USD'])),
+            'ko' => sprintf('주문 후 1–2영업일 이내 출고 · 배송 5–10영업일 · %s원 이상 무료배송 · 만 14세 이상 성인용 · 150달러 이하 주문은 일반적으로 관부가세 면제 · PCCC 필수 안내', lyf_fix_format_amount($thresholds['KRW'])),
+            'ja' => sprintf('ご注文後1–2営業日以内に発送 · 配送5–10営業日 · %s円以上で送料無料 · 14歳以上対象 · 150米ドル以下のご注文は通常、関税・付加価値税が免除されます', lyf_fix_format_amount($thresholds['JPY'])),
+            'en' => sprintf('Ships in 1–2 business days · Delivery 5–10 business days · Free shipping on orders $%s+ · Ages 14+ · Orders up to US$150 are generally exempt from customs duty and VAT', lyf_fix_format_amount($thresholds['USD'])),
         );
         $nav_labels = array(
             'ko' => '언어 선택',
@@ -528,9 +528,9 @@ if (!function_exists('lyf_fix_render_trust')) {
         $done = true;
         $lang = function_exists('lyf_fix_current_lang') ? lyf_fix_current_lang() : 'ko';
         $items = array(
-            'ko' => array('만 14세 이상', '식품이 아닙니다', '출고 1–2영업일 · 배송 5–12영업일', '₩49,900 이상 무료배송'),
-            'ja' => array('14歳以上対象', '食品ではありません', '発送1–2営業日 · 配送5–12営業日', '¥6,000以上送料無料'),
-            'en' => array('Ages 14+', 'Not food', 'Ships in 1–2 business days · Delivery 5–12 business days', 'Free shipping on orders $50+'),
+            'ko' => array('만 14세 이상', '식품이 아닙니다', '출고 1–2영업일 · 배송 5–10영업일', '₩49,900 이상 무료배송'),
+            'ja' => array('14歳以上対象', '食品ではありません', '発送1–2営業日 · 配送5–10営業日', '¥6,000以上送料無料'),
+            'en' => array('Ages 14+', 'Not food', 'Ships in 1–2 business days · Delivery 5–10 business days', 'Free shipping on orders $50+'),
         );
         $list = isset($items[$lang]) ? $items[$lang] : $items['ko'];
         echo '<section class="lyf-trust" aria-label="trust"><div class="lyf-trust__grid">';
@@ -789,9 +789,9 @@ add_filter('gettext', function($translated,$text,$domain){
 if (!function_exists('lyf_benchmark_hero_trust_html')) {
 function lyf_benchmark_hero_trust_html($lang) {
     $items = array(
-        'ko' => array('실리콘 말랑이 · 쫀득한 촉감 · 슬로우 리턴 · 성인용 · 만 14세 이상', '주문 후 1–2 영업일 이내 출고 · 배송 5–12 영업일', '₩49,900 이상 무료배송'),
-        'ja' => array('シリコン もちもち · 大人向け · 14歳以上', 'ご注文後1–2営業日以内に発送 · 配送5–12営業日', '¥6,000以上で送料無料'),
-        'en' => array('Silicone squishy · slow rebound · for adults · Ages 14+', 'Ships in 1–2 business days · Delivery 5–12 business days', 'Free shipping on orders $50+'),
+        'ko' => array('실리콘 말랑이 · 쫀득한 촉감 · 슬로우 리턴 · 성인용 · 만 14세 이상', '주문 후 1–2 영업일 이내 출고 · 배송 5–10 영업일', '₩49,900 이상 무료배송'),
+        'ja' => array('シリコン もちもち · 大人向け · 14歳以上', 'ご注文後1–2営業日以内に発送 · 配送5–10営業日', '¥6,000以上で送料無料'),
+        'en' => array('Silicone squishy · slow rebound · for adults · Ages 14+', 'Ships in 1–2 business days · Delivery 5–10 business days', 'Free shipping on orders $50+'),
     );
     $list = $items[$lang] ?? $items['ko'];
     $html = '<ul class="lyf-hero-trust" aria-label="trust">';
@@ -850,9 +850,9 @@ add_action('woocommerce_after_single_product_summary', function () {
         ? (string) $weight . ($weight_unit !== '' ? ' ' . $weight_unit : '') : '';
     $material = $product->get_meta('_lyf_material');
     $t = array(
-      'ko' => array('말랑한 휴식을 위한 안내','손끝의 감촉','쫀득한 촉감의 실리콘 말랑이로, 천천히 눌렀다 놓으면 슬로우 리턴으로 부드럽게 되돌아오는 감촉을 일상 속 짧은 휴식 시간에 즐겨보세요. 강한 힘으로 비틀거나 뾰족한 물건으로 누르지 마세요.','소재 안내','실리콘 소재 · 무향입니다. 특정 효능을 약속하는 제품이 아니며, 성인용 스퀴시로 만 14세 이상을 대상으로 합니다.','크기 · 무게','크기: %s / 무게: %s','추후 업데이트 예정','관리 방법','사용 후에는 마른 부드러운 천으로 가볍게 닦아 주세요. 물에 담그거나 물로 세척하지 마세요. 직사광선과 고온을 피하고, 날카로운 물건과 분리해 보관하세요.','자주 묻는 질문','Q. 누가 사용할 수 있나요?','A. 성인용 스퀴시로 만 14세 이상을 대상으로 합니다.','Q. 배송은 얼마나 걸리나요?','A. 주문 후 1–2 영업일 이내 출고되며, 배송에는 5–12 영업일이 걸립니다. ₩49,900 이상 주문 시 무료배송입니다.','Q. 향이 있나요?','A. 무향 제품입니다.','Q. 크기와 무게는 어디서 확인하나요?','A. 실측 데이터가 준비되면 이 페이지에 업데이트합니다.','함께 담기 좋은 조합','하나씩 고르거나 세트로 담아 책상 위와 가방 속, 선물용으로 나누어 즐겨보세요.','다른 제품 보러 가기'),
-      'ja' => array('やわらかな休息のためのご案内','手ざわり','シリコン もちもちで、ゆっくり押して離すとやわらかく戻る感触を日常の短い休息時間にお楽しみください。強くねじったり、尖ったもので押したりしないでください。','素材について','シリコーン素材 · 無香料です。特定の効果を約束するものではなく、大人向けスクイーズとして14歳以上を対象としています。','サイズ · 重さ','サイズ: %s / 重さ: %s','今後更新予定','お手入れ','使用後は乾いた柔らかい布で軽く拭いてください。水に浸けたり水で洗ったりしないでください。直射日光と高温を避け、鋭利なものと分けて保管してください。','よくある質問','Q. 対象年齢は？','A. 大人向けスクイーズで、14歳以上を対象としています。','Q. 配送にはどのくらいかかりますか？','A. ご注文後1–2営業日以内に発送し、配送には5–12営業日かかります。¥6,000以上のご注文で送料無料です。','Q. 香りはありますか？','A. 無香料です。','Q. サイズと重さはどこで確認できますか？','A. 実測データが用意でき次第、このページを更新します。','おすすめの組み合わせ','単品で選んだり、セットでデスクやバッグ、ギフト用に分けてお楽しみください。','他の商品を見る'),
-      'en' => array('A guide to soft rest','How it feels','Press slowly and let go to enjoy the silicone squishy slow rebound feel during a short break in your day. Do not twist forcefully or press with sharp objects.','Materials','Silicone · Unscented. This product does not promise any specific effect and is a squishy for adults, for ages 14+.','Size · Weight','Size: %s / Weight: %s','To be updated','Care','After use, wipe gently with a dry soft cloth. Do not soak or wash with water. Keep away from direct sunlight, high heat and sharp objects.','FAQ','Q. Who is it for?','A. It is a squishy for adults, for ages 14+.','Q. How long does delivery take?','A. Orders ship in 1–2 business days and delivery takes 5–12 business days. Free shipping on orders $50+.','Q. Is it scented?','A. No, it is unscented.','Q. Where can I check the size and weight?','A. This page will be updated once measured data is available.','Pairs well with','Choose one, or pick a set to keep at your desk, in your bag, or as a gift.','Browse more products'),
+      'ko' => array('말랑한 휴식을 위한 안내','손끝의 감촉','쫀득한 촉감의 실리콘 말랑이로, 천천히 눌렀다 놓으면 슬로우 리턴으로 부드럽게 되돌아오는 감촉을 일상 속 짧은 휴식 시간에 즐겨보세요. 강한 힘으로 비틀거나 뾰족한 물건으로 누르지 마세요.','소재 안내','실리콘 소재 · 무향입니다. 특정 효능을 약속하는 제품이 아니며, 성인용 스퀴시로 만 14세 이상을 대상으로 합니다.','크기 · 무게','크기: %s / 무게: %s','추후 업데이트 예정','관리 방법','사용 후에는 마른 부드러운 천으로 가볍게 닦아 주세요. 물에 담그거나 물로 세척하지 마세요. 직사광선과 고온을 피하고, 날카로운 물건과 분리해 보관하세요.','자주 묻는 질문','Q. 누가 사용할 수 있나요?','A. 성인용 스퀴시로 만 14세 이상을 대상으로 합니다.','Q. 배송은 얼마나 걸리나요?','A. 주문 후 1–2 영업일 이내 출고되며, 배송에는 5–10 영업일이 걸립니다. ₩49,900 이상 주문 시 무료배송입니다.','Q. 향이 있나요?','A. 무향 제품입니다.','Q. 크기와 무게는 어디서 확인하나요?','A. 실측 데이터가 준비되면 이 페이지에 업데이트합니다.','함께 담기 좋은 조합','하나씩 고르거나 세트로 담아 책상 위와 가방 속, 선물용으로 나누어 즐겨보세요.','다른 제품 보러 가기'),
+      'ja' => array('やわらかな休息のためのご案内','手ざわり','シリコン もちもちで、ゆっくり押して離すとやわらかく戻る感触を日常の短い休息時間にお楽しみください。強くねじったり、尖ったもので押したりしないでください。','素材について','シリコーン素材 · 無香料です。特定の効果を約束するものではなく、大人向けスクイーズとして14歳以上を対象としています。','サイズ · 重さ','サイズ: %s / 重さ: %s','今後更新予定','お手入れ','使用後は乾いた柔らかい布で軽く拭いてください。水に浸けたり水で洗ったりしないでください。直射日光と高温を避け、鋭利なものと分けて保管してください。','よくある質問','Q. 対象年齢は？','A. 大人向けスクイーズで、14歳以上を対象としています。','Q. 配送にはどのくらいかかりますか？','A. ご注文後1–2営業日以内に発送し、配送には5–10営業日かかります。¥6,000以上のご注文で送料無料です。','Q. 香りはありますか？','A. 無香料です。','Q. サイズと重さはどこで確認できますか？','A. 実測データが用意でき次第、このページを更新します。','おすすめの組み合わせ','単品で選んだり、セットでデスクやバッグ、ギフト用に分けてお楽しみください。','他の商品を見る'),
+      'en' => array('A guide to soft rest','How it feels','Press slowly and let go to enjoy the silicone squishy slow rebound feel during a short break in your day. Do not twist forcefully or press with sharp objects.','Materials','Silicone · Unscented. This product does not promise any specific effect and is a squishy for adults, for ages 14+.','Size · Weight','Size: %s / Weight: %s','To be updated','Care','After use, wipe gently with a dry soft cloth. Do not soak or wash with water. Keep away from direct sunlight, high heat and sharp objects.','FAQ','Q. Who is it for?','A. It is a squishy for adults, for ages 14+.','Q. How long does delivery take?','A. Orders ship in 1–2 business days and delivery takes 5–10 business days. Free shipping on orders $50+.','Q. Is it scented?','A. No, it is unscented.','Q. Where can I check the size and weight?','A. This page will be updated once measured data is available.','Pairs well with','Choose one, or pick a set to keep at your desk, in your bag, or as a gift.','Browse more products'),
     );
     $x = $t[$lang] ?? $t['ko'];
     if (!$material) $material = $x[4];

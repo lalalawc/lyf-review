@@ -6,7 +6,7 @@
 f1a3de56b212b73040c1c742b23ba05eb3ab342e5919933d84ebf4767d3d8645  ci/ci.yml.example
 8d2229886beb7da6e83e5d6f5f8a9caee32f0a84a9083cc7e3abbb1bdd1c6cf8  deploy-20270101/README.md
 d4e43813241ccc4c623f5610e33f9767e60e1590df4fc6536325aaef77a91765  deploy-20270101/deploy.sh
-cea2a29cb794c54318bd3aa449f5a27b68a929ca1d459cd1f493f53d1bb5ab9e  shopify/shopify-apply.py
+0dd221815e7ef0186f7dcdcae253ab3cea91c24c0dbe0c20c58644f5d98c448d  shopify/shopify-apply.py
 5611dcefe00ffba9dd8d1d5edf488839e3c094055e296489340afe7c2403ce3a  shopify/shopify-pages-source.py
 4af899ce6aa2255dc5acad038360e4e8db7e0477e0b602c258584d47b2b43f49  shopify-extensions/pccc-validation/DEPLOY.md
 cefceda945057278c6619752083c6543d527bc4e3c02b819edbecf774f530a8e  shopify-extensions/pccc-validation/README.md
@@ -31,7 +31,7 @@ b8e96c9dfbd66541474ed00faea56ce13ab824ae32f92c981501ad1824f23002  shopify-theme/
 71da4d5314aedf449b6789b8bf29865e1e5054e0c470a4c3cf1191c10a5e9c8b  shopify-theme/templates/collection.json
 5ad9785385ef6fe63321400dad4e287e66b3aa186ad958743de0c3503c59c585  shopify-theme/templates/index.json
 e46eacbd50c20968364ed0feacfa86f54b173bc38918d6d344942069adcf073f  shopify-theme/templates/product.json
-00e883673008539acea155d788ab8ecc0071c1df74d1877972a29b989118e65c  wp/wp-ddp-pccc.php
+7451340b74bc4295b147a47865161d96176be315a0895b1fe22d9b46ea99b10c  wp/wp-ddp-pccc.php
 e65a76d54345e15e128baf00ad09b59e48c08c3710744b46c49ed8bbb9ff262a  wp-code-snippets/lyf-cart-drawer-trash-zero-sync.code-snippets.json
 5b4e65e7d89c6ba22ce74867e2edcca93bf98571dd21b36862f562712121df79  wp-code-snippets/lyf-cart-drawer-trash-zero-sync.code-snippets.php
 98d8d68a63a47df90263f9106c6699d68e8a5ceaa68ae66d52c12c10d2c7c438  wp-code-snippets/lyf-home-multi-add.code-snippets.json
@@ -40,7 +40,7 @@ d35d52508a88720fac36bd5e33990683b4863492364bbc235126c49d65fab351  wp-code-snippe
 0d1dc8a2267088a44ed008443c4f542765360128633f1b2b3d5e8b03ef2c0d8e  wp-code-snippets/lyf-product-size-display-fix.code-snippets.php
 997cf55d85bf91b62486e11e39fb70a95fc4990d5db2bf0e0ddeab7e9b41d44d  wp-mu-plugins/lyf-cart-drawer.php
 a615d971890290846c9c2f30e9b11214125c11b7d91f75a44476f033694d0496  wp-mu-plugins/lyf-drawer-qty-clip-fix.php
-a896f9314936e60b19f02ba9f6742f4811d5c742eaef31c023414dd26dab168b  wp-mu-plugins/lyf-fix-20261227.php
+df0ad52fbfe713f10bd5315eef6b8e4a145331ab0e97d2a5a0256ab1c1226056  wp-mu-plugins/lyf-fix-20261227.php
 3a743073ba5978f2774139d63012846e3c25912d7468bf161c52ec9d0d9f2e90  wp-mu-plugins/lyf-free-shipping-auto.php
 612f7bcc8786f5b4074cad7e661b2a945fd81e29c4a5b35d6381adc895912286  wp-mu-plugins/lyf-na-cm-fix.php
 71b5af1089449a1fa557fc7c0bdf70ddb2ef7257e2a9afb11f01f43d1b2ce0b8  wp-mu-plugins/lyf-notice.php
