@@ -493,7 +493,7 @@ foreach ($lyf_link_pages as $slug => $old_ids) {
     $best = null; $best_score = -1;
     foreach ($ko_candidates as $cand) {
         $r = $cand['row']; $score = 0;
-        if ($r->post_status === 'publish') $score += 4;
+        if ($r->post_status === 'publish') $score += 10; // publish dominates: a draft canonical page must never outrank a published one
         if ($cleaned_ko && hash_equals(hash('sha256', $r->post_content),
                 hash('sha256', $cleaned_ko['body']))) $score += 4;
         $g = (array) pll_get_post_translations((int) $r->ID);

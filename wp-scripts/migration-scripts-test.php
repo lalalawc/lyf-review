@@ -546,7 +546,7 @@ foreach (array('lyf_link_page_rows_by_slug', 'SLUGPAGE', 'KOCANDIDATE',
 // Duplicate-KO scoring simulation: publish+canonical (ko376) beats
 // publish+linked-group stale (ko290); canonical linked page wins.
 $dup_score = function ($publish, $canonical, $group, $ko) {
-    return ($publish ? 4 : 0) + ($canonical ? 4 : 0)
+    return ($publish ? 10 : 0) + ($canonical ? 4 : 0)
          + ($group ? 2 : 0) + ($ko ? 1 : 0);
 };
 ok($dup_score(true, true, false, true) > $dup_score(true, false, true, true),
