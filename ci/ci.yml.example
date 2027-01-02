@@ -92,7 +92,9 @@ jobs:
         run: |
           if git ls-files | grep -E '__pycache__|\.pyc$'; then
             echo 'tracked .pyc found'; exit 1; fi
-      - name: Deploy sync check
+      - name: Migration script safety tests (GPT f7532a3 P2-5)
+        run: php wp-scripts/migration-scripts-test.php
+      - name: Deploy sync check (also runs migration tests)
         run: bash wp-scripts/check-deploy-sync.sh
       - name: JSON templates parse
         run: |

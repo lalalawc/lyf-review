@@ -123,3 +123,10 @@
   配送5-10 已上线访客实测；❌ 发货政策仍5~12待手改
 - ⏳ PayPal 建单到填卡、授权失败停测已恢复原价；capture/退款未测
 - ⏳ Function 鉴权部署启用绕过、并发真机、韩国钱包、检测/货代
+
+## GPT f7532a3 review remediation (2027-01-02)
+P1-1 wp-sync-korean-pages: dependency cleaned.json ships in wp-scripts/ (identical copy, CI-enforced), preflight file/JSON/8 keys/8 pages before any write, backup option lyf_korean_pages_backup_20270102, title+body hash verify, rollback all on failure.
+P1-2 wp-footer-shopify-sync: preflight all 24 page IDs publish + Polylang language match + menu language resolution before deleting any menu item; IP pages get pll_set_post_language + pll_save_post_translations; full menu snapshot backup (lyf_footer_backup_20270102 + _latest), rebuild failure restores snapshot, nonzero exit.
+P1-3 wp-tax-korean-sync: both JSON dependencies ship in wp-scripts/, preflight pages+snippet table/row before writes (no partial page/snippet state), rollback pages+snippet on failure.
+P2-4 wp-shipping-5-10: posts+postmeta (incl. serialized)+Woo options originals backed up, verify remain across all three scopes, rollback all on failure.
+P2-5 CI: wp-scripts/migration-scripts-test.php added, run by existing check-deploy-sync CI step + explicit step in ci/ci.yml.example (live workflow edit needs web UI, token has no workflow scope). Real Function build/deploy + concurrency + PayPal capture remain production acceptance, not CI.

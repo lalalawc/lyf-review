@@ -1,49 +1,101 @@
 <?php
 // WP shipping transit 5-12 -> 5-10 business days (dispatch 1-2 unchanged).
+// GPT f7532a3 P2-4 fix: original values backed up for posts AND
+// postmeta (incl. serialized, walked like options) AND Woo options
+// (raw option_value); verification covers posts+meta+options, not
+// just posts; any write/verify failure rolls back all three scopes
+// from the in-run snapshot. Exit code reflects result.
 // Run: wp --path=/var/www/wp-test eval-file wp-shipping-5-10.php
-// Idempotent. Backs up changed post IDs/titles to option lyf_shipping_510_backup_20270102.
+// Idempotent. Backup option: lyf_shipping_510_backup_20270102
+// (posts/meta/options originals, first-seen value wins per key).
 if (!defined('ABSPATH')) { fwrite(STDERR, "run via wp eval-file\n"); exit(1); }
 global $wpdb;
 $patterns = array('5–12','5-12','5~12','5〜12');
 $replace  = array('5–10','5-10','5~10','5〜10');
+function lyf_510_walk($v, $patterns, $replace, &$hit) {
+    if (is_string($v)) { $n = str_replace($patterns, $replace, $v); if ($n !== $v) $hit = true; return $n; }
+    if (is_array($v)) { foreach ($v as $k => $x) $v[$k] = lyf_510_walk($x, $patterns, $replace, $hit); }
+    return $v;
+}
 $backup = get_option('lyf_shipping_510_backup_20270102', array());
-$changed = 0;
-// posts: pages/products/etc, any status except trash/auto-draft/revision
+if (!is_array($backup)) $backup = array();
+foreach (array('posts','meta','options') as $k) if (!isset($backup[$k]) || !is_array($backup[$k])) $backup[$k] = array();
+// Legacy shape (post-id => row) migration: keep old post backups.
+foreach ($backup as $k => $v) {
+    if (is_numeric($k) && is_array($v) && isset($v['content']) && !isset($backup['posts'][$k])) $backup['posts'][$k] = $v;
+}
+$snap = array('posts' => array(), 'meta' => array(), 'options' => array());
+$changed = 0; $fail = 0;
+
+// posts
 $rows = $wpdb->get_results("SELECT ID, post_title, post_type, post_status, post_content, post_excerpt FROM {$wpdb->posts} WHERE post_status NOT IN ('trash','auto-draft','inherit') AND (post_content LIKE '%5%12%' OR post_excerpt LIKE '%5%12%')");
 foreach ($rows as $r) {
     $c = str_replace($patterns, $replace, $r->post_content);
     $e = str_replace($patterns, $replace, $r->post_excerpt);
-    if ($c !== $r->post_content || $e !== $r->post_excerpt) {
-        if (!isset($backup[$r->ID])) $backup[$r->ID] = array('title'=>$r->post_title,'type'=>$r->post_type,'status'=>$r->post_status,'content'=>$r->post_content,'excerpt'=>$r->post_excerpt);
-        $wpdb->update($wpdb->posts, array('post_content'=>$c,'post_excerpt'=>$e), array('ID'=>$r->ID));
-        clean_post_cache($r->ID);
-        $changed++; echo "POST {$r->ID} {$r->post_type}/{$r->post_status} {$r->post_title}\n";
+    if ($c === $r->post_content && $e === $r->post_excerpt) continue;
+    $snap['posts'][$r->ID] = array('content' => $r->post_content, 'excerpt' => $r->post_excerpt);
+    if (!isset($backup['posts'][$r->ID])) {
+        $backup['posts'][$r->ID] = array('title' => $r->post_title, 'type' => $r->post_type,
+            'status' => $r->post_status, 'content' => $r->post_content, 'excerpt' => $r->post_excerpt);
     }
+    $upd = $wpdb->update($wpdb->posts, array('post_content' => $c, 'post_excerpt' => $e), array('ID' => $r->ID));
+    if ($upd === false) { echo "FAIL POST {$r->ID}: {$wpdb->last_error}\n"; $fail++; continue; }
+    clean_post_cache($r->ID);
+    $changed++; echo "POST {$r->ID} {$r->post_type}/{$r->post_status} {$r->post_title}\n";
 }
-// postmeta (shipping lines in short descriptions etc.) - skip serialized-looking values
+// postmeta incl. serialized values (walked, raw value backed up)
 $meta = $wpdb->get_results("SELECT meta_id, post_id, meta_key, meta_value FROM {$wpdb->postmeta} WHERE meta_value LIKE '%5%12%'");
 foreach ($meta as $m) {
-    if (is_serialized($m->meta_value)) continue;
-    $v = str_replace($patterns, $replace, $m->meta_value);
-    if ($v !== $m->meta_value) { update_post_meta($m->post_id, $m->meta_key, $v); $changed++; echo "META {$m->post_id} {$m->meta_key}\n"; }
+    $val = maybe_unserialize($m->meta_value); $hit = false;
+    $new = lyf_510_walk($val, $patterns, $replace, $hit);
+    if (!$hit) continue;
+    $snap['meta'][$m->meta_id] = array('post_id' => (int) $m->post_id, 'key' => $m->meta_key, 'raw' => $m->meta_value);
+    if (!isset($backup['meta'][$m->meta_id])) $backup['meta'][$m->meta_id] = $snap['meta'][$m->meta_id];
+    $upd = $wpdb->update($wpdb->postmeta, array('meta_value' => maybe_serialize($new)), array('meta_id' => $m->meta_id));
+    if ($upd === false) { echo "FAIL META {$m->meta_id}: {$wpdb->last_error}\n"; $fail++; continue; }
+    clean_post_cache($m->post_id);
+    $changed++; echo "META {$m->post_id} {$m->meta_key} meta_id={$m->meta_id}\n";
 }
-// options: Woo shipping method titles/settings (non-serialized only; serialized handled by unserialize walk)
-function lyf_510_walk($v, $patterns, $replace, &$hit) {
-    if (is_string($v)) { $n = str_replace($patterns, $replace, $v); if ($n !== $v) $hit = true; return $n; }
-    if (is_array($v)) { foreach ($v as $k=>$x) $v[$k] = lyf_510_walk($x, $patterns, $replace, $hit); }
-    return $v;
-}
+// Woo options (raw value backed up, serialized walked)
 $opts = $wpdb->get_results("SELECT option_name, option_value FROM {$wpdb->options} WHERE option_name LIKE 'woocommerce\\_%' AND option_value LIKE '%5%12%'");
 foreach ($opts as $o) {
     $val = maybe_unserialize($o->option_value); $hit = false;
     $new = lyf_510_walk($val, $patterns, $replace, $hit);
-    if ($hit) { update_option($o->option_name, $new); $changed++; echo "OPTION {$o->option_name}\n"; }
+    if (!$hit) continue;
+    $snap['options'][$o->option_name] = $o->option_value;
+    if (!isset($backup['options'][$o->option_name])) $backup['options'][$o->option_name] = $o->option_value;
+    update_option($o->option_name, $new);
+    $changed++; echo "OPTION {$o->option_name}\n";
 }
 update_option('lyf_shipping_510_backup_20270102', $backup, false);
-// verify remain
-$remain = 0;
+
+// Verify remain across all three scopes.
+$remain = array('posts' => 0, 'meta' => 0, 'options' => 0);
 foreach ($patterns as $p) {
-    $remain += (int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_status NOT IN ('trash','auto-draft','inherit') AND (post_content LIKE %s OR post_excerpt LIKE %s)", '%'.$wpdb->esc_like($p).'%', '%'.$wpdb->esc_like($p).'%'));
+    $like = '%' . $wpdb->esc_like($p) . '%';
+    $remain['posts'] += (int) $wpdb->get_var($wpdb->prepare(
+        "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_status NOT IN ('trash','auto-draft','inherit') AND (post_content LIKE %s OR post_excerpt LIKE %s)", $like, $like));
+    $remain['meta'] += (int) $wpdb->get_var($wpdb->prepare(
+        "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_value LIKE %s", $like));
+    $remain['options'] += (int) $wpdb->get_var($wpdb->prepare(
+        "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE 'woocommerce\\_%%' AND option_value LIKE %s", $like));
 }
-echo "CHANGED=$changed REMAIN_POSTS=$remain\n";
-echo ($remain === 0 ? "WP SHIPPING 5-10 OK\n" : "WP SHIPPING 5-10 REMAIN\n");
+$total_remain = $remain['posts'] + $remain['meta'] + $remain['options'];
+echo "CHANGED=$changed REMAIN posts={$remain['posts']} meta={$remain['meta']} options={$remain['options']}\n";
+if ($fail > 0 || $total_remain > 0) {
+    foreach ($snap['posts'] as $id => $orig) {
+        $wpdb->update($wpdb->posts, array('post_content' => $orig['content'], 'post_excerpt' => $orig['excerpt']), array('ID' => $id));
+        clean_post_cache($id);
+    }
+    foreach ($snap['meta'] as $meta_id => $orig) {
+        $wpdb->update($wpdb->postmeta, array('meta_value' => $orig['raw']), array('meta_id' => $meta_id));
+        clean_post_cache($orig['post_id']);
+    }
+    foreach ($snap['options'] as $name => $raw) {
+        $wpdb->update($wpdb->options, array('option_value' => $raw), array('option_name' => $name));
+        wp_cache_delete($name, 'options');
+    }
+    echo "WP SHIPPING 5-10 FAIL fail=$fail remain=$total_remain rolled back\n";
+    exit(1);
+}
+echo "WP SHIPPING 5-10 OK\n";

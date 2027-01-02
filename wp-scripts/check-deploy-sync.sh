@@ -139,3 +139,11 @@ for f in fail:
 print(f"check-deploy-sync: {'PASS' if not fail else 'FAIL'} ({len(manifest_files())} manifest files, {len(files())} total files, {len(fail)} problems)")
 sys.exit(1 if fail else 0)
 PY
+# 8) Migration-script safety tests (GPT f7532a3 P2-5): dependency files
+# ship beside scripts, copies identical, preflight/backup/rollback
+# guards present. CI has php; local boxes without php skip with notice.
+if command -v php >/dev/null 2>&1; then
+  php wp-scripts/migration-scripts-test.php || exit 1
+else
+  echo "migration-scripts-test: SKIP (no php on this box, CI runs it)"
+fi
