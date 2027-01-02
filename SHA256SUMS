@@ -53,7 +53,7 @@ ae26635465588bc8ed837674d62f186731ceb25d8e97ebe1e2edf7084583d274  wp-mu-plugins/
 8e445529c868058d295df528c1a051a08e5a98fd28e3ff5ff014ae355a64c0b6  wp-mu-plugins/lyf-store-custom-20261227.php
 d23a505756c2530150b636e0eb2d1d8cd3ce12ad0abb36d6471561a2a0f4d72d  wp-mu-plugins/lyf-visual-audit-fix.php
 c67ceb0413a7ea8cb420c24c1d156140cd7b71a6ece9627b35f06c6c711cea2a  wp-scripts/ACCEPTANCE-CHECKLIST.md
-8e0a858ff791248e2c3ad997730e8c8e474f146ea4a4c008183eaa018d7dfbf4  wp-scripts/check-deploy-sync.sh
+97d95ba04a6719d1dac7eab4199b4f538af649758533496e519ac93ede5fdca2  wp-scripts/check-deploy-sync.sh
 e01923e738cb15db4acac336f904c191ac0c24e2755f5a4a25c9bad48028871e  wp-scripts/dedupe-product-blocks.php
 bea2902d948de36c2f4a5dfc7a32ed851ce1c6932d46268e1a9b12813dfdf121  wp-scripts/fix-content.php
 a7a46903ad5d4506022ea366f819bbc0772829684bbf56c4cf5ce0f07a9e4fcb  wp-scripts/fix-na-cm.php

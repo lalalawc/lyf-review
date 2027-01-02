@@ -22,9 +22,38 @@ def files():
                   and not (set(p.parts) & SKIP_DIRS))
 def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
+# CI run 4 (05c8b44, 2027-01-02): the GitHub repo also carries 18 legacy
+# files from before the 20270101 src layout (old READMEs, the disabled
+# 20261231 deploy pack, root copies of MU plugins, old wp/ exports).
+# They are kept in git history/repo for review but are NOT part of the
+# current deployment package, so they must not be required in
+# SHA256SUMS. They still go through the content scans below (files()).
+# Any NEW file not listed here still fails the manifest check.
+LEGACY_NOT_IN_MANIFEST = {
+    '.gitattributes',
+    'README-20261230.md',
+    'README-full-audit-20261231.md',
+    'README-p0-fix-20261231.md',
+    'deploy-20261231-v2/README-DISABLED.md',
+    'deploy-20261231-v2/README-部署验证清单.md',
+    'deploy-20261231-v2/deploy.sh',
+    'lyf-fix-20261227.php',
+    'lyf-notice.php',
+    'lyf-pccc-confirm-20261227.php',
+    'lyf-pccc-confirm.php',
+    'lyf-pccc-crypto.php',
+    'lyf-store-custom-20261227.php',
+    'wp/notice-pccc-fix.sh',
+    'wp/pccc-guide.html',
+    'wp/tactile-guide.html',
+    'wp/wp-ko-descriptions.json',
+    'wp/wp-sync.php',
+}
+def manifest_files():
+    return [p for p in files() if p.as_posix() not in LEGACY_NOT_IN_MANIFEST]
 if '--write' in sys.argv[1:]:
-    manifest.write_text(''.join(f"{digest(p)}  {p.as_posix()}\n" for p in files()), encoding='utf-8')
-    print(f"wrote SHA256SUMS ({len(files())} files)")
+    manifest.write_text(''.join(f"{digest(p)}  {p.as_posix()}\n" for p in manifest_files()), encoding='utf-8')
+    print(f"wrote SHA256SUMS ({len(manifest_files())} files)")
 fail = []
 # 1) manifest matches tree exactly (no missing / extra / changed files)
 listed = {}
@@ -35,7 +64,7 @@ if manifest.exists():
             listed[name] = h
 else:
     fail.append('SHA256SUMS missing (run with --write)')
-for p in files():
+for p in manifest_files():
     name = p.as_posix()
     if name not in listed:
         fail.append(f'not in SHA256SUMS: {name}')
@@ -44,6 +73,13 @@ for p in files():
 for name in listed:
     if not (src / name).is_file():
         fail.append(f'in SHA256SUMS but missing on disk: {name}')
+# 1b) root copies of MU plugins (synced by push tooling) must match source
+for name in ('lyf-fix-20261227.php', 'lyf-notice.php', 'lyf-pccc-confirm.php',
+             'lyf-pccc-crypto.php', 'lyf-store-custom-20261227.php'):
+    root_copy, source = src / name, src / 'wp-mu-plugins' / name
+    if root_copy.is_file() and source.is_file() \
+            and root_copy.read_bytes() != source.read_bytes():
+        fail.append(f'root copy differs from wp-mu-plugins source: {name}')
 # 2) files referenced by run scripts exist in repo layout
 refs = {
     'wp-scripts/visual-audit-run.sh': ['wp-scripts/dedupe-product-blocks.php',
@@ -100,6 +136,6 @@ for rel in ('shopify/shopify-apply.py', 'wp/wp-ddp-pccc.php'):
         fail.append(f'legacy script missing from repo layout: {rel}')
 for f in fail:
     print('FAIL', f)
-print(f"check-deploy-sync: {'PASS' if not fail else 'FAIL'} ({len(files())} files, {len(fail)} problems)")
+print(f"check-deploy-sync: {'PASS' if not fail else 'FAIL'} ({len(manifest_files())} manifest files, {len(files())} total files, {len(fail)} problems)")
 sys.exit(1 if fail else 0)
 PY
