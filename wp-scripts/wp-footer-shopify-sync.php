@@ -375,8 +375,8 @@ foreach ($footer_titles['ko'] as $idx => $ko_title) {
                 : (isset($translations[$lang]) ? (int) $translations[$lang] : 0);
             if (!$pid) {
                 $hint = ($slug === 'about-us')
-                    ? '; run wp-brand-story-redirect.php first to create/link about-us-ja/en translations, then flush caches'
-                    : '';
+                    ? '; run wp-brand-story-redirect.php first to create/link about-us-ja/en translations, then wp-link-footer-translations.php, then flush caches'
+                    : '; run wp-link-footer-translations.php first to link/create the JA/EN translations, then flush caches';
                 $errors[] = "footer slug=$slug $lang translation unresolved via pll_get_post_translations; fail-closed, no brand-story fallback$hint";
                 $footer[$lang][$idx] = array(0, $footer_titles[$lang][$idx]);
                 continue;

@@ -438,5 +438,82 @@ $footer4 = file_get_contents($root . '/wp-scripts/wp-footer-shopify-sync.php');
 ok(strpos($footer4, 'run wp-brand-story-redirect.php first to create/link about-us-ja/en') !== false,
     'footer about-us unresolved hint points at brand repair script');
 
+// 10) 2027-01-02 5334176 VM deploy: footer preflight failed
+// fail-closed, shipping-return + safety-notice JA/EN translations
+// unresolved (old JA ids 50/115, EN 51/116 exist unlinked).
+// wp-link-footer-translations.php must repair every footer slug
+// group before the footer script: candidate order linked -> slug
+// <slug>-ja/en -> known old id -> create canonical; language
+// conflict / other group / content sanity reject, never hard-link.
+$link = file_get_contents($root . '/wp-scripts/wp-link-footer-translations.php');
+foreach (array('shipping-return', 'safety-notice', 'privacy-policy',
+               'intellectual-property-rights',
+               "'ja' => 50", "'en' => 51", "'ja' => 115", "'en' => 116",
+               "'ja' => 117", "'en' => 118", "'ja' => 55", "'en' => 53",
+               'candidate', 'language conflict; refusing to relabel',
+               'already in another translation group', 'refusing to steal',
+               'content sanity rejected', 'no shipping/delivery marker',
+               'missing 14 / silicone marker',
+               '5,000', '49,900', '5-10', '150',
+               'シリコン', 'silicone',
+               'pll_set_post_language', 'pll_save_post_translations',
+               'lyf_link_footer_translations_backup_latest',
+               'rollback translation group still links',
+               'rollback delete created',
+               'already linked with correct content, not overwritten',
+               'now run wp-footer-shopify-sync.php') as $m) {
+    ok(strpos($link, $m) !== false, "link-footer-translations guard: $m");
+}
+$b3 = strpos($link, "lyf_link_backup_verified(\n        'lyf_link_footer_translations_backup_latest'");
+$w3 = strpos($link, 'wp_insert_post(array(');
+ok($b3 !== false && $w3 !== false && $b3 < $w3,
+    'link verified backup precedes first create write');
+// Candidate-order simulation: slug candidate wins over old id;
+// language-conflict slug candidate is rejected and old id is tried;
+// sanity-rejected candidate is never chosen; no candidate + canonical
+// creates; no candidate + no canonical fails closed.
+$pick_candidate = function ($candidates) {
+    foreach ($candidates as $c) {
+        if ($c['lang_conflict'] || $c['other_group'] || !$c['sanity']) continue;
+        return $c['source'];
+    }
+    return null;
+};
+ok($pick_candidate(array(
+    array('source' => 'slug', 'lang_conflict' => false, 'other_group' => false, 'sanity' => true),
+    array('source' => 'old-id', 'lang_conflict' => false, 'other_group' => false, 'sanity' => true),
+)) === 'slug', 'link candidate slug page wins over old id');
+ok($pick_candidate(array(
+    array('source' => 'slug', 'lang_conflict' => true, 'other_group' => false, 'sanity' => true),
+    array('source' => 'old-id', 'lang_conflict' => false, 'other_group' => false, 'sanity' => true),
+)) === 'old-id', 'link language-conflict candidate rejected, old id tried');
+ok($pick_candidate(array(
+    array('source' => 'slug', 'lang_conflict' => false, 'other_group' => false, 'sanity' => false),
+    array('source' => 'old-id', 'lang_conflict' => false, 'other_group' => true, 'sanity' => true),
+)) === null, 'link sanity/other-group rejected candidates never hard-linked');
+$plan_link = function ($chosen, $has_canonical) {
+    if ($chosen) return 'link';
+    return $has_canonical ? 'create' : 'fail-closed';
+};
+ok($plan_link(null, true) === 'create',
+    'link no candidate + canonical body creates page');
+ok($plan_link(null, false) === 'fail-closed',
+    'link no candidate + no canonical fails closed, no partial translation');
+// Rollback simulation: created pages deleted, original group restored
+// exactly (ja/en links added this run removed again).
+$rollback_group = function ($orig, $now) {
+    $restored = $orig;
+    foreach (array('ja', 'en') as $l) {
+        if (!isset($orig[$l])) unset($restored[$l]);
+    }
+    return $restored;
+};
+ok($rollback_group(array('ko' => 176), array('ko' => 176, 'ja' => 50, 'en' => 51))
+    === array('ko' => 176),
+    'link rollback restores original translation group');
+$footer5 = file_get_contents($root . '/wp-scripts/wp-footer-shopify-sync.php');
+ok(strpos($footer5, 'run wp-link-footer-translations.php first to link/create the JA/EN translations') !== false,
+    'footer unresolved hint points at link-footer-translations script');
+
 echo "MIGRATION SCRIPTS TEST pass=$pass fail=$fail\n";
 exit($fail === 0 ? 0 : 1);

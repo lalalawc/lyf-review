@@ -169,3 +169,9 @@ Production acceptance still open: Function deploy/enable/bypass, PayPal capture/
 - ✅ 源头已修：brand 脚本补建 about-us-ja（ブランドストーリー/大人向けシリコンもちもち玩具ブランド）/about-us-en（Brand Story/adult silicone squishy toy brand），或关联已有未关联 slug 页，不重复建、不抢别组页、不覆盖内容正确的页；pll 关联 ko/ja/en，备份先行、回滚删新建/恢复页面与翻译组、DB 回读验证。之后 brand-story 三语旧页内容同步照旧。
 - ✅ footer 脚本 about-us 解析失败提示先跑 brand 脚本再清缓存；VM 顺序：韩文页同步→brand 脚本→footer 脚本→清缓存访客复核三语页脚 8 项。
 - ⏳ 本轮提交尚未部署，待父代理部署 VM+三语访客复核。
+
+## Footer translation link repair (2027-01-02, after 5334176)
+- ⚠️ 5334176 已部署 VM（deploy OK 备份 backups-deploy-20270102-090235、韩文 8 页同步 8/8、brand 脚本 exit0 建 about-us-ja id=377/en id=378 关联 ko id=173），但 footer 脚本预检 fail-closed 菜单未动：shipping-return、safety-notice 日英翻译未关联（旧 id 日配送50/安全115、英配送51/安全116 大概率存在未关联；faq/privacy 翻译组通）。
+- ✅ 源头已修：新增 wp-link-footer-translations.php，footer 前跑，覆盖页脚 6 个 slug 页（about/shipping/safety/faq/privacy/IP）；候选顺序 已关联→slug页→旧id→新建忠实翻译（shipping/safety/IP 有 canonical，about 归 brand 脚本、faq/privacy 无 canonical 时 fail-closed 不编半截翻译）；关联前校验 publish/语言（空可设、冲突拒绝不改标）/不抢别组/非旧 brand-story slug/内容 sanity（配送接受韩元 5,000/49,900 或日 990/6,000 或英 6.99/$50 数字对，不覆盖日英本地运费；安全 14+硅胶词）；新建配送/安全页带韩国口径（₩5,000、满₩49,900免邮、出库1–2+运输5–10工作日、150美元、PCCC）；备份先写回读、失败回滚删新建/恢复页面与原翻译组、DB 回读验证、查询失败≠不存在；已关联正确 keep 不动。
+- ✅ footer 脚本 unresolved 提示改指 link 脚本（about 先 brand 再 link）；运行时 mu 解析不变。VM 顺序：韩文同步→brand→link-translations→footer→清缓存→三语访客复核。
+- ⏳ 本轮提交尚未部署，待父代理部署 VM+三语访客复核。
