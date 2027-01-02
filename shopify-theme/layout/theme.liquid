@@ -168,10 +168,10 @@
       while the cart is active -- that needs a Checkout Validation
       extension (see snippets/lyf-cart-notices.liquid). {%- endcomment -%}
     {%- if cart.empty? -%}
-      {%- if cart.attributes['PCCC'] != blank or cart.attributes['PCCC_provided'] != blank or cart.attributes['ship_country'] != blank -%}
+      {%- if cart.attributes['PCCC'] != blank or cart.attributes['PCCC_provided'] != blank or cart.attributes['ship_country'] != blank or cart.attributes['lyf_customs_id_provided'] != blank -%}
     <script>
       fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({attributes:{PCCC:'',PCCC_provided:'',ship_country:''}})}).catch(function(){});
+        body:JSON.stringify({attributes:{PCCC:'',PCCC_provided:'',ship_country:'',lyf_customs_id_provided:''}})}).catch(function(){});
     </script>
       {%- endif -%}
     {%- endif -%}

@@ -5,8 +5,8 @@
    - '한국 배송 관세 안내' block duplicated x2 in every KO product description
    - PCCC notice blocks x3 (short link + detailed + bottom box); keep the longest (detailed)
    - '크기: N/A cm / 무게:' guide line (real size is in the spec table above it)
-   - Short-desc shipping line '주문 후 영업일 기준 5–12일 이내 도착 예정입니다'
-     contradicts dispatch 1-2 + transit 5-12 stated everywhere else. */
+   - Short-desc shipping line '주문 후 영업일 기준 5–10일 이내 도착 예정입니다'
+     contradicts dispatch 1-2 + transit 5-10 stated everywhere else. */
 if (!defined('ABSPATH')) { fwrite(STDERR, "run via wp eval-file\n"); exit(1); }
 $dry = in_array('--dry-run', $GLOBALS['argv'] ?? array(), true) || getenv('LYF_DRY_RUN') === '1';
 $ids = array(10, 11, 12, 13, 14);
@@ -43,8 +43,8 @@ foreach ($ids as $id) {
     $pairs = array(
         '크기: N/A cm / 무게:' => '무게:',
         '크기: N/A cm/무게:'   => '무게:',
-        '주문 후 영업일 기준 5–12일 이내 도착 예정입니다' => '주문 후 1–2영업일 이내 출고 · 배송 5–12영업일',
-        '주문 후 영업일 기준 5-12일 이내 도착 예정입니다' => '주문 후 1–2영업일 이내 출고 · 배송 5-12영업일',
+        '주문 후 영업일 기준 5–10일 이내 도착 예정입니다' => '주문 후 1–2영업일 이내 출고 · 배송 5–10영업일',
+        '주문 후 영업일 기준 5-10일 이내 도착 예정입니다' => '주문 후 1–2영업일 이내 출고 · 배송 5-10영업일',
     );
     foreach ($pairs as $from => $to) {
         $content = str_replace($from, $to, $content);

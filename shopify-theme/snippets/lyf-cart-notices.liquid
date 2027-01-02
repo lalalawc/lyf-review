@@ -13,19 +13,17 @@
       <div style="height:100%;width:{{ lyf_pct }}%;background:#111;border-radius:4px;"></div>
     </div>
     {%- comment -%}
-      PCCC notice only (GPT 3dbd1f7 P2-1/P2-2): the cart no longer
-      collects PCCC or a self-declared shipping country. Collecting it
-      here forced buyers to type it twice (cart + Shopify's native
-      checkout field) and the manual KR/OTHER selector could mis-block
-      non-KR buyers or wave KR buyers through. The native checkout
-      field (SHIPPING_CREDENTIAL_KR, PCCC or passport for foreign
-      buyers) + the checkout validation Function are the single
-      collection/enforcement point. Legacy forgeable/plaintext cart
-      attributes are cleared once below.
+      PCCC notice only (2027-01-02 self-check): BoomGate free rule
+      blocks KR checkout when the NATIVE SHIPPING_CREDENTIAL_KR field
+      is empty, so no cart input / cart-attribute flag is needed.
+      Do not re-add a second PCCC input here -- buyers would have to
+      enter the number twice. Legacy plaintext attributes cleared below.
     {%- endcomment -%}
-    <p style="margin:12px 0 0;"><strong>개인통관고유부호(PCCC) 안내</strong><br>
-      한국 배송 주문은 결제 페이지 추가 정보란에 개인통관고유부호(PCCC, P+숫자 12자리)를 입력해 주세요. PCCC가 없는 외국인 수령인은 여권번호를 입력해 주세요. 수령인 본인 명의여야 하며 이름·휴대폰·우편번호와 일치해야 합니다. (형식 확인은 관세청 본인 일치 검증이 아닙니다.)
-      <a href="/pages/pccc-guide">발급 방법 보기</a></p>
+    <div class="lyf-pccc-notice" style="margin:12px 0 0;">
+      <p style="margin:0 0 4px;font-weight:600;">개인통관고유부호(PCCC) 안내</p>
+      <p style="margin:0 0 4px;">한국 배송은 결제 페이지 추가 정보란에 개인통관고유부호(P+숫자 12자리) 입력이 필수입니다. 입력하지 않으면 결제가 진행되지 않습니다.</p>
+      <a href="/pages/pccc-guide">발급 방법 보기</a>
+    </div>
     {% if cart.attributes['PCCC'] != blank or cart.attributes['PCCC_provided'] != blank or cart.attributes['ship_country'] != blank %}
     <script>
       fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json'},

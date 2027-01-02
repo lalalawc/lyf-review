@@ -180,9 +180,9 @@ if (function_exists('wp_update_term_count_now')) {
 /* ---------- 3. JA tokushoho timing + ¥990 (shipping page + terms) ---------- */
 if ($p = lyf_page('tokushoho')) {
     lyf_rep($p, array(
-        array('引渡時期: 決済確認後、通常5–12営業日以内の発送を予定します。',
+        array('引渡時期: 決済確認後、通常5–10営業日以内の発送を予定します。',
               '引渡時期: 決済確認後1〜2営業日以内に発送し、発送後5〜12営業日でお届け予定です。'),
-        array('引渡時期: 決済確認後、通常5-12営業日以内の発送を予定します。',
+        array('引渡時期: 決済確認後、通常5-10営業日以内の発送を予定します。',
               '引渡時期: 決済確認後1〜2営業日以内に発送し、発送後5〜12営業日でお届け予定です。'),
     ), 'ja tokushoho timing');
     if (strpos($p->post_content, '990円') === false) echo "WARN tokushoho still lacks 990\n"; else echo "OK tokushoho has 990\n";
