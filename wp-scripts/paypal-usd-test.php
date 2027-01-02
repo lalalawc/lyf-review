@@ -368,17 +368,17 @@ foreach (array('ppcp_create_order_request_body_data', 'ppcp_patch_order_request_
 $with_phone = array(
     'payer' => array('name' => array('given_name' => 'HONGJUN'),
         'phone' => array('phone_type' => 'MOBILE',
-            'phone_number' => array('national_number' => '18569941240'))),
+            'phone_number' => array('national_number' => '01012345678'))),
     'purchase_units' => array(array(
-        'shipping' => array('phone_number' => '18569941240',
+        'shipping' => array('phone_number' => '01012345678',
             'address' => array('country_code' => 'KR')))));
 $stripped = lyf_pp_strip_phone($with_phone);
 check('payer phone stripped', isset($stripped['payer']['phone']), false);
 check('shipping phone stripped', isset($stripped['purchase_units'][0]['shipping']['phone_number']), false);
-check('phone digits nowhere', strpos(json_encode($stripped), '18569941240'), false);
+check('phone digits nowhere', strpos(json_encode($stripped), '01012345678'), false);
 check('non-phone kept', $stripped['purchase_units'][0]['shipping']['address']['country_code'], 'KR');
 $patch_phone = array(
-    array('op' => 'replace', 'path' => '/payer/phone/phone_number/national_number', 'value' => '18569941240'),
+    array('op' => 'replace', 'path' => '/payer/phone/phone_number/national_number', 'value' => '01012345678'),
     array('op' => 'replace', 'path' => '/purchase_units/@reference_id==default/shipping/address/country_code', 'value' => 'KR'));
 $stripped_patch = lyf_pp_strip_phone($patch_phone);
 check('patch phone op dropped', count($stripped_patch), 1);
