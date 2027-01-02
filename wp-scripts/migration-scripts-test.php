@@ -383,5 +383,60 @@ ok($resolve_brand(array('ko' => 200, 'ja' => 201), 'en') === 0,
 ok($resolve_brand(array('ko' => 200, 'en' => 202), 'en') === 202,
     'brand resolver uses translation group id');
 
+
+// 9) 2027-01-02 f3107cb VM deploy: KO about-us (id=173) had no JA/EN
+// Polylang translations, brand script preflight failed fail-closed
+// (zero writes) and runtime footer omitted JA/EN brand links. Brand
+// script must now repair: create about-us-ja/en, or link existing
+// unlinked slug pages, never duplicate/steal/overwrite-correct.
+$brand2 = file_get_contents($root . '/wp-scripts/wp-brand-story-redirect.php');
+foreach (array('about-us-ja', 'about-us-en',
+               '大人向けシリコンもちもち玩具ブランド',
+               'adult silicone squishy toy brand',
+               'ブランドストーリー', 'Brand Story',
+               'pll_set_post_language', 'pll_save_post_translations',
+               'translation missing, slug DB-confirmed absent',
+               'already in another translation group',
+               'refusing to steal', 'refusing to relabel',
+               'content already correct, not overwritten',
+               'already linked with correct content, not overwritten',
+               'rollback delete created',
+               'rollback translation group still links',
+               'run wp-sync-korean-pages.php first',
+               'flush page cache before visitor check') as $m) {
+    ok(strpos($brand2, $m) !== false, "brand translation repair guard: $m");
+}
+ok(strpos($brand2, 'translation unresolved via pll_get_post_translations; fail-closed') === false,
+    'brand script no longer stops on missing JA/EN translation');
+$b2 = strpos($brand2, "lyf_brand_backup_verified('lyf_brand_story_backup_latest'");
+$w2 = strpos($brand2, 'wp_insert_post(array(');
+ok($b2 !== false && $w2 !== false && $b2 < $w2,
+    'brand verified backup precedes first create write');
+// Repair-plan simulation: missing translation + absent slug = create;
+// slug exists unlinked + correct content = link only; linked +
+// correct = keep; create failure must roll back created pages.
+$plan_brand = function ($linked, $slug_exists, $content_ok) {
+    if ($linked && $content_ok) return 'keep';
+    if (!$linked && !$slug_exists) return 'create';
+    if (!$linked && $slug_exists && $content_ok) return 'link';
+    return 'update';
+};
+ok($plan_brand(false, false, false) === 'create',
+    'brand plan missing translation + absent slug creates page');
+ok($plan_brand(false, true, true) === 'link',
+    'brand plan existing unlinked slug links only, no duplicate');
+ok($plan_brand(true, true, true) === 'keep',
+    'brand plan linked correct page kept, not overwritten');
+ok($plan_brand(false, true, false) === 'update',
+    'brand plan existing stale slug page updated then linked');
+$rollback_created = function ($created_ids, $fail) {
+    return $fail ? array_keys(array_filter($created_ids)) : array();
+};
+ok($rollback_created(array('ja' => 301, 'en' => 302), true) === array('ja', 'en'),
+    'brand create failure rolls back created pages');
+$footer4 = file_get_contents($root . '/wp-scripts/wp-footer-shopify-sync.php');
+ok(strpos($footer4, 'run wp-brand-story-redirect.php first to create/link about-us-ja/en') !== false,
+    'footer about-us unresolved hint points at brand repair script');
+
 echo "MIGRATION SCRIPTS TEST pass=$pass fail=$fail\n";
 exit($fail === 0 ? 0 : 1);

@@ -163,3 +163,9 @@ Production acceptance still open: Function deploy/enable/bypass, PayPal capture/
 - ✅ 品牌句改 성인용 실리콘 말랑이 브랜드（cleaned 两份同步逐字节一致）；触感 슬로우 리턴 不动。
 - ✅ 新增 wp-brand-story-redirect.php：内容同步（非重定向，自包含可 DB 回读验证）把 about-us 三语内容同步进 brand-story 三语旧 slug，旧款文案清除。
 - ⏳ 本轮提交尚未部署：待父代理部署 VM（mu-plugin+footer+brand-story+韩文页同步）访客复核；Shopify about-us 线上品牌句待同步更新。
+
+## Brand translation repair (2027-01-02, after f3107cb)
+- ⚠️ f3107cb 已部署 VM（deploy.sh DEPLOY OK、韩文页同步 exit0），但 wp-brand-story-redirect.php 预检 fail-closed 零写入：韩文 about-us id=173 无 JA/EN Polylang 翻译关联；运行时页脚日英品牌项暂时省略。
+- ✅ 源头已修：brand 脚本补建 about-us-ja（ブランドストーリー/大人向けシリコンもちもち玩具ブランド）/about-us-en（Brand Story/adult silicone squishy toy brand），或关联已有未关联 slug 页，不重复建、不抢别组页、不覆盖内容正确的页；pll 关联 ko/ja/en，备份先行、回滚删新建/恢复页面与翻译组、DB 回读验证。之后 brand-story 三语旧页内容同步照旧。
+- ✅ footer 脚本 about-us 解析失败提示先跑 brand 脚本再清缓存；VM 顺序：韩文页同步→brand 脚本→footer 脚本→清缓存访客复核三语页脚 8 项。
+- ⏳ 本轮提交尚未部署，待父代理部署 VM+三语访客复核。
