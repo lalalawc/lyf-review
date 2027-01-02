@@ -1038,7 +1038,7 @@ foreach ($plans as $slug => $plan) {
             $target = $lyf_link_canonical[$slug][$extra['lang']];
         if (!$target) $target = lyf_link_cleaned_ko($slug);
         if (!$target) {
-            $fail[] = "extra {$extra['kind']} $slug id=$epid canonical content missing; refusing partial sync";
+            $fail[] = "extra {$extra['kind']} $slug id=$epid cleaned.json canonical missing; refusing partial sync";
             continue;
         }
         $snap_page = isset($snapshot[$slug]['extra_pages'][$epid])
