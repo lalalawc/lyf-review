@@ -58,6 +58,7 @@ for f in $FILES; do php -l "$SRC/$f"; done
 cat > "$BK/rollback.sh" <<EOF
 #!/bin/bash
 set -euo pipefail
+printf '<?php \$upgrading = %s;\n' "\$(date +%s)" > "$WP/.maintenance" || true
 MU="$MU"
 for f in $FILES; do rm -f "\$MU/\$f"; done
 rm -rf "\$MU"/.lyf-stage-*
@@ -84,6 +85,14 @@ fi
 printf '<?php $upgrading = %s;\n' "$(date +%s)" > "$WP/.maintenance"
 MAINT_ON=1
 rollback_and_clear() {
+  # GPT 65c2e91 P2-6: entering rollback is the single entry point
+  # that (re)establishes maintenance unconditionally -- the swap
+  # phase removed .maintenance for smoke curls, and an unhandled
+  # shell error in that window must never roll back exposed.
+  printf '<?php $upgrading = %s;\n' "$(date +%s)" > "$WP/.maintenance" || true
+  if [ ! -e "$WP/.maintenance" ]; then
+    echo "ERROR: could not establish $WP/.maintenance before rollback" >&2
+  fi
   # Rollback UNDER maintenance; clear only after rollback verifies.
   echo "DEPLOY FAILED, auto-rolling back (maintenance stays ON)" >&2
   if bash "$BK/rollback.sh"; then

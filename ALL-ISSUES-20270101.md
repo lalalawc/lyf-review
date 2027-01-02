@@ -130,3 +130,15 @@ P1-2 wp-footer-shopify-sync: preflight all 24 page IDs publish + Polylang langua
 P1-3 wp-tax-korean-sync: both JSON dependencies ship in wp-scripts/, preflight pages+snippet table/row before writes (no partial page/snippet state), rollback pages+snippet on failure.
 P2-4 wp-shipping-5-10: posts+postmeta (incl. serialized)+Woo options originals backed up, verify remain across all three scopes, rollback all on failure.
 P2-5 CI: wp-scripts/migration-scripts-test.php added, run by existing check-deploy-sync CI step + explicit step in ci/ci.yml.example (live workflow edit needs web UI, token has no workflow scope). Real Function build/deploy + concurrency + PayPal capture remain production acceptance, not CI.
+
+## GPT 65c2e91 second review remediation (2027-01-02)
+P1-1 migration backups: all four scripts persist + DB read-back verify backup before any data write, abort no-writes on failure; wp-shipping-5-10 restructured plan->verified backup->apply.
+P1-2 PCCC plaintext purge: lyf_purge_plaintext_pccc_verified re-reads postmeta/HPOS wc_orders_meta/usermeta, direct-row retry, flag _lyf_pccc_purge_failed + log + scheduled retry; Store API finally + classic order-processed both verified.
+P2-3/8 footer: IP snapshot verified backup, preflight before writes, transactional IP create/publish rollback, strict Polylang language (empty fails), full menu item metadata snapshot/restore incl parent remap.
+P2-4 snippet #9: backup on code OR active change, full record lyf_snippet9_backup_full_20270102 verified.
+P2-5 PayPal capture: KRW + PPCP/PayPal method + expected PayPal order id binding, per-capture ledger _lyf_paypal_captures accumulating partial captures, structured capture/order/method meta.
+P2-6 deploy: rollback_and_clear unconditionally re-establishes .maintenance first; generated rollback.sh too.
+P2-7 empty country fail-closed: classic process, create_order, Store API, pccc-confirm standalone.
+P2-9 Function: package-lock.json shipped, npm ci sync in CI template; real shopify app build verified locally 2027-01-02 (function.wasm 2890 bytes), deploy/enable still production acceptance (Basic custom app limit).
+P2-10 migration tests: backup-before-write order assertions, shipping write-order, strict-lang/snippet/purge/country markers, read-back corruption injection. Still not a WP DB integration test.
+Production acceptance still open: Function deploy/enable/bypass, PayPal capture/refund real, dual-session last-item concurrency, VM deploy of this commit + visitor check.

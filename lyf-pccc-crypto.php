@@ -106,6 +106,99 @@ function lyf_purge_plaintext_pccc_meta($order) {
     }
 }
 
+/**
+ * GPT 65c2e91 P1-2: deletion is not proof. Re-read the DATABASE
+ * (postmeta + HPOS wc_orders_meta when present + usermeta, bypassing
+ * object caches) and return every plaintext key still present.
+ */
+function lyf_pccc_plaintext_remaining($order) {
+    global $wpdb;
+    $remaining = array();
+    if (!($order instanceof WC_Order)) return $remaining;
+    $oid = (int) $order->get_id();
+    $keys = lyf_pccc_plaintext_order_meta_keys();
+    $placeholders = implode(',', array_fill(0, count($keys), '%s'));
+    if ($oid > 0) {
+        $found = $wpdb->get_col($wpdb->prepare(
+            "SELECT meta_key FROM {$wpdb->postmeta} WHERE post_id=%d AND meta_key IN ($placeholders)",
+            array_merge(array($oid), $keys)));
+        foreach ((array) $found as $k) $remaining[] = 'order:' . $k;
+        $hpos = $wpdb->prefix . 'wc_orders_meta';
+        $hpos_exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $hpos));
+        if ($hpos_exists) {
+            $found = $wpdb->get_col($wpdb->prepare(
+                "SELECT meta_key FROM $hpos WHERE order_id=%d AND meta_key IN ($placeholders)",
+                array_merge(array($oid), $keys)));
+            foreach ((array) $found as $k) $remaining[] = 'order-hpos:' . $k;
+        }
+    }
+    $customer_id = (int) $order->get_customer_id();
+    if ($customer_id > 0) {
+        $ukeys = lyf_pccc_plaintext_customer_meta_keys();
+        $uph = implode(',', array_fill(0, count($ukeys), '%s'));
+        $found = $wpdb->get_col($wpdb->prepare(
+            "SELECT meta_key FROM {$wpdb->usermeta} WHERE user_id=%d AND meta_key IN ($uph)",
+            array_merge(array($customer_id), $ukeys)));
+        foreach ((array) $found as $k) $remaining[] = 'user:' . $k;
+    }
+    return array_values(array_unique($remaining));
+}
+
+/**
+ * Purge plaintext, persist, verify from DB; on residual rows retry
+ * once with direct row deletion, then flag + log + schedule a
+ * retry instead of silently assuming success. Returns true only
+ * when the database proves no plaintext key remains.
+ */
+function lyf_purge_plaintext_pccc_verified($order) {
+    global $wpdb;
+    if (!($order instanceof WC_Order)) return false;
+    lyf_purge_plaintext_pccc_meta($order);
+    $order->save_meta_data();
+    $remaining = lyf_pccc_plaintext_remaining($order);
+    if ($remaining) {
+        // Direct row deletion retry (object-layer delete did not stick).
+        $oid = (int) $order->get_id();
+        foreach (lyf_pccc_plaintext_order_meta_keys() as $k) {
+            $wpdb->delete($wpdb->postmeta, array('post_id' => $oid, 'meta_key' => $k));
+            $hpos = $wpdb->prefix . 'wc_orders_meta';
+            if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $hpos))) {
+                $wpdb->delete($hpos, array('order_id' => $oid, 'meta_key' => $k));
+            }
+        }
+        $customer_id = (int) $order->get_customer_id();
+        if ($customer_id > 0) {
+            foreach (lyf_pccc_plaintext_customer_meta_keys() as $k) {
+                $wpdb->delete($wpdb->usermeta, array('user_id' => $customer_id, 'meta_key' => $k));
+            }
+        }
+        wp_cache_delete($oid, 'post_meta');
+        $remaining = lyf_pccc_plaintext_remaining($order);
+    }
+    if ($remaining) {
+        error_log(sprintf('[lyf] PCCC plaintext purge NOT persisted order=%d remaining=%s',
+            (int) $order->get_id(), implode(',', $remaining)));
+        $order->update_meta_data('_lyf_pccc_purge_failed', 'yes');
+        $order->add_order_note('LYF: PCCC plaintext purge could not be verified; retry scheduled.');
+        $order->save_meta_data();
+        if (function_exists('wp_schedule_single_event')
+            && !wp_next_scheduled('lyf_pccc_purge_retry', array((int) $order->get_id()))) {
+            wp_schedule_single_event(time() + 300, 'lyf_pccc_purge_retry',
+                array((int) $order->get_id()));
+        }
+        return false;
+    }
+    if ((string) $order->get_meta('_lyf_pccc_purge_failed') !== '') {
+        $order->delete_meta_data('_lyf_pccc_purge_failed');
+        $order->save_meta_data();
+    }
+    return true;
+}
+add_action('lyf_pccc_purge_retry', function ($order_id) {
+    $order = function_exists('wc_get_order') ? wc_get_order((int) $order_id) : null;
+    if ($order) lyf_purge_plaintext_pccc_verified($order);
+});
+
 /** Purge plaintext PCCC from ALL customer meta (migration/cleanup backstop).
  *  Store API address-field keys are always purged; legacy billing_pccc
  *  usermeta is purged unless explicitly allowed by constant. */

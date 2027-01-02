@@ -33,39 +33,75 @@ $ip_pages = array(
     ),
 );
 
-// Resolve/create IP pages first; abort before any menu change on error.
-$ip_ids = array(); $errors = array();
+// GPT 65c2e91 P1-1/P2-3/P2-8: backups persisted + read-back verified
+// before writes; IP page create/publish is transactional (snapshot
+// first, rolled back on any later failure); Polylang language must
+// be explicitly set and equal to the menu language (empty = fail);
+// menu snapshot carries full item metadata for faithful restore.
+function lyf_footer_backup_verified($name, $value) {
+    global $wpdb;
+    update_option($name, $value, false);
+    wp_cache_delete($name, 'options');
+    wp_cache_delete('alloptions', 'options');
+    $raw = $wpdb->get_var($wpdb->prepare(
+        "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name));
+    if ($raw === null) return false;
+    $back = maybe_unserialize($raw);
+    return hash_equals(hash('sha256', serialize($back)),
+                       hash('sha256', serialize($value)));
+}
+function lyf_footer_backup_readable($name) {
+    global $wpdb;
+    $raw = $wpdb->get_var($wpdb->prepare(
+        "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name));
+    if ($raw === null || $raw === '') return false;
+    $back = maybe_unserialize($raw);
+    return $back !== false && $back !== null && $back !== array() && $back !== '';
+}
+
+// Snapshot IP pages BEFORE touching them (absent pages recorded too).
+$ip_snapshot = array(); $ip_ids = array(); $errors = array();
 foreach ($ip_pages as $lang => $cfg) {
     $page = get_page_by_path($cfg['slug']);
-    if (!$page) {
-        $id = wp_insert_post(array(
-            'post_type' => 'page', 'post_status' => 'publish',
-            'post_name' => $cfg['slug'], 'post_title' => $cfg['title'],
-            'post_content' => $cfg['body'],
-        ), true);
-        if (is_wp_error($id)) { $errors[] = "create {$cfg['slug']}: " . $id->get_error_message(); continue; }
-        $ip_ids[$lang] = (int) $id;
-        echo "CREATED {$cfg['slug']} id=$id\n";
-    } else {
+    if ($page) {
         $ip_ids[$lang] = (int) $page->ID;
-        if ('publish' !== $page->post_status) {
-            $res = wp_update_post(array('ID' => $page->ID, 'post_status' => 'publish'), true);
-            if (is_wp_error($res)) { $errors[] = "publish {$cfg['slug']}: " . $res->get_error_message(); continue; }
-            echo "PUBLISHED {$cfg['slug']} id={$page->ID}\n";
-        } else {
-            echo "EXISTS {$cfg['slug']} id={$page->ID}\n";
-        }
+        $ip_snapshot[$lang] = array('existed' => true, 'ID' => (int) $page->ID,
+            'title' => $page->post_title, 'content' => $page->post_content,
+            'status' => $page->post_status,
+            'pll_lang' => function_exists('pll_get_post_language')
+                ? pll_get_post_language($page->ID) : null,
+            'pll_translations' => function_exists('pll_get_post_translations')
+                ? pll_get_post_translations($page->ID) : null);
+    } else {
+        $ip_snapshot[$lang] = array('existed' => false, 'slug' => $cfg['slug']);
     }
 }
-// Polylang: set language on IP pages + link them as one translation group.
-if (function_exists('pll_set_post_language')) {
-    foreach ($ip_ids as $lang => $id) {
-        pll_set_post_language($id, $lang);
-        echo "PLL lang $lang id=$id\n";
-    }
-    if (count($ip_ids) === 3 && function_exists('pll_save_post_translations')) {
-        pll_save_post_translations($ip_ids);
-        echo "PLL translations linked ko/ja/en\n";
+if (!lyf_footer_backup_verified('lyf_footer_ip_backup_latest', $ip_snapshot)) {
+    fwrite(STDERR, "BACKUP FAIL lyf_footer_ip_backup_latest; aborting, no writes made\n");
+    exit(1);
+}
+echo "BACKUP saved+verified lyf_footer_ip_backup_latest\n";
+
+function lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids) {
+    foreach ($ip_pages as $lang => $cfg) {
+        $snap = $ip_snapshot[$lang];
+        if (!$snap['existed']) {
+            if (!empty($ip_ids[$lang])) {
+                wp_delete_post($ip_ids[$lang], true);
+                echo "ROLLBACK IP deleted created {$cfg['slug']} id={$ip_ids[$lang]}\n";
+            }
+        } else {
+            wp_update_post(array('ID' => $snap['ID'], 'post_title' => $snap['title'],
+                'post_content' => $snap['content'], 'post_status' => $snap['status']));
+            if (function_exists('pll_set_post_language') && $snap['pll_lang']) {
+                pll_set_post_language($snap['ID'], $snap['pll_lang']);
+            }
+            if (function_exists('pll_save_post_translations')
+                && is_array($snap['pll_translations']) && $snap['pll_translations']) {
+                pll_save_post_translations($snap['pll_translations']);
+            }
+            echo "ROLLBACK IP restored {$cfg['slug']} id={$snap['ID']}\n";
+        }
     }
 }
 
@@ -91,24 +127,7 @@ $footer = array(
     ),
 );
 
-// Preflight: every footer target must exist, be publish, and (when
-// Polylang knows its language) match the menu language. No menu is
-// touched unless all 24 pass.
-foreach ($footer as $lang => $items) {
-    foreach ($items as $it) {
-        $st = $it[0] ? get_post_status($it[0]) : false;
-        if ($st !== 'publish') { $errors[] = "$lang {$it[1]} id={$it[0]} status=" . ($st ?: 'none'); continue; }
-        if (function_exists('pll_get_post_language')) {
-            $pl = pll_get_post_language($it[0]);
-            if ($pl && $pl !== $lang) $errors[] = "$lang {$it[1]} id={$it[0]} polylang=$pl mismatch";
-        }
-        echo "OK $lang {$it[1]} id={$it[0]}\n";
-    }
-}
-
-// Resolve footer menus + language before deleting anything. Language
-// evidence order: Polylang menu language, explicit JA/EN in name,
-// footer_menu location defaults to ko. Ambiguous extra menus abort.
+// Resolve footer menus + language BEFORE any page/menu write.
 $locations = get_nav_menu_locations();
 $footer_menu_ids = array();
 if (!empty($locations['footer_menu'])) $footer_menu_ids[] = (int) $locations['footer_menu'];
@@ -132,14 +151,82 @@ foreach ($footer_menu_ids as $mid) {
     $menu_lang[$mid] = $lang;
     echo "MENU id=$mid name=$name lang=$lang\n";
 }
+
+// Preflight non-IP targets first (strict Polylang: empty language
+// fails, P2-8). IP slots are created/verified right after; nothing
+// has been written yet if this fails.
+foreach ($footer as $lang => $items) {
+    foreach ($items as $idx => $it) {
+        if ($idx === 7) continue; // IP slot, handled below
+        $st = $it[0] ? get_post_status($it[0]) : false;
+        if ($st !== 'publish') { $errors[] = "$lang {$it[1]} id={$it[0]} status=" . ($st ?: 'none'); continue; }
+        if (function_exists('pll_get_post_language')) {
+            $pl = pll_get_post_language($it[0]);
+            if (!$pl) { $errors[] = "$lang {$it[1]} id={$it[0]} polylang language not set"; continue; }
+            if ($pl !== $lang) { $errors[] = "$lang {$it[1]} id={$it[0]} polylang=$pl mismatch"; continue; }
+        }
+        echo "OK $lang {$it[1]} id={$it[0]}\n";
+    }
+}
 if ($errors) {
     foreach ($errors as $e) fwrite(STDERR, "PREFLIGHT FAIL $e\n");
-    fwrite(STDERR, "PREFLIGHT FAIL menus untouched\n");
+    fwrite(STDERR, "PREFLIGHT FAIL menus untouched, IP pages untouched\n");
     exit(1);
 }
 echo 'FOOTER_MENUS=' . implode(',', $footer_menu_ids) . "\n";
 
-// Full snapshot backup (restore source) before rebuild.
+// Create/publish IP pages (transactional: rollback on any failure).
+foreach ($ip_pages as $lang => $cfg) {
+    if (empty($ip_ids[$lang])) {
+        $id = wp_insert_post(array(
+            'post_type' => 'page', 'post_status' => 'publish',
+            'post_name' => $cfg['slug'], 'post_title' => $cfg['title'],
+            'post_content' => $cfg['body'],
+        ), true);
+        if (is_wp_error($id)) { $errors[] = "create {$cfg['slug']}: " . $id->get_error_message(); continue; }
+        $ip_ids[$lang] = (int) $id;
+        echo "CREATED {$cfg['slug']} id=$id\n";
+    } elseif ('publish' !== $ip_snapshot[$lang]['status']) {
+        $res = wp_update_post(array('ID' => $ip_ids[$lang], 'post_status' => 'publish'), true);
+        if (is_wp_error($res)) { $errors[] = "publish {$cfg['slug']}: " . $res->get_error_message(); continue; }
+        echo "PUBLISHED {$cfg['slug']} id={$ip_ids[$lang]}\n";
+    } else {
+        echo "EXISTS {$cfg['slug']} id={$ip_ids[$lang]}\n";
+    }
+}
+if (function_exists('pll_set_post_language')) {
+    foreach ($ip_ids as $lang => $id) {
+        pll_set_post_language($id, $lang);
+        echo "PLL lang $lang id=$id\n";
+    }
+    if (count($ip_ids) === 3 && function_exists('pll_save_post_translations')) {
+        pll_save_post_translations($ip_ids);
+        echo "PLL translations linked ko/ja/en\n";
+    }
+}
+// Verify all 24 targets incl. IP slots, strict language.
+$footer['ko'][7][0] = isset($ip_ids['ko']) ? $ip_ids['ko'] : 0;
+$footer['ja'][7][0] = isset($ip_ids['ja']) ? $ip_ids['ja'] : 0;
+$footer['en'][7][0] = isset($ip_ids['en']) ? $ip_ids['en'] : 0;
+foreach ($footer as $lang => $items) {
+    $it = $items[7];
+    $st = $it[0] ? get_post_status($it[0]) : false;
+    if ($st !== 'publish') { $errors[] = "$lang {$it[1]} id={$it[0]} status=" . ($st ?: 'none'); continue; }
+    if (function_exists('pll_get_post_language')) {
+        $pl = pll_get_post_language($it[0]);
+        if (!$pl) { $errors[] = "$lang {$it[1]} id={$it[0]} polylang language not set"; continue; }
+        if ($pl !== $lang) { $errors[] = "$lang {$it[1]} id={$it[0]} polylang=$pl mismatch"; continue; }
+    }
+    echo "OK $lang {$it[1]} id={$it[0]}\n";
+}
+if ($errors) {
+    foreach ($errors as $e) fwrite(STDERR, "PREFLIGHT FAIL $e\n");
+    lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids);
+    fwrite(STDERR, "PREFLIGHT FAIL menus untouched, IP pages rolled back\n");
+    exit(1);
+}
+
+// Full menu snapshot (all item metadata) + verified backups.
 $snapshot = array();
 foreach ($footer_menu_ids as $mid) {
     $snapshot[$mid] = array();
@@ -148,22 +235,43 @@ foreach ($footer_menu_ids as $mid) {
             'title' => $item->title, 'url' => $item->url,
             'object_id' => (int) $item->object_id, 'object' => $item->object,
             'type' => $item->type, 'position' => (int) $item->menu_order,
+            'item_id' => (int) $item->ID, 'parent' => (int) $item->menu_item_parent,
+            'attr_title' => isset($item->attr_title) ? $item->attr_title : '',
+            'target' => isset($item->target) ? $item->target : '',
+            'classes' => isset($item->classes) ? (array) $item->classes : array(),
+            'xfn' => isset($item->xfn) ? $item->xfn : '',
+            'description' => isset($item->description) ? $item->description : '',
         );
     }
 }
-if ($footer_menu_ids && !get_option('lyf_footer_backup_20270102')) {
-    update_option('lyf_footer_backup_20270102', $snapshot, false);
-    echo "BACKUP saved option lyf_footer_backup_20270102\n";
+$backup_ok = true;
+if ($footer_menu_ids && !lyf_footer_backup_readable('lyf_footer_backup_20270102')) {
+    $backup_ok = lyf_footer_backup_verified('lyf_footer_backup_20270102', $snapshot);
+    if ($backup_ok) echo "BACKUP saved+verified lyf_footer_backup_20270102\n";
 }
-update_option('lyf_footer_backup_latest', $snapshot, false);
+if ($backup_ok) {
+    $backup_ok = lyf_footer_backup_verified('lyf_footer_backup_latest', $snapshot);
+    if ($backup_ok) echo "BACKUP saved+verified lyf_footer_backup_latest\n";
+}
+if (!$backup_ok) {
+    lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids);
+    fwrite(STDERR, "BACKUP FAIL footer snapshot; aborting, menus untouched, IP pages rolled back\n");
+    exit(1);
+}
 
 function lyf_footer_restore($mid, $items) {
     foreach ((array) wp_get_nav_menu_items($mid) as $item) wp_delete_post($item->ID, true);
-    $pos = 1;
+    $pos = 1; $id_map = array();
     foreach ($items as $it) {
         $args = array(
             'menu-item-title' => $it['title'], 'menu-item-status' => 'publish',
             'menu-item-position' => $pos++,
+            'menu-item-parent-id' => (isset($it['parent']) && isset($id_map[(int) $it['parent']])) ? $id_map[(int) $it['parent']] : 0,
+            'menu-item-attr-title' => isset($it['attr_title']) ? $it['attr_title'] : '',
+            'menu-item-target' => isset($it['target']) ? $it['target'] : '',
+            'menu-item-classes' => isset($it['classes']) ? implode(' ', (array) $it['classes']) : '',
+            'menu-item-xfn' => isset($it['xfn']) ? $it['xfn'] : '',
+            'menu-item-description' => isset($it['description']) ? $it['description'] : '',
         );
         if (!empty($it['object_id']) && $it['type'] === 'post_type') {
             $args['menu-item-object-id'] = $it['object_id'];
@@ -173,7 +281,10 @@ function lyf_footer_restore($mid, $items) {
             $args['menu-item-url'] = $it['url'];
             $args['menu-item-type'] = 'custom';
         }
-        wp_update_nav_menu_item($mid, 0, $args);
+        $new_id = wp_update_nav_menu_item($mid, 0, $args);
+        if ($new_id && !is_wp_error($new_id) && !empty($it['item_id'])) {
+            $id_map[(int) $it['item_id']] = (int) $new_id;
+        }
     }
 }
 
@@ -205,5 +316,9 @@ foreach ($footer_menu_ids as $mid) {
         $fail += $menu_fail;
     }
 }
-if ($fail > 0) { echo "WP FOOTER SHOPIFY SYNC FAIL=$fail rolled back\n"; exit(1); }
+if ($fail > 0) {
+    lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids);
+    echo "WP FOOTER SHOPIFY SYNC FAIL=$fail rolled back\n";
+    exit(1);
+}
 echo "WP FOOTER SHOPIFY SYNC DONE\n";

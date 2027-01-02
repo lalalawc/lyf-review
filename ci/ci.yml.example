@@ -47,6 +47,11 @@ jobs:
         run: php wp-scripts/pccc-otp-test.php
       - name: Shopify validation Function logic test
         run: node shopify-extensions/pccc-validation/test/run.test.mjs
+      - name: Shopify Function lockfile sync (GPT 65c2e91 P2-9)
+        # Real `shopify app build` verified locally 2027-01-02
+        # (function.wasm 2890 bytes); CI has no app scaffold/auth,
+        # so CI proves lockfile<->package.json sync via npm ci.
+        run: cd shopify-extensions/pccc-validation && npm ci --ignore-scripts --dry-run
       - name: Shopify Function GraphQL sanity (native field, no attributes)
         run: |
           grep -q 'SHIPPING_CREDENTIAL_KR' shopify-extensions/pccc-validation/src/run.graphql

@@ -229,11 +229,18 @@ if (!function_exists('lyf_purge_store_api_pccc_meta')) {
      */
     function lyf_purge_store_api_pccc_meta($order) {
         if (!($order instanceof WC_Order)) {
-            return;
+            return false;
+        }
+        // GPT 65c2e91 P1-2: verified purge (DB re-read) when crypto
+        // plugin is loaded; boolean result, never assumed.
+        if (function_exists('lyf_purge_plaintext_pccc_verified')) {
+            return lyf_purge_plaintext_pccc_verified($order);
         }
         if (function_exists('lyf_purge_plaintext_pccc_meta')) {
             lyf_purge_plaintext_pccc_meta($order);
-            return;
+            $order->save_meta_data();
+            return function_exists('lyf_pccc_plaintext_remaining')
+                ? lyf_pccc_plaintext_remaining($order) === array() : false;
         }
         foreach (array('_billing_pccc', '_wc_billing/lyf/pccc', '_wc_shipping/lyf/pccc') as $k) {
             $order->delete_meta_data($k);
@@ -245,6 +252,8 @@ if (!function_exists('lyf_purge_store_api_pccc_meta')) {
                 delete_user_meta($customer_id, $k);
             }
         }
+        $order->save_meta_data();
+        return false; // no DB verifier available: never claim verified
     }
 }
 
@@ -405,6 +414,11 @@ add_action('wp_footer', function () {
 
 // 클래식 결제 서버 검증: KR 배송지면 PCCC 필수 + ^P\d{12}\z 형식
 add_action('woocommerce_checkout_process', function () {
+    // GPT 65c2e91 P2-7: unknown country fails closed on every path.
+    if (lyf_get_posted_shipping_country() === '') {
+        wc_add_notice('Please select your shipping country. / 배송 국가를 선택해 주세요.', 'error');
+        return;
+    }
     if (lyf_get_posted_shipping_country() !== 'KR') {
         return;
     }
@@ -428,6 +442,10 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
     $target_country = lyf_normalize_country($order->get_shipping_country());
     if ($target_country === '') {
         $target_country = lyf_normalize_country($order->get_billing_country());
+    }
+    if ($target_country === '') {
+        lyf_purge_store_api_pccc_meta($order);
+        throw new Exception('Please select your shipping country. / 배송 국가를 선택해 주세요.');
     }
     if ($target_country !== 'KR') {
         lyf_purge_store_api_pccc_meta($order);
@@ -486,6 +504,15 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
         $order->delete_meta_data('_billing_customs_auth');
     }
 }, 10, 2);
+
+// GPT 65c2e91 P1-2: after the classic order is saved, prove from
+// the database that no plaintext PCCC key persisted anywhere.
+add_action('woocommerce_checkout_order_processed', function ($order_id) {
+    $order = function_exists('wc_get_order') ? wc_get_order((int) $order_id) : null;
+    if ($order instanceof WC_Order) {
+        lyf_purge_store_api_pccc_meta($order);
+    }
+}, 99, 1);
 
 // wp_usermeta 영구 저장 방지 (P0: 일회성 인증번호는 항상 차단, PCCC는 상수로 제어)
 add_action('woocommerce_checkout_update_customer', function ($customer) {
@@ -719,6 +746,18 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
     if ($target_country === '') {
         $target_country = lyf_normalize_country($order->get_billing_country());
     }
+    if ($target_country === '') {
+        // GPT 65c2e91 P2-7: unknown country fails closed (finally
+        // still purges plaintext + verifies before this propagates).
+        if (class_exists('\\Automattic\\WooCommerce\\StoreApi\\Exceptions\\RouteException')) {
+            throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException(
+                'lyf_missing_country',
+                'Please select your shipping country. / 배송 국가를 선택해 주세요.',
+                400
+            );
+        }
+        throw new Exception('Please select your shipping country.');
+    }
     if ($target_country !== 'KR') {
         // GPT 8e483a2 #13: non-KR must clear ALL PCCC fields, incl.
         // encrypted+mask, so a reused draft cannot retain a prior KR PCCC.
@@ -822,8 +861,9 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
         $order->delete_meta_data('_billing_customs_auth');
     }
     } finally {
+        // P1-2: purge + DB-verify; failure is flagged/logged and a
+        // retry is scheduled inside the verified purge.
         lyf_purge_store_api_pccc_meta($order);
-        $order->save_meta_data();
     }
 }, 99, 2);
 

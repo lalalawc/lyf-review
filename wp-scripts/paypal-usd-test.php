@@ -150,7 +150,9 @@ class LyfTestOrder {
     public function add_order_note($n) {}
     public function save() {}
     public function get_transaction_id() { return $this->txn; }
+    public $method = 'ppcp-gateway';
     public function get_currency() { return 'KRW'; }
+    public function get_payment_method() { return $this->method; }
 }
 $GLOBALS['lyf_orders'] = array();
 function wc_get_order($id) {
@@ -193,9 +195,24 @@ check('record capture ok', lyf_pp_record_capture($o, array(
 check('recorded charged USD', $o->get_meta('_lyf_paypal_charged_amount_usd'), '41.30');
 check('record same capture idempotent', lyf_pp_record_capture($o, array(
     'amount' => '41.30', 'currency' => 'USD', 'capture_id' => 'CAP1')), true);
-check('record conflicting amount refused', lyf_pp_record_capture($o, array(
-    'amount' => '99.99', 'currency' => 'USD', 'capture_id' => 'CAP9')), false);
-check('conflict keeps recorded amount', $o->get_meta('_lyf_paypal_charged_amount_usd'), '41.30');
+// GPT 65c2e91 P2-5: partial captures accumulate by capture id;
+// same id with different amount conflicts; structured meta stored.
+check('partial capture accumulates', lyf_pp_record_capture($o, array(
+    'amount' => '10.00', 'currency' => 'USD', 'capture_id' => 'CAP2',
+    'paypal_order_id' => 'PPORDER1')), true);
+check('accumulated charged USD', $o->get_meta('_lyf_paypal_charged_amount_usd'), '51.30');
+check('capture ids structured', $o->get_meta('_lyf_paypal_capture_ids'), array('CAP1','CAP2'));
+check('paypal order id structured', $o->get_meta('_lyf_paypal_order_id'), 'PPORDER1');
+check('same capture id diff amount refused', lyf_pp_record_capture($o, array(
+    'amount' => '99.99', 'currency' => 'USD', 'capture_id' => 'CAP1')), false);
+check('conflict keeps recorded amount', $o->get_meta('_lyf_paypal_charged_amount_usd'), '51.30');
+check('paypal order id mismatch refused', lyf_pp_record_capture($o, array(
+    'amount' => '1.00', 'currency' => 'USD', 'capture_id' => 'CAP3',
+    'paypal_order_id' => 'OTHERORDER')), false);
+$o_bad = new LyfTestOrder(9004); $o_bad->method = 'cod';
+$GLOBALS['lyf_orders'][9004] = $o_bad;
+check('non-paypal method refused', lyf_pp_record_capture($o_bad, array(
+    'amount' => '41.30', 'currency' => 'USD', 'capture_id' => 'CAP1')), false);
 $o2 = new LyfTestOrder(9002); $GLOBALS['lyf_orders'][9002] = $o2;
 check('record KRW refused', lyf_pp_record_capture($o2, array(
     'amount' => '59900', 'currency' => 'KRW', 'capture_id' => 'CAP1')), false);

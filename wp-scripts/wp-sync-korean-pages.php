@@ -10,6 +10,32 @@
 // Run after DB backup: wp --path=/var/www/wp-test eval-file wp-sync-korean-pages.php
 if (!defined('ABSPATH')) { fwrite(STDERR, "run via wp eval-file\n"); exit(1); }
 
+// GPT 65c2e91 P1-1: a backup is only a backup once it is persisted
+// AND read back byte-identical from the options table (update_option
+// returning false also means "unchanged", so the return value alone
+// proves nothing). Callers must abort BEFORE any data write when
+// this returns false.
+function lyf_sync_backup_verified($name, $value) {
+    global $wpdb;
+    update_option($name, $value, false);
+    wp_cache_delete($name, 'options');
+    wp_cache_delete('alloptions', 'options');
+    $raw = $wpdb->get_var($wpdb->prepare(
+        "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name));
+    if ($raw === null) return false;
+    $back = maybe_unserialize($raw);
+    return hash_equals(hash('sha256', serialize($back)),
+                       hash('sha256', serialize($value)));
+}
+function lyf_sync_backup_readable($name) {
+    global $wpdb;
+    $raw = $wpdb->get_var($wpdb->prepare(
+        "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name));
+    if ($raw === null || $raw === '') return false;
+    $back = maybe_unserialize($raw);
+    return $back !== false && $back !== null && $back !== array() && $back !== '';
+}
+
 $slugs = array('about-us','customer-service','shipping-return','safety-notice',
                'privacy-policy','faq','tactile-guide','intellectual-property-rights');
 $candidates = array(__DIR__ . '/cleaned.json',
@@ -45,14 +71,21 @@ if ($errors) {
 }
 echo "PREFLIGHT OK source=$file pages=8\n";
 
-// Backup originals once (first run wins, so rollback target is pre-sync).
-if (!get_option('lyf_korean_pages_backup_20270102')) {
+// Backup originals once (first run wins, so rollback target is
+// pre-sync). P1-1: write must persist + read back verified, or an
+// existing backup must be readable, BEFORE any page write.
+if (!lyf_sync_backup_readable('lyf_korean_pages_backup_20270102')) {
     $backup = array();
     foreach ($pages as $slug => $p) {
         $backup[$slug] = array('ID' => (int) $p->ID, 'title' => $p->post_title, 'content' => $p->post_content);
     }
-    update_option('lyf_korean_pages_backup_20270102', $backup, false);
-    echo "BACKUP saved option lyf_korean_pages_backup_20270102\n";
+    if (!lyf_sync_backup_verified('lyf_korean_pages_backup_20270102', $backup)) {
+        fwrite(STDERR, "BACKUP FAIL lyf_korean_pages_backup_20270102 not persisted/read-back; aborting, no writes made\n");
+        exit(1);
+    }
+    echo "BACKUP saved+verified option lyf_korean_pages_backup_20270102\n";
+} else {
+    echo "BACKUP existing lyf_korean_pages_backup_20270102 readable\n";
 }
 
 $fail = 0;

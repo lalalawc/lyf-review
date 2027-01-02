@@ -303,7 +303,7 @@ add_action('woocommerce_payment_complete', function($order_id){
 function lyf_pp_parse_capture_response($body){
     $d=is_string($body)?json_decode($body,true):$body;
     if(!is_array($d) || empty($d['purchase_units']) || !is_array($d['purchase_units'])) return null;
-    $total=0.0; $ids=array(); $custom=''; $invoice='';
+    $total=0.0; $ids=array(); $custom=''; $invoice=''; $captures=array();
     foreach($d['purchase_units'] as $pu){
         if(!is_array($pu)) continue;
         $caps=isset($pu['payments']['captures'])&&is_array($pu['payments']['captures'])
@@ -317,6 +317,8 @@ function lyf_pp_parse_capture_response($body){
                || !isset($amt['value']) || !is_numeric($amt['value']) || (float)$amt['value']<=0
                || empty($cap['id'])) continue;
             $total+=(float)$amt['value']; $ids[]=(string)$cap['id'];
+            $captures[]=array('id'=>(string)$cap['id'],
+                'amount'=>number_format((float)$amt['value'],2,'.',''));
             if($custom==='') $custom=(string)($pu['custom_id']??($cap['custom_id']??''));
             if($invoice==='') $invoice=(string)($pu['invoice_id']??'');
         }
@@ -324,7 +326,7 @@ function lyf_pp_parse_capture_response($body){
     if($total<=0 || !$ids) return null;
     return array('amount'=>number_format($total,2,'.',''),
         'currency'=>'USD','capture_id'=>implode(',',$ids),
-        'custom_id'=>$custom,'invoice_id'=>$invoice,
+        'custom_id'=>$custom,'invoice_id'=>$invoice,'captures'=>$captures,
         'paypal_order_id'=>(string)($d['id']??''));
 }
 function lyf_pp_record_capture($order,$cap){
@@ -332,27 +334,78 @@ function lyf_pp_record_capture($order,$cap){
     // Never record unverified currency/amount as USD charged (P1-3).
     if(($cap['currency']??'')!=='USD' || !is_numeric($cap['amount'])
        || (float)$cap['amount']<=0) return false;
-    $cap['amount']=number_format((float)$cap['amount'],2,'.','');
+    // GPT 65c2e91 P2-5: bind capture evidence to THIS order: KRW
+    // order, PPCP/PayPal payment method, and (when either side
+    // knows it) the expected PayPal order id must match.
+    if(method_exists($order,'get_currency') && $order->get_currency()!=='KRW') return false;
+    $method=method_exists($order,'get_payment_method')
+        ? (string)$order->get_payment_method() : '';
+    if($method!=='' && strpos($method,'ppcp')!==0 && strpos($method,'paypal')!==0){
+        error_log(sprintf('[lyf-pp] capture refused order=%d payment_method=%s not PPCP/PayPal',
+            (int)$order->get_id(),$method));
+        return false;
+    }
+    $expected_pp='';
+    foreach(array('_ppcp_paypal_order_id','_paypal_order_id','_lyf_paypal_order_id') as $k){
+        $v=(string)$order->get_meta($k); if($v!==''){ $expected_pp=$v; break; }
+    }
+    $cap_pp=(string)($cap['paypal_order_id']??'');
+    if($expected_pp!=='' && $cap_pp!=='' && !hash_equals($expected_pp,$cap_pp)){
+        error_log(sprintf('[lyf-pp] capture refused order=%d paypal_order_id mismatch', (int)$order->get_id()));
+        return false;
+    }
+    // Per-capture ledger: partial captures accumulate by capture id;
+    // same id with a different amount is a conflict, never merged.
+    $incoming=array();
+    if(!empty($cap['captures']) && is_array($cap['captures'])){
+        foreach($cap['captures'] as $c){
+            if(!empty($c['id']) && isset($c['amount']) && is_numeric($c['amount'])
+               && (float)$c['amount']>0){
+                $incoming[(string)$c['id']]=number_format((float)$c['amount'],2,'.','');
+            }
+        }
+    }
+    if(!$incoming){
+        $txn=(string)($cap['capture_id']??'');
+        if($txn==='' && method_exists($order,'get_transaction_id')) $txn=(string)$order->get_transaction_id();
+        if($txn==='') return false;
+        $incoming[$txn]=number_format((float)$cap['amount'],2,'.','');
+    }
+    $ledger=$order->get_meta('_lyf_paypal_captures');
+    $ledger=is_array($ledger)?$ledger:array();
     $existing=(string)$order->get_meta('_lyf_paypal_charged_amount_usd');
-    if($existing!==''){
-        // Idempotent for the same capture; a different amount is a
-        // conflict to reconcile manually, never silently overwritten.
-        if($existing===$cap['amount']) return true;
+    if($existing!=='' && !$ledger){
+        // Legacy record without a ledger: only an identical total
+        // is idempotent; anything else needs manual reconciliation.
+        if($existing===number_format((float)$cap['amount'],2,'.','')) return true;
         error_log(sprintf('[lyf-pp] capture amount conflict order=%d recorded=%s new=%s; keeping recorded',
             (int)$order->get_id(),$existing,$cap['amount']));
         return false;
     }
-    $txn=(string)($cap['capture_id']??'');
-    if($txn==='' && method_exists($order,'get_transaction_id')) $txn=(string)$order->get_transaction_id();
-    if($txn==='') return false;
-    $order->update_meta_data('_lyf_paypal_capture_amount_usd',$cap['amount']);
+    foreach($incoming as $cid=>$amt){
+        if(isset($ledger[$cid]) && $ledger[$cid]!==$amt){
+            error_log(sprintf('[lyf-pp] capture %s amount conflict order=%d recorded=%s new=%s',
+                $cid,(int)$order->get_id(),$ledger[$cid],$amt));
+            return false;
+        }
+        $ledger[$cid]=$amt;
+    }
+    $total=0.0; foreach($ledger as $amt) $total+=(float)$amt;
+    $total=number_format($total,2,'.','');
+    $ids=array_keys($ledger);
+    $order->update_meta_data('_lyf_paypal_captures',$ledger);
+    $order->update_meta_data('_lyf_paypal_capture_ids',$ids);
+    $order->update_meta_data('_lyf_paypal_capture_id',implode(',',$ids));
+    if($cap_pp!=='') $order->update_meta_data('_lyf_paypal_order_id',$cap_pp);
+    if($method!=='') $order->update_meta_data('_lyf_paypal_payment_method',$method);
+    $order->update_meta_data('_lyf_paypal_capture_amount_usd',$total);
     $order->update_meta_data('_lyf_paypal_charged_currency','USD');
-    $order->update_meta_data('_lyf_paypal_charged_amount_usd',$cap['amount']);
+    $order->update_meta_data('_lyf_paypal_charged_amount_usd',$total);
     $order->update_meta_data('_lyf_paypal_charged_status','verified_capture');
-    $order->add_order_note(sprintf('PayPal capture verified from gateway data: charged USD %s, capture %s.',$cap['amount'],$txn));
+    $order->add_order_note(sprintf('PayPal capture verified from gateway data: charged USD %s, capture %s.',$total,implode(',',$ids)));
     $order->save();
     $fresh=function_exists('wc_get_order')?wc_get_order($order->get_id()):null;
-    return $fresh && (string)$fresh->get_meta('_lyf_paypal_charged_amount_usd')===(string)$cap['amount'];
+    return $fresh && (string)$fresh->get_meta('_lyf_paypal_charged_amount_usd')===(string)$total;
 }
 function lyf_pp_capture_from_fee_meta($order){
     // PPCP webhook writes _ppcp_paypal_fees + payout meta; gross =

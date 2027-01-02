@@ -14,6 +14,32 @@
 if (!defined('ABSPATH')) { fwrite(STDERR, "run via wp eval-file\n"); exit(1); }
 global $wpdb;
 
+// GPT 65c2e91 P1-1: a backup is only a backup once it is persisted
+// AND read back byte-identical from the options table (update_option
+// returning false also means "unchanged", so the return value alone
+// proves nothing). Callers must abort BEFORE any data write when
+// this returns false.
+function lyf_tax_backup_verified($name, $value) {
+    global $wpdb;
+    update_option($name, $value, false);
+    wp_cache_delete($name, 'options');
+    wp_cache_delete('alloptions', 'options');
+    $raw = $wpdb->get_var($wpdb->prepare(
+        "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name));
+    if ($raw === null) return false;
+    $back = maybe_unserialize($raw);
+    return hash_equals(hash('sha256', serialize($back)),
+                       hash('sha256', serialize($value)));
+}
+function lyf_tax_backup_readable($name) {
+    global $wpdb;
+    $raw = $wpdb->get_var($wpdb->prepare(
+        "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name));
+    if ($raw === null || $raw === '') return false;
+    $back = maybe_unserialize($raw);
+    return $back !== false && $back !== null && $back !== array() && $back !== '';
+}
+
 function lyf_tax_load_json($candidates, $label, &$errors) {
     foreach ($candidates as $c) {
         if (!is_readable($c)) continue;
@@ -69,18 +95,32 @@ if ($errors) {
 }
 echo "PREFLIGHT OK pages=8 snippet9 present\n";
 
-// Backups before writes (first-run page backup wins).
-if (!get_option('lyf_korean_pages_backup_20270102')) {
+// Backups before writes (first-run page backup wins). P1-1: every
+// backup write must persist + read back verified, else abort with
+// no writes. P2-4 (65c2e91): snippet backup triggers when code OR
+// active needs changing, and stores the FULL original record.
+if (!lyf_tax_backup_readable('lyf_korean_pages_backup_20270102')) {
     $backup = array();
     foreach ($pages as $slug => $p) {
         $backup[$slug] = array('ID' => (int) $p->ID, 'title' => $p->post_title, 'content' => $p->post_content);
     }
-    update_option('lyf_korean_pages_backup_20270102', $backup, false);
-    echo "BACKUP saved option lyf_korean_pages_backup_20270102\n";
+    if (!lyf_tax_backup_verified('lyf_korean_pages_backup_20270102', $backup)) {
+        fwrite(STDERR, "BACKUP FAIL lyf_korean_pages_backup_20270102; aborting, no writes made\n");
+        exit(1);
+    }
+    echo "BACKUP saved+verified option lyf_korean_pages_backup_20270102\n";
 }
-if (!hash_equals(hash('sha256', $row->code), hash('sha256', $code))) {
-    update_option('lyf_snippet9_backup_20270102', $row->code, false);
-    echo "BACKUP saved option lyf_snippet9_backup_20270102\n";
+$snippet_needs_change = !hash_equals(hash('sha256', $row->code), hash('sha256', $code))
+    || (int) $row->active !== 1;
+if ($snippet_needs_change) {
+    $snippet_backup = array('id' => (int) $row->id, 'name' => $row->name,
+        'code' => $row->code, 'active' => (int) $row->active);
+    if (!lyf_tax_backup_verified('lyf_snippet9_backup_full_20270102', $snippet_backup)
+        || !lyf_tax_backup_verified('lyf_snippet9_backup_20270102', $row->code)) {
+        fwrite(STDERR, "BACKUP FAIL lyf_snippet9_backup_full_20270102; aborting, no writes made\n");
+        exit(1);
+    }
+    echo "BACKUP saved+verified lyf_snippet9_backup_full_20270102 (code+active)\n";
 }
 
 $fail = 0;

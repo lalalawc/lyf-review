@@ -22,6 +22,7 @@ $ship_diff = !empty($_POST['ship_to_different_address']);
 $sc = ($ship_diff && !empty($_POST['shipping_country']))
 ? strtoupper(trim(sanitize_text_field(wp_unslash($_POST['shipping_country'])))) : $bc;
 }
+if ($sc === '') { wc_add_notice('Please select your shipping country. / 배송 국가를 선택해 주세요.', 'error'); return; }
 if ($sc !== 'KR') return;
 $p = isset($_POST['billing_pccc']) ? strtoupper(trim(sanitize_text_field(wp_unslash($_POST['billing_pccc'])))) : '';
 if (!preg_match('/^P[0-9]{12}$/', $p) && !(preg_match('/^[A-Z0-9]{6,20}$/', $p) && preg_match('/[0-9]/', $p))) wc_add_notice("PCCC: P + 12 digits, or passport number. \u{AC1C}\u{C778}\u{D1B5}\u{AD00}\u{ACE0}\u{C720}\u{BD80}\u{D638}", 'error');
