@@ -330,5 +330,58 @@ ok($remapped_ids === array(5, 21) && $remap_bad === 0,
 list($remapped_ids, $remap_bad) = $remap(array(5, 9), array(5 => 5, 9 => 0));
 ok($remap_bad === 1, 'term relations unmapped id counted as error');
 
+// 8) 2027-01-02 brand footer pointed at old brand-story pages
+// (ids 111/112/113, discontinued copy) instead of slug about-us;
+// brand sentence no longer 성인용 스퀴시 브랜드.
+$about_body = isset($data['about-us']['body']) ? $data['about-us']['body'] : '';
+ok(strpos($about_body, '성인용 실리콘 말랑이 브랜드') !== false,
+    'cleaned.json about-us new brand sentence present');
+ok(strpos($about_body, '성인용 스퀴시 브랜드') === false,
+    'cleaned.json about-us old brand sentence absent');
+$shopify_cleaned = file_get_contents($root . '/shopify/cleaned-pages-20270102.json');
+ok(strpos($shopify_cleaned, '성인용 실리콘 말랑이 브랜드') !== false
+    && strpos($shopify_cleaned, '성인용 스퀴시 브랜드') === false,
+    'shopify cleaned copy brand sentence synced');
+$footer3 = file_get_contents($root . '/wp-scripts/wp-footer-shopify-sync.php');
+foreach (array('get_page_by_path($slug)', 'pll_get_post_translations',
+               'refusing old brand-story fallback',
+               'no brand-story fallback',
+               "'about-us','shipping-return','safety-notice','faq'",
+               'lyf_old_brand_slugs') as $m) {
+    ok(strpos($footer3, $m) !== false, "footer slug resolution: $m");
+}
+foreach (array('array(111', 'array(112', 'array(113') as $m) {
+    ok(strpos($footer3, $m) === false, "footer no hardcoded old brand id: $m");
+}
+$mu = file_get_contents($root . '/wp-mu-plugins/lyf-fix-20261227.php');
+ok(strpos($mu, 'pll_get_post_translations') !== false
+    && strpos($mu, "'about-us','shipping-return','safety-notice','faq'") !== false,
+    'mu runtime footer resolves about-us by slug/translation');
+foreach (array("111,'브랜드", "112,'ブランド", "113,'About") as $m) {
+    ok(strpos($mu, $m) === false, "mu runtime footer no old brand id: $m");
+}
+ok(strpos($mu, 'fail-closed: omit, never old brand-story') !== false,
+    'mu runtime footer unresolved link omitted');
+$brand = file_get_contents($root . '/wp-scripts/wp-brand-story-redirect.php');
+foreach (array('lyf_brand_story_backup_latest', 'ROLLBACK NOT VERIFIED',
+               'hash_equals', '크림 클라우드', '다종 세트',
+               'absence check query failed',
+               'pll_get_post_translations') as $m) {
+    ok(strpos($brand, $m) !== false, "brand-story sync guard: $m");
+}
+$b = strpos($brand, "lyf_brand_backup_verified('lyf_brand_story_backup_latest'");
+$w = strpos($brand, 'wp_update_post(array(');
+ok($b !== false && $w !== false && $b < $w,
+    'brand-story verified backup precedes first write');
+// Resolver fail-closed simulation: missing translation yields 0
+// (omitted/error), never the old brand-story id.
+$resolve_brand = function ($translations, $lang) {
+    return isset($translations[$lang]) ? (int) $translations[$lang] : 0;
+};
+ok($resolve_brand(array('ko' => 200, 'ja' => 201), 'en') === 0,
+    'brand resolver missing translation fail-closed, no old id fallback');
+ok($resolve_brand(array('ko' => 200, 'en' => 202), 'en') === 202,
+    'brand resolver uses translation group id');
+
 echo "MIGRATION SCRIPTS TEST pass=$pass fail=$fail\n";
 exit($fail === 0 ? 0 : 1);

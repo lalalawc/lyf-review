@@ -156,3 +156,10 @@ Production acceptance still open: Function deploy/enable/bypass, PayPal capture/
 - ✅ P2-1 fix-content 回滚补全：_weight 行/缺失、分类定义、删新增分类、重建误删分类（term_id 变化重映射关系+Polylang 并报 NOT VERIFIED）、DB 回读逐项验证。
 - ✅ P2-2 footer+fix-content 全部直查 DB 走 last_error helper，查询失败不等于无记录；回滚写结果全查。
 - ⏳ 本轮整改提交待父代理部署 VM+访客复核；生产验收未闭环：Function 启用、并发真机、PayPal capture/退款、token 日志脱敏实查、护照句线上正文。
+
+## Brand footer wrong-page fix (2027-01-02, after e6fbada)
+- ✅ e6fbada 两 P2 整改 CI run 53273529962 success。
+- ✅ 页脚品牌指错旧页已修（源头）：footer 脚本 + lyf-fix 运行时页脚不再硬编码 111/112/113，改 KO slug about-us 等 + Polylang 翻译组解析 JA/EN，解析不到 fail-closed，绝不回退 brand-story；terms/business 双轨不动、校验 slug。
+- ✅ 品牌句改 성인용 실리콘 말랑이 브랜드（cleaned 两份同步逐字节一致）；触感 슬로우 리턴 不动。
+- ✅ 新增 wp-brand-story-redirect.php：内容同步（非重定向，自包含可 DB 回读验证）把 about-us 三语内容同步进 brand-story 三语旧 slug，旧款文案清除。
+- ⏳ 本轮提交尚未部署：待父代理部署 VM（mu-plugin+footer+brand-story+韩文页同步）访客复核；Shopify about-us 线上品牌句待同步更新。

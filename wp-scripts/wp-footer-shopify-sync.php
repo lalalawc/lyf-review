@@ -322,26 +322,93 @@ function lyf_footer_rollback_ip_verified($ip_pages, $ip_snapshot, $ip_ids) {
 }
 
 // Same 8 items/order as Shopify footer menu; JA/EN mirror in translation.
-$footer = array(
-    'ko' => array(
-        array(111, '브랜드 소개'), array(15, '배송 · 교환 · 반품 안내'),
-        array(114, '안전 및 관리 안내'), array(19, '자주 묻는 질문'),
-        array(17, '이용약관'), array(3, '개인정보 처리방침'),
-        array(18, '사업자 정보'), array(isset($ip_ids['ko']) ? $ip_ids['ko'] : 0, '지식재산권'),
-    ),
-    'ja' => array(
-        array(112, 'ブランド紹介'), array(50, '配送・交換・返品のご案内'),
-        array(115, '安全・管理のご案内'), array(117, 'よくある質問'),
-        array(54, '利用規約'), array(55, 'プライバシーポリシー'),
-        array(49, '特定商取引法に基づく表記'), array(isset($ip_ids['ja']) ? $ip_ids['ja'] : 0, '知的財産権'),
-    ),
-    'en' => array(
-        array(113, 'About the Brand'), array(51, 'Shipping, Exchanges & Returns'),
-        array(116, 'Safety & Care'), array(118, 'FAQ'),
-        array(52, 'Terms'), array(53, 'Privacy Policy'),
-        array(119, 'Business Information'), array(isset($ip_ids['en']) ? $ip_ids['en'] : 0, 'Intellectual Property'),
-    ),
+// 2027-01-02 tan caught: brand item hard-coded page id 111/112/113,
+// which are the OLD brand-story pages (discontinued 크림 클라우드 /
+// 다종 세트 copy), while the synced brand page is slug about-us.
+// Resolve every slug-known item by KO slug + Polylang translation
+// group; unresolved translation = fail-closed error, NEVER fall back
+// to the old brand-story pages. Terms/business keep their known IDs
+// (entity dual-track, unchanged this round) but slug/language/publish
+// are validated and the slug is logged.
+$footer_titles = array(
+    'ko' => array('브랜드 소개','배송 · 교환 · 반품 안내','안전 및 관리 안내',
+                  '자주 묻는 질문','이용약관','개인정보 처리방침','사업자 정보','지식재산권'),
+    'ja' => array('ブランド紹介','配送・交換・返品のご案内','安全・管理のご案内',
+                  'よくある質問','利用規約','プライバシーポリシー','特定商取引法に基づく表記','知的財産権'),
+    'en' => array('About the Brand','Shipping, Exchanges & Returns','Safety & Care',
+                  'FAQ','Terms','Privacy Policy','Business Information','Intellectual Property'),
 );
+$footer_ko_slugs = array('about-us','shipping-return','safety-notice','faq',
+                         null,'privacy-policy',null,null);
+$footer_fixed_ids = array(
+    'ko' => array(4 => 17, 6 => 18),
+    'ja' => array(4 => 54, 6 => 49),
+    'en' => array(4 => 52, 6 => 119),
+);
+$lyf_old_brand_slugs = array('brand-story','brand-story-ja','brand-story-en');
+$footer = array('ko' => array(), 'ja' => array(), 'en' => array());
+foreach ($footer_titles['ko'] as $idx => $ko_title) {
+    $slug = $footer_ko_slugs[$idx];
+    if ($idx === 7) { // IP slot, created/verified below
+        foreach (array('ko','ja','en') as $lang)
+            $footer[$lang][$idx] = array(0, $footer_titles[$lang][$idx]);
+        continue;
+    }
+    if ($slug !== null) {
+        $ko_page = get_page_by_path($slug);
+        if (!$ko_page) {
+            $errors[] = "footer slug=$slug ko page not found by slug; fail-closed, refusing old brand-story fallback";
+            foreach (array('ko','ja','en') as $lang)
+                $footer[$lang][$idx] = array(0, $footer_titles[$lang][$idx]);
+            continue;
+        }
+        if ($ko_page->post_name !== $slug)
+            $errors[] = "footer slug=$slug resolved post_name={$ko_page->post_name} mismatch";
+        if ($slug === 'about-us'
+            && (strpos($ko_page->post_content, '크림 클라우드') !== false
+                || strpos($ko_page->post_content, '다종 세트') !== false))
+            $errors[] = "footer about-us content still contains discontinued old-product copy";
+        $translations = function_exists('pll_get_post_translations')
+            ? (array) pll_get_post_translations($ko_page->ID) : array();
+        foreach (array('ko','ja','en') as $lang) {
+            $pid = ($lang === 'ko') ? (int) $ko_page->ID
+                : (isset($translations[$lang]) ? (int) $translations[$lang] : 0);
+            if (!$pid) {
+                $errors[] = "footer slug=$slug $lang translation unresolved via pll_get_post_translations; fail-closed, no brand-story fallback";
+                $footer[$lang][$idx] = array(0, $footer_titles[$lang][$idx]);
+                continue;
+            }
+            $page_slug = get_post_field('post_name', $pid);
+            if (in_array($page_slug, $lyf_old_brand_slugs, true))
+                $errors[] = "footer slug=$slug $lang resolved to old page slug=$page_slug id=$pid";
+            if (function_exists('pll_get_post_language')) {
+                $pl = pll_get_post_language($pid);
+                if ($pl !== $lang)
+                    $errors[] = "footer slug=$slug $lang id=$pid polylang=" . ($pl ?: 'none') . " mismatch";
+            }
+            $footer[$lang][$idx] = array($pid, $footer_titles[$lang][$idx]);
+            echo "RESOLVE footer $lang slug=$slug id=$pid post_name=$page_slug\n";
+        }
+        continue;
+    }
+    // Terms/business: known IDs, validate slug/language/publish.
+    foreach (array('ko','ja','en') as $lang) {
+        $pid = (int) $footer_fixed_ids[$lang][$idx];
+        $page_slug = $pid ? get_post_field('post_name', $pid) : '';
+        if (!$pid || $page_slug === '' || $page_slug === false)
+            $errors[] = "footer fixed $lang {$footer_titles[$lang][$idx]} id=$pid slug unresolved";
+        elseif (in_array($page_slug, $lyf_old_brand_slugs, true))
+            $errors[] = "footer fixed $lang {$footer_titles[$lang][$idx]} id=$pid points at old slug=$page_slug";
+        if ($pid && function_exists('pll_get_post_language')) {
+            $pl = pll_get_post_language($pid);
+            if ($pl !== $lang)
+                $errors[] = "footer fixed $lang {$footer_titles[$lang][$idx]} id=$pid polylang=" . ($pl ?: 'none') . " mismatch";
+        }
+        $footer[$lang][$idx] = array($pid, $footer_titles[$lang][$idx]);
+        echo "RESOLVE footer fixed $lang {$footer_titles[$lang][$idx]} id=$pid slug=$page_slug\n";
+    }
+}
+foreach ($footer as $lang => $items) ksort($footer[$lang]);
 
 // Resolve footer menus + language BEFORE any page/menu write.
 $locations = get_nav_menu_locations();

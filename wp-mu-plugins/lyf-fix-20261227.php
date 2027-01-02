@@ -541,20 +541,46 @@ if (!function_exists('lyf_fix_render_trust')) {
         // footer menu; JA/EN mirror the same 8 items in translation.
         // Third element = slug fallback when no fixed page ID is known
         // (intellectual-property page is created by the sync script).
+        // 2027-01-02: brand item must resolve slug about-us (+ Polylang
+        // translations), never the old brand-story page ids 111/112/113
+        // with discontinued-product copy. Unresolved = omit the link.
         $policies = array(
-            'ko' => array(array(111,'브랜드 소개'),array(15,'배송 · 교환 · 반품 안내'),array(114,'안전 및 관리 안내'),array(19,'자주 묻는 질문'),array(17,'이용약관'),array(3,'개인정보 처리방침'),array(18,'사업자 정보'),array(0,'지식재산권','intellectual-property-rights')),
-            'ja' => array(array(112,'ブランド紹介'),array(50,'配送・交換・返品のご案内'),array(115,'安全・管理のご案内'),array(117,'よくある質問'),array(54,'利用規約'),array(55,'プライバシーポリシー'),array(49,'特定商取引法に基づく表記'),array(0,'知的財産権','intellectual-property-rights-ja')),
-            'en' => array(array(113,'About the Brand'),array(51,'Shipping, Exchanges & Returns'),array(116,'Safety & Care'),array(118,'FAQ'),array(52,'Terms'),array(53,'Privacy Policy'),array(119,'Business Information'),array(0,'Intellectual Property','intellectual-property-rights-en')),
+            'ko' => array('브랜드 소개','배송 · 교환 · 반품 안내','안전 및 관리 안내','자주 묻는 질문','이용약관','개인정보 처리방침','사업자 정보','지식재산권'),
+            'ja' => array('ブランド紹介','配送・交換・返品のご案内','安全・管理のご案内','よくある質問','利用規約','プライバシーポリシー','特定商取引法に基づく表記','知的財産権'),
+            'en' => array('About the Brand','Shipping, Exchanges & Returns','Safety & Care','FAQ','Terms','Privacy Policy','Business Information','Intellectual Property'),
         );
-        $links = isset($policies[$lang]) ? $policies[$lang] : $policies['ko'];
+        $policy_ko_slugs = array('about-us','shipping-return','safety-notice','faq',null,'privacy-policy',null,null);
+        $policy_fixed_ids = array(
+            'ko' => array(4 => 17, 6 => 18),
+            'ja' => array(4 => 54, 6 => 49),
+            'en' => array(4 => 52, 6 => 119),
+        );
+        $policy_ip_slugs = array('ko' => 'intellectual-property-rights',
+            'ja' => 'intellectual-property-rights-ja', 'en' => 'intellectual-property-rights-en');
+        $old_brand_slugs = array('brand-story','brand-story-ja','brand-story-en');
+        $titles = isset($policies[$lang]) ? $policies[$lang] : $policies['ko'];
         echo '<nav class="lyf-policy-links" aria-label="policies">';
-        foreach ($links as $link) {
-            $pid = (int) $link[0];
-            if (!$pid && !empty($link[2])) {
-                $page = get_page_by_path($link[2]);
+        foreach ($titles as $idx => $title) {
+            $pid = 0;
+            if ($idx === 7) {
+                $page = get_page_by_path($policy_ip_slugs[$lang]);
                 if ($page) $pid = (int) $page->ID;
+            } elseif ($policy_ko_slugs[$idx] !== null) {
+                $ko_page = get_page_by_path($policy_ko_slugs[$idx]);
+                if ($ko_page) {
+                    if ($lang === 'ko') {
+                        $pid = (int) $ko_page->ID;
+                    } elseif (function_exists('pll_get_post_translations')) {
+                        $tr = (array) pll_get_post_translations($ko_page->ID);
+                        if (!empty($tr[$lang])) $pid = (int) $tr[$lang];
+                    }
+                }
+            } else {
+                $pid = (int) $policy_fixed_ids[$lang][$idx];
             }
-            if ($pid && 'publish' === get_post_status($pid)) echo '<a href="' . esc_url(get_permalink($pid)) . '">' . esc_html($link[1]) . '</a>';
+            if (!$pid) continue; // fail-closed: omit, never old brand-story
+            if (in_array(get_post_field('post_name', $pid), $old_brand_slugs, true)) continue;
+            if ('publish' === get_post_status($pid)) echo '<a href="' . esc_url(get_permalink($pid)) . '">' . esc_html($title) . '</a>';
         }
         echo '</nav></section>';
     }
