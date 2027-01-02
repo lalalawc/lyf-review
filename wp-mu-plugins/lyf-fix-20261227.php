@@ -555,11 +555,23 @@ add_action('wp_footer', 'lyf_fix_render_trust', 5);
 /* lyf-fixed-price-20261227: maintainable fixed prices by product ID; no Premmerce. */
 if (!function_exists('lyf_fixed_price_config')) {
     function lyf_fixed_price_config() {
-        return apply_filters('lyf_fixed_price_config', array(
+        $cfg = array(
             'ko' => array('currency'=>'KRW','decimals'=>0,'symbol'=>'₩','prices'=>array(10=>'29900',11=>'31900',12=>'32900',13=>'34900',14=>'59900')),
             'ja' => array('currency'=>'JPY','decimals'=>0,'symbol'=>'¥','prices'=>array(31=>'1490',33=>'1590',35=>'1690',37=>'1890',39=>'3980')),
             'en' => array('currency'=>'USD','decimals'=>2,'symbol'=>'$','prices'=>array(32=>'9.99',34=>'10.99',36=>'11.99',38=>'12.99',40=>'25.99')),
-        ));
+        );
+        // 2027-01-01 trilingual 14 SKU: deploy script writes id=>price per lang
+        // (option lyf_fixed_price_ids); merged so JA/EN fixed prices survive rebuilds.
+        $extra = function_exists('get_option') ? get_option('lyf_fixed_price_ids', null) : null;
+        if (is_array($extra)) {
+            foreach ($extra as $lang=>$prices) {
+                if (!isset($cfg[$lang]) || !is_array($prices)) continue;
+                foreach ($prices as $id=>$price) {
+                    if ((int)$id > 0 && is_numeric($price)) $cfg[$lang]['prices'][(int)$id] = (string)$price;
+                }
+            }
+        }
+        return apply_filters('lyf_fixed_price_config', $cfg);
     }
     function lyf_fixed_price_for_product($product_id) {
         foreach (lyf_fixed_price_config() as $lang=>$cfg) {

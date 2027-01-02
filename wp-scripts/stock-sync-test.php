@@ -555,5 +555,47 @@ lyf_check('write_all lock-lost owner flagged', $lost_owner === false);
 lyf_check('write_all lock-lost no sibling writes',
     (int)$GLOBALS['lyf_postmeta'][10]['_stock'] === 5
     && (int)$GLOBALS['lyf_postmeta'][31]['_stock'] === 5);
+// GPT 8a659d P2-1: registry lock renew + fencing before write.
+$GLOBALS['lyf_opts'] = array();
+$reg_owner = lyf_stock_registry_lock_acquire(1);
+lyf_check('registry lock acquire', is_string($reg_owner));
+lyf_check('registry lock renew own', lyf_stock_registry_lock_renew($reg_owner) !== false);
+$GLOBALS['lyf_opts']['lyf_stock_bind_pending_lock'] = 'thief|' . time();
+lyf_check('registry lock renew stolen refused',
+    lyf_stock_registry_lock_renew($reg_owner) === false);
+$GLOBALS['lyf_opts'] = array('lyf_stock_bind_pending' => array('keep' => array('order_id' => 1, 'until' => time() + 60)));
+$reg_write = lyf_stock_registry_update(function($v) {
+    // Simulate stale takeover during read+$fn (slow DB > 30s).
+    $GLOBALS['lyf_opts']['lyf_stock_bind_pending_lock'] = 'thief|' . time();
+    $v['new'] = array('order_id' => 2, 'until' => time() + 60);
+    return $v;
+});
+lyf_check('registry update lock-lost refused', $reg_write === false);
+lyf_check('registry update lock-lost no overwrite',
+    !isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['new'])
+    && isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['keep']));
+// GPT 8a659d P2-2: completed + stock reduced releases residual.
+$retry = $GLOBALS['lyf_hooks']['lyf_stock_bind_retry'];
+$GLOBALS['lyf_opts'] = array(
+    'lyf_stock_res_10' => array('tokC' => array('qty' => 1, 'expires' => time() + 3600, 'order_id' => 2004)),
+    'lyf_stock_bind_pending' => array('tokC' => array('order_id' => 2004, 'until' => time() + 3600, 'mismatch' => 0)));
+$GLOBALS['lyf_order_meta'][2004]['_order_stock_reduced'] = 'yes';
+$GLOBALS['lyf_order_status'] = 'completed';
+call_user_func($retry, 2004, 'tokC');
+lyf_check('completed reduced residual released',
+    !isset($GLOBALS['lyf_opts']['lyf_stock_res_10']['tokC']));
+lyf_check('completed reduced pending cleared',
+    !isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['tokC']));
+// Completed but reduction unconfirmed: never blind-release.
+$GLOBALS['lyf_opts'] = array(
+    'lyf_stock_res_10' => array('tokD' => array('qty' => 1, 'expires' => time() + 3600, 'order_id' => 2005)),
+    'lyf_stock_bind_pending' => array('tokD' => array('order_id' => 2005, 'until' => time() + 3600, 'mismatch' => 0)));
+$GLOBALS['lyf_order_meta'][2005]['_order_stock_reduced'] = '';
+call_user_func($retry, 2005, 'tokD');
+lyf_check('completed unreduced reservation retained',
+    isset($GLOBALS['lyf_opts']['lyf_stock_res_10']['tokD']));
+lyf_check('completed unreduced pending retained',
+    isset($GLOBALS['lyf_opts']['lyf_stock_bind_pending']['tokD']));
+$GLOBALS['lyf_order_status'] = 'pending';
 
 exit($fail ? 1 : 0);

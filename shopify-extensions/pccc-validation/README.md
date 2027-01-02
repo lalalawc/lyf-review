@@ -47,3 +47,7 @@ Deploy (owner/Shopify CLI, needs app + store auth):
   then bypass-test: forged cart attributes, direct /checkout,
   PayPal Express, Shop Pay, KR valid/invalid/empty PCCC, KR passport, non-KR.
 Local logic test: node shopify-extensions/pccc-validation/test/run.test.mjs
+
+Deployment package / step-by-step (CLI vs browser, completion criteria):
+see DEPLOY.md in this directory. Status 2027-01-02: logic tests 14/14
+PASS locally; NOT deployed, NOT activated.

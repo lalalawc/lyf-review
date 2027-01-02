@@ -103,3 +103,14 @@
   币种显式 USD 才 verified；P2-1/P2-2 购物车去重复收集/自选国家；
   P2-3/P2-4 capture+compensate 失败注入测试入仓；P2-5 pycache 删除
 - 👤 P2-6 CI 网页启用；P2-7 VM/主题/Function/PayPal/并发真实验收
+
+## GPT 8a659d 复审销账（2027-01-02）
+- ✅代码 P2-1 注册表锁续租+fencing（registry+pp-attempts 写前验权，
+  锁丢不写走重试）；P2-2 completed 终态（确认减库存才释放残留，
+  未确认不盲放保留保护重试）；P2-3 deploy 回滚逐文件 cmp 备份
+  后才撤维护模式；README v5→v8 文档同步。回归断言已入
+  stock-sync-test，待 VM php 实跑（本地 wasm 未跑起，不冒充）。
+- 👤后台 P2-4 PCCC token URL 日志权限/保存期；P2-5 Shopify 原生
+  PCCC 员工/应用订单权限与保留删除流程。
+- ⏳生产验收：WP 部署+线上 SHA256+访客、主题 v8、Function
+  deploy/启用/绕过、CI 启用、PayPal 真实交易、并发真机、Snippet#9。

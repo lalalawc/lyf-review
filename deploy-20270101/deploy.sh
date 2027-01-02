@@ -88,7 +88,19 @@ rollback_and_clear() {
   echo "DEPLOY FAILED, auto-rolling back (maintenance stays ON)" >&2
   if bash "$BK/rollback.sh"; then
     ok=1
-    for f in $FILES; do php -l "$MU/$f" >/dev/null 2>&1 || ok=0; done
+    # Rollback verification (GPT 8a659d P2-3): php -l alone does
+    # not prove the restored set equals the pre-deploy backup.
+    # Byte-compare every deployed file against the backup (a file
+    # absent from the backup must be absent after rollback too);
+    # maintenance is removed ONLY if all 14 match AND lint passes.
+    for f in $FILES; do
+      if [ -f "$BK/mu-plugins-before/$f" ]; then
+        cmp -s "$BK/mu-plugins-before/$f" "$MU/$f" || { echo "ROLLBACK HASH DIFF $f (restored != backup)" >&2; ok=0; }
+      elif [ -e "$MU/$f" ]; then
+        echo "ROLLBACK HASH DIFF $f (not in backup but present after rollback)" >&2; ok=0
+      fi
+      [ ! -f "$MU/$f" ] || php -l "$MU/$f" >/dev/null 2>&1 || ok=0
+    done
     if [ "$ok" = 1 ]; then
       rm -f "$WP/.maintenance"; MAINT_ON=0
       echo "rollback verified, maintenance OFF" >&2

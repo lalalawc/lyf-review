@@ -1008,6 +1008,33 @@ function lyf_stock_registry_lock_release($owner){
     $n=$wpdb->delete($wpdb->options,array('option_name'=>'lyf_stock_bind_pending_lock','option_value'=>$owner));
     if($n && function_exists('wp_cache_delete')) wp_cache_delete('lyf_stock_bind_pending_lock','options');
 }
+/**
+ * Renew the registry lock (GPT 8a659d P2-1): same fencing as the
+ * per-group lock. Conditional update of the exact owner value
+ * refreshes the timestamp so a slow-but-alive registry mutation is
+ * never stale-taken-over at 30s. Returns the (possibly new) owner
+ * value, or false if the lock is no longer ours -- caller must
+ * stop writing and let the retry path re-apply the mutation.
+ */
+function lyf_stock_registry_lock_renew($owner){
+    global $wpdb;
+    if(!$owner || !isset($wpdb) || !$wpdb || !method_exists($wpdb,'update')) return false;
+    $parts=explode('|',(string)$owner);
+    $new=$parts[0].'|'.time();
+    if($new===$owner){
+        if(function_exists('wp_cache_delete')) wp_cache_delete('lyf_stock_bind_pending_lock','options');
+        return (string)get_option('lyf_stock_bind_pending_lock','')===(string)$owner
+            ? $owner : false;
+    }
+    $n=$wpdb->update($wpdb->options,
+        array('option_value'=>$new),
+        array('option_name'=>'lyf_stock_bind_pending_lock','option_value'=>$owner));
+    if($n===1 || $n===true){
+        if(function_exists('wp_cache_delete')) wp_cache_delete('lyf_stock_bind_pending_lock','options');
+        return $new;
+    }
+    return false;
+}
 /** Locked registry mutation: $fn(array $v) returns new array. Verified by read-back. */
 function lyf_stock_registry_update($fn){
     $owner=lyf_stock_registry_lock_acquire(5);
@@ -1015,6 +1042,18 @@ function lyf_stock_registry_update($fn){
     try{
         $v=lyf_stock_bind_pending();
         $v=call_user_func($fn,$v);
+        // Fencing (GPT 8a659d P2-1): renew + verify ownership
+        // immediately before the write. A large registry / slow DB
+        // can exceed the 30s stale window during read+$fn; if the
+        // lock was taken over, do NOT write over the new owner's
+        // registry -- report failure so callers retain protection
+        // and schedule a retry.
+        $renewed=lyf_stock_registry_lock_renew($owner);
+        if($renewed===false){
+            error_log('[lyf-stock] bind registry lock LOST before write; mutation NOT applied, retry required');
+            $owner=null; return false;
+        }
+        $owner=$renewed;
         update_option('lyf_stock_bind_pending',$v,false);
         $back=lyf_stock_bind_pending();
         // Verify the complete registry payload, not just token names:
@@ -1122,6 +1161,38 @@ add_action('lyf_stock_bind_retry',function($order_id,$token){
     // RELEASE the reservation, not keep extending its protection.
     $status=null;
     if(function_exists('wc_get_order')){ $o=wc_get_order($order_id); if($o) $status=$o->get_status(); }
+    if($status==='completed'){
+        // Completed terminal state (GPT 8a659d P2-2): normally
+        // woocommerce_reduce_order_stock already released the
+        // reservation. If a residual reservation remains, release
+        // it ONLY when stock reduction is confirmed
+        // (_order_stock_reduced=yes); otherwise the sale may not
+        // be reflected in shared stock yet -- never blind-release,
+        // keep compensation protection and retry for manual/auto
+        // reconciliation.
+        $reduced=null;
+        if(function_exists('wc_get_order')){ $o=wc_get_order($order_id);
+            if($o && method_exists($o,'get_meta')) $reduced=(string)$o->get_meta('_order_stock_reduced'); }
+        if($reduced==='yes'){
+            $released=lyf_stock_res_release_order($order_id);
+            $cleared=$released && lyf_stock_bind_pending_clear($order_id,$token);
+            if($cleared){
+                error_log(sprintf('[lyf-stock] bind retry order=%d status=completed stock_reduced=yes: residual reservation released and pending cleared',(int)$order_id));
+                return;
+            }
+            error_log(sprintf('[lyf-stock] bind retry order=%d status=completed stock_reduced=yes: release/clear not verified; retry retained',(int)$order_id));
+        } else {
+            error_log(sprintf('[lyf-stock] bind retry order=%d status=completed stock_reduced=%s: NOT blind-releasing; protection retained for reconciliation',(int)$order_id,$reduced===null||$reduced===''?'unknown':$reduced));
+        }
+        lyf_stock_registry_update(function($v) use ($order_id,$token){
+            $prev=isset($v[$token])?$v[$token]:array();
+            $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200,
+                'mismatch'=>!empty($prev['mismatch'])?1:0); return $v;
+        });
+        if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token)))
+            wp_schedule_single_event(time()+300,'lyf_stock_bind_retry',array((int)$order_id,$token));
+        return;
+    }
     if(in_array($status,array('cancelled','failed','refunded'),true)){
         $released=lyf_stock_res_release_order($order_id);
         $cleared=$released && lyf_stock_bind_pending_clear($order_id,$token);
@@ -1236,6 +1307,14 @@ function lyf_stock_pp_attempts_update($fn) {
         $now = time();
         foreach ($v as $k => $e) if (!isset($e['expires']) || $e['expires'] < $now) unset($v[$k]);
         $v = call_user_func($fn, $v);
+        // Same registry-lock fencing as lyf_stock_registry_update
+        // (GPT 8a659d P2-1): never write under a taken-over lock.
+        $renewed = lyf_stock_registry_lock_renew($owner);
+        if ($renewed === false) {
+            error_log('[lyf-stock] pp-attempt registry lock LOST before write; mutation NOT applied');
+            $owner = null; return false;
+        }
+        $owner = $renewed;
         update_option('lyf_stock_pp_attempts', $v, false);
         if (function_exists('wp_cache_delete')) wp_cache_delete('lyf_stock_pp_attempts', 'options');
         $back = get_option('lyf_stock_pp_attempts', array());
