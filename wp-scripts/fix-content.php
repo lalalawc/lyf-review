@@ -10,6 +10,29 @@ $log = function ($m) { echo $m . "\n"; };
 $changed = 0;
 $warn = 0;
 
+/* ---- DB helpers: query failure is never "no rows" (GPT 362709e P2-1) ---- */
+function lyf_fc_db_get_var($sql, &$err) {
+    global $wpdb;
+    $wpdb->last_error = '';
+    $v = $wpdb->get_var($sql);
+    $err = $wpdb->last_error;
+    return $v;
+}
+function lyf_fc_db_get_row($sql, &$err) {
+    global $wpdb;
+    $wpdb->last_error = '';
+    $v = $wpdb->get_row($sql);
+    $err = $wpdb->last_error;
+    return $v;
+}
+function lyf_fc_db_get_col($sql, &$err) {
+    global $wpdb;
+    $wpdb->last_error = '';
+    $v = $wpdb->get_col($sql);
+    $err = $wpdb->last_error;
+    return $v;
+}
+
 /* ---- mandatory backup: all pages/products + product_cat terms ---- */
 $lyf_backup_dir = getenv('LYF_BACKUP_DIR') ?: dirname(ABSPATH) . '/lyf-backups';
 if (!is_dir($lyf_backup_dir) && !mkdir($lyf_backup_dir, 0700, true)) {
@@ -17,55 +40,312 @@ if (!is_dir($lyf_backup_dir) && !mkdir($lyf_backup_dir, 0700, true)) {
     exit(1);
 }
 $lyf_snapshot = array('posts' => array(), 'terms' => array());
-foreach (get_posts(array('post_type' => array('page', 'product'), 'posts_per_page' => -1,
-        'post_status' => array('publish', 'draft', 'private', 'pending'))) as $bp) {
+global $wpdb;
+$wpdb->last_error = '';
+$lyf_backup_posts = get_posts(array('post_type' => array('page', 'product'), 'posts_per_page' => -1,
+        'post_status' => array('publish', 'draft', 'private', 'pending')));
+if ($wpdb->last_error !== '') {
+    fwrite(STDERR, "FAIL backup get_posts DB error: {$wpdb->last_error}, aborting before any write\n");
+    exit(1);
+}
+foreach ($lyf_backup_posts as $bp) {
+    $weight_rows = array_map('strval', (array) get_post_meta($bp->ID, '_weight', false));
+    $cats = wp_get_object_terms($bp->ID, 'product_cat', array('fields' => 'ids'));
+    if (is_wp_error($cats)) {
+        fwrite(STDERR, "FAIL backup product_cat post {$bp->ID}: " . $cats->get_error_message() . ", aborting before any write\n");
+        exit(1);
+    }
     $lyf_snapshot['posts'][] = array('id' => (int) $bp->ID, 'type' => $bp->post_type,
         'slug' => $bp->post_name, 'status' => $bp->post_status,
         'post_content' => $bp->post_content,
-        '_weight' => get_post_meta($bp->ID, '_weight', true),
-        'product_cat' => wp_get_object_terms($bp->ID, 'product_cat', array('fields' => 'ids')));
+        '_weight' => isset($weight_rows[0]) ? $weight_rows[0] : '',
+        '_weight_rows' => $weight_rows,
+        '_weight_exists' => metadata_exists('post', $bp->ID, '_weight'),
+        'product_cat' => array_map('intval', $cats));
 }
+$wpdb->last_error = '';
 $lyf_terms = get_terms(array('taxonomy' => 'product_cat', 'hide_empty' => false));
-if (is_wp_error($lyf_terms)) { fwrite(STDERR, "FAIL backup get_terms: ".$lyf_terms->get_error_message().", aborting before any write\n"); exit(1); }
-if (!is_wp_error($lyf_terms)) {
-    foreach ($lyf_terms as $bt) {
-        $lyf_snapshot['terms'][] = array('term_id' => (int) $bt->term_id,
-            'name' => $bt->name, 'slug' => $bt->slug, 'count' => (int) $bt->count);
-    }
+if (is_wp_error($lyf_terms) || $wpdb->last_error !== '') {
+    fwrite(STDERR, "FAIL backup get_terms: " . (is_wp_error($lyf_terms) ? $lyf_terms->get_error_message() : $wpdb->last_error) . ", aborting before any write\n");
+    exit(1);
+}
+foreach ($lyf_terms as $bt) {
+    $lyf_snapshot['terms'][] = array('term_id' => (int) $bt->term_id,
+        'term_taxonomy_id' => (int) $bt->term_taxonomy_id,
+        'name' => $bt->name, 'slug' => $bt->slug,
+        'description' => isset($bt->description) ? $bt->description : '',
+        'parent' => isset($bt->parent) ? (int) $bt->parent : 0,
+        'count' => (int) $bt->count,
+        'pll_lang' => function_exists('pll_get_term_language')
+            ? (pll_get_term_language($bt->term_id) ?: null) : null,
+        'pll_translations' => function_exists('pll_get_term_translations')
+            ? pll_get_term_translations($bt->term_id) : null);
 }
 $lyf_backup_file = $lyf_backup_dir . '/fix-content-' . date('Ymd-His') . '.json';
-if (file_put_contents($lyf_backup_file, json_encode($lyf_snapshot, JSON_UNESCAPED_UNICODE)) === false
-    || !is_file($lyf_backup_file) || filesize($lyf_backup_file) === 0) {
-    fwrite(STDERR, "FAIL backup write failed ($lyf_backup_file), aborting before any write\n");
+$lyf_backup_json = json_encode($lyf_snapshot, JSON_UNESCAPED_UNICODE);
+if ($lyf_backup_json === false
+    || file_put_contents($lyf_backup_file, $lyf_backup_json) === false
+    || !is_file($lyf_backup_file) || filesize($lyf_backup_file) === 0
+    || file_get_contents($lyf_backup_file) !== $lyf_backup_json) {
+    fwrite(STDERR, "FAIL backup write/readback failed ($lyf_backup_file), aborting before any write\n");
     exit(1);
 }
 @chmod($lyf_backup_file, 0600);
 echo "backup $lyf_backup_file\n";
+// GPT 362709e P2-1: rollback restores EVERYTHING the backup captured
+// and this script can change: post_content, _weight meta rows
+// (including originally-absent), product_cat definitions
+// (name/slug/description/parent/count), deletes terms created this
+// run, recreates terms deleted this run (term_id may change: product
+// relations + Polylang language/translations are remapped, and the
+// id change itself is reported as NOT VERIFIED, never ROLLBACK OK),
+// and restores product_cat relations. Afterwards caches are cleared
+// and every item is re-read directly from DB and compared against
+// the snapshot; any mismatch or DB query failure alarms on STDERR.
 function lyf_fail_stop($msg) {
-    global $lyf_backup_file, $lyf_snapshot;
+    global $lyf_backup_file, $lyf_snapshot, $wpdb;
     echo "FAIL $msg, rolling back from snapshot (backup: $lyf_backup_file)\n";
-    // GPT 8e483a2 #9: automatic rollback of every snapshotted post
-    // (content/weight/categories), each verified; failures reported.
-    $rb_fail = 0;
-    foreach ((array)($lyf_snapshot['posts'] ?? array()) as $sp) {
-        $cur = get_post($sp['id']); if (!$cur) continue;
-        if ($cur->post_content !== $sp['post_content']) {
-            $r = wp_update_post(array('ID' => $sp['id'], 'post_content' => $sp['post_content']), true);
-            clean_post_cache($sp['id']);
-            if (is_wp_error($r) || get_post($sp['id'])->post_content !== $sp['post_content']) $rb_fail++;
+    $errors = array();
+    $orig_terms = array();
+    foreach ((array)($lyf_snapshot['terms'] ?? array()) as $st) {
+        $orig_terms[(int) $st['term_id']] = $st;
+    }
+    // Current term set; a query failure means we cannot know what to
+    // delete/recreate, so it is an error, never an empty set.
+    $wpdb->last_error = '';
+    $current = get_terms(array('taxonomy' => 'product_cat', 'hide_empty' => false));
+    if (is_wp_error($current) || $wpdb->last_error !== '') {
+        $errors[] = "rollback get_terms query failed: "
+            . (is_wp_error($current) ? $current->get_error_message() : $wpdb->last_error);
+        $current = array();
+    }
+    $current_ids = array();
+    foreach ((array) $current as $ct) $current_ids[(int) $ct->term_id] = $ct;
+    // 1) Delete terms created this run (not in the snapshot).
+    foreach ($current_ids as $tid => $ct) {
+        if (isset($orig_terms[$tid])) continue;
+        $del = wp_delete_term($tid, 'product_cat');
+        if ($del !== true) {
+            $errors[] = "rollback delete created term $tid ({$ct->slug}) failed";
+            continue;
         }
-        if (isset($sp['product_cat']) && is_array($sp['product_cat'])) {
-            $r = wp_set_object_terms($sp['id'], array_map('intval', $sp['product_cat']), 'product_cat', false);
-            if (is_wp_error($r)) $rb_fail++;
+        $err = '';
+        $left = lyf_fc_db_get_var($wpdb->prepare(
+            "SELECT tt.term_id FROM {$wpdb->term_taxonomy} tt WHERE tt.term_id=%d AND tt.taxonomy='product_cat'",
+            $tid), $err);
+        if ($err !== '') $errors[] = "rollback verify deleted term $tid query failed: $err";
+        elseif ($left !== null) $errors[] = "rollback created term $tid still in DB after delete";
+        else unset($current_ids[$tid]);
+    }
+    // 2) Free original slugs still held by renamed surviving terms,
+    // so recreating a deleted term cannot get a uniquified slug.
+    foreach ($orig_terms as $tid => $st) {
+        if (!isset($current_ids[$tid])) continue;
+        if ($current_ids[$tid]->slug !== $st['slug']) {
+            $tmp = 'lyf-rb-' . $tid . '-' . substr(md5($st['slug']), 0, 8);
+            $r = wp_update_term($tid, 'product_cat', array('slug' => $tmp));
+            if (is_wp_error($r)) $errors[] = "rollback free slug term $tid: " . $r->get_error_message();
         }
     }
-    echo $rb_fail ? "ROLLBACK INCOMPLETE ($rb_fail), restore manually from $lyf_backup_file\n" : "ROLLBACK OK\n";
+    // 3) Recreate terms deleted this run; map original -> current id.
+    $id_map = array();
+    foreach ($orig_terms as $tid => $st) {
+        if (isset($current_ids[$tid])) { $id_map[$tid] = $tid; continue; }
+        $r = wp_insert_term($st['name'], 'product_cat', array(
+            'slug' => $st['slug'], 'description' => $st['description'], 'parent' => 0));
+        if (is_wp_error($r) || empty($r['term_id'])) {
+            $errors[] = "rollback recreate deleted term $tid ({$st['slug']}) failed: "
+                . (is_wp_error($r) ? $r->get_error_message() : 'no term_id returned');
+            $id_map[$tid] = 0;
+            continue;
+        }
+        $id_map[$tid] = (int) $r['term_id'];
+        if ($id_map[$tid] !== $tid) {
+            $errors[] = "rollback term_id changed for {$st['slug']}: original $tid recreated as "
+                . "{$id_map[$tid]}; relations/Polylang remapped but exact restore impossible";
+        }
+    }
+    // 4) Restore every original term definition (parent remapped).
+    foreach ($orig_terms as $tid => $st) {
+        $mid = isset($id_map[$tid]) ? (int) $id_map[$tid] : 0;
+        if (!$mid) continue;
+        $parent_orig = isset($st['parent']) ? (int) $st['parent'] : 0;
+        $parent_mapped = 0;
+        if ($parent_orig !== 0) {
+            $parent_mapped = isset($id_map[$parent_orig]) ? (int) $id_map[$parent_orig] : 0;
+            if (!$parent_mapped) $errors[] = "rollback term $tid parent $parent_orig could not be restored";
+        }
+        $r = wp_update_term($mid, 'product_cat', array(
+            'name' => $st['name'], 'slug' => $st['slug'],
+            'description' => $st['description'], 'parent' => $parent_mapped));
+        if (is_wp_error($r)) $errors[] = "rollback restore term definition $tid: " . $r->get_error_message();
+    }
+    // 5) Polylang language + translation groups, remapped.
+    foreach ($orig_terms as $tid => $st) {
+        $mid = isset($id_map[$tid]) ? (int) $id_map[$tid] : 0;
+        if (!$mid) continue;
+        if (!empty($st['pll_lang'])) {
+            if (!function_exists('pll_set_term_language') || !function_exists('pll_get_term_language')) {
+                $errors[] = "rollback term $tid Polylang language {$st['pll_lang']} cannot restore (Polylang absent)";
+            } else {
+                pll_set_term_language($mid, $st['pll_lang']);
+                if (pll_get_term_language($mid) !== $st['pll_lang']) {
+                    $errors[] = "rollback term $tid Polylang language not persisted";
+                }
+            }
+        }
+        if (is_array($st['pll_translations']) && $st['pll_translations']) {
+            if (!function_exists('pll_save_term_translations')) {
+                $errors[] = "rollback term $tid Polylang translations cannot restore (Polylang absent)";
+            } else {
+                $remapped = array();
+                foreach ($st['pll_translations'] as $lang => $ttid) {
+                    $ttid = (int) $ttid;
+                    if (isset($id_map[$ttid]) && $id_map[$ttid]) $remapped[$lang] = (int) $id_map[$ttid];
+                    else $errors[] = "rollback term $tid Polylang translation $lang->$ttid cannot remap";
+                }
+                if (count($remapped) === count($st['pll_translations'])) {
+                    pll_save_term_translations($remapped);
+                }
+            }
+        }
+    }
+    // 6) Posts: content, _weight rows (absent stays absent), relations.
+    foreach ((array)($lyf_snapshot['posts'] ?? array()) as $sp) {
+        $pid = (int) $sp['id'];
+        $cur = get_post($pid);
+        if (!$cur) { $errors[] = "rollback post $pid missing, cannot restore"; continue; }
+        if ($cur->post_content !== $sp['post_content']) {
+            $r = wp_update_post(array('ID' => $pid, 'post_content' => $sp['post_content']), true);
+            if (is_wp_error($r)) $errors[] = "rollback post $pid content: " . $r->get_error_message();
+        }
+        delete_post_meta($pid, '_weight');
+        if (metadata_exists('post', $pid, '_weight')) {
+            $errors[] = "rollback post $pid _weight still present after delete";
+        }
+        foreach ((array)($sp['_weight_rows'] ?? array()) as $wrow) {
+            if (!add_post_meta($pid, '_weight', $wrow, false)) {
+                $errors[] = "rollback post $pid _weight row restore failed";
+            }
+        }
+        $want_cats = array();
+        foreach ((array)($sp['product_cat'] ?? array()) as $tid) {
+            $tid = (int) $tid;
+            if (isset($id_map[$tid]) && $id_map[$tid]) $want_cats[] = (int) $id_map[$tid];
+            else $errors[] = "rollback post $pid product_cat $tid cannot remap";
+        }
+        $r = wp_set_object_terms($pid, $want_cats, 'product_cat', false);
+        if (is_wp_error($r)) $errors[] = "rollback post $pid product_cat: " . $r->get_error_message();
+        clean_post_cache($pid);
+    }
+    $mapped_ids = array_values(array_filter(array_map('intval', $id_map)));
+    if ($mapped_ids && function_exists('wp_update_term_count_now')) {
+        wp_update_term_count_now($mapped_ids, 'product_cat');
+    }
+    foreach ($mapped_ids as $mid) {
+        if (function_exists('clean_term_cache')) clean_term_cache($mid, 'product_cat');
+    }
+    if (function_exists('wp_cache_flush')) wp_cache_flush();
+    // 7) DB readback verification, item by item vs snapshot.
+    $err = '';
+    $db_term_ids = lyf_fc_db_get_col(
+        "SELECT tt.term_id FROM {$wpdb->term_taxonomy} tt WHERE tt.taxonomy='product_cat'", $err);
+    if ($err !== '') {
+        $errors[] = "rollback verify product_cat term list query failed: $err";
+    } else {
+        $db_set = array_map('intval', (array) $db_term_ids); sort($db_set);
+        $want_set = $mapped_ids; sort($want_set);
+        if ($db_set !== $want_set) {
+            $errors[] = "extra product_cat terms after rollback or missing terms: DB=["
+                . implode(',', $db_set) . "] snapshot-mapped=[" . implode(',', $want_set) . "]";
+        }
+    }
+    foreach ($orig_terms as $tid => $st) {
+        $mid = isset($id_map[$tid]) ? (int) $id_map[$tid] : 0;
+        if (!$mid) { $errors[] = "rollback verify term $tid ({$st['slug']}) not recreated"; continue; }
+        $err = '';
+        $row = lyf_fc_db_get_row($wpdb->prepare(
+            "SELECT t.name,t.slug,tt.description,tt.parent,tt.count FROM {$wpdb->terms} t"
+            . " INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_id=t.term_id"
+            . " WHERE t.term_id=%d AND tt.taxonomy='product_cat'", $mid), $err);
+        if ($err !== '') { $errors[] = "rollback verify term $tid query failed: $err"; continue; }
+        if (!$row) { $errors[] = "rollback verify term $tid missing in DB"; continue; }
+        if ($row->name !== $st['name']) $errors[] = "rollback verify term $tid name mismatch";
+        if ($row->slug !== $st['slug']) $errors[] = "rollback verify term $tid slug mismatch";
+        if ($row->description !== $st['description']) $errors[] = "rollback verify term $tid description mismatch";
+        $parent_orig = isset($st['parent']) ? (int) $st['parent'] : 0;
+        $parent_want = $parent_orig ? (isset($id_map[$parent_orig]) ? (int) $id_map[$parent_orig] : -1) : 0;
+        if ((int) $row->parent !== $parent_want) $errors[] = "rollback verify term $tid parent mismatch";
+        if ((int) $row->count !== (int) $st['count']) $errors[] = "rollback verify term $tid count mismatch";
+        if (!empty($st['pll_lang']) && function_exists('pll_get_term_language')) {
+            if (pll_get_term_language($mid) !== $st['pll_lang']) {
+                $errors[] = "rollback verify term $tid Polylang language mismatch";
+            }
+        }
+        if (is_array($st['pll_translations']) && $st['pll_translations']
+            && function_exists('pll_get_term_translations')) {
+            $want_tr = array();
+            foreach ($st['pll_translations'] as $lang => $ttid) {
+                $ttid = (int) $ttid;
+                $want_tr[$lang] = isset($id_map[$ttid]) ? (int) $id_map[$ttid] : 0;
+            }
+            $now_tr = array_map('intval', (array) pll_get_term_translations($mid));
+            ksort($want_tr); ksort($now_tr);
+            if ($now_tr !== $want_tr) $errors[] = "rollback verify term $tid Polylang translations mismatch";
+        }
+    }
+    foreach ((array)($lyf_snapshot['posts'] ?? array()) as $sp) {
+        $pid = (int) $sp['id'];
+        $err = '';
+        $content = lyf_fc_db_get_var($wpdb->prepare(
+            "SELECT post_content FROM {$wpdb->posts} WHERE ID=%d", $pid), $err);
+        if ($err !== '') $errors[] = "rollback verify post $pid content query failed: $err";
+        elseif ($content === null) $errors[] = "rollback verify post $pid missing in DB";
+        elseif ($content !== $sp['post_content']) $errors[] = "rollback verify post $pid content mismatch";
+        $err = '';
+        $wrows = lyf_fc_db_get_col($wpdb->prepare(
+            "SELECT meta_value FROM {$wpdb->postmeta} WHERE post_id=%d AND meta_key='_weight' ORDER BY meta_id ASC",
+            $pid), $err);
+        if ($err !== '') {
+            $errors[] = "rollback verify post $pid _weight query failed: $err";
+        } elseif (array_map('strval', (array) $wrows) !== array_map('strval', (array)($sp['_weight_rows'] ?? array()))) {
+            $errors[] = "_weight rows mismatch after rollback post $pid";
+        }
+        $err = '';
+        $rel = lyf_fc_db_get_col($wpdb->prepare(
+            "SELECT tt.term_id FROM {$wpdb->term_relationships} tr"
+            . " INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id=tr.term_taxonomy_id"
+            . " WHERE tr.object_id=%d AND tt.taxonomy='product_cat'", $pid), $err);
+        if ($err !== '') {
+            $errors[] = "rollback verify post $pid product_cat query failed: $err";
+        } else {
+            $rel_set = array_map('intval', (array) $rel); sort($rel_set);
+            $want_set = array();
+            foreach ((array)($sp['product_cat'] ?? array()) as $tid) {
+                $tid = (int) $tid;
+                $want_set[] = isset($id_map[$tid]) ? (int) $id_map[$tid] : 0;
+            }
+            sort($want_set);
+            if ($rel_set !== $want_set) $errors[] = "product_cat relations mismatch after rollback post $pid";
+        }
+    }
+    if ($errors) {
+        foreach ($errors as $e) fwrite(STDERR, "ROLLBACK FAIL ALARM $e\n");
+        fwrite(STDERR, "ROLLBACK NOT VERIFIED errors=" . count($errors)
+            . " restore manually from $lyf_backup_file\n");
+        exit(1);
+    }
+    echo "ROLLBACK OK VERIFIED posts=" . count((array)($lyf_snapshot['posts'] ?? array()))
+        . " terms=" . count($orig_terms)
+        . " match original snapshot (content/_weight/category definitions/relations, cache cleared, DB re-read)\n";
     exit(1);
 }
 function lyf_set_terms_verified($pid, $term_ids, $label) {
     $r = wp_set_object_terms($pid, array_map('intval', (array)$term_ids), 'product_cat', true);
     if (is_wp_error($r)) lyf_fail_stop("$label wp_set_object_terms: " . $r->get_error_message());
-    $cur = array_map('intval', (array)wp_get_object_terms($pid, 'product_cat', array('fields' => 'ids')));
+    $cur = wp_get_object_terms($pid, 'product_cat', array('fields' => 'ids'));
+    if (is_wp_error($cur)) lyf_fail_stop("$label wp_get_object_terms: " . $cur->get_error_message());
+    $cur = array_map('intval', (array)$cur);
     foreach ((array)$term_ids as $tid) if (!in_array((int)$tid, $cur, true)) lyf_fail_stop("$label term $tid not present after set (post $pid)");
 }
 
@@ -113,16 +393,29 @@ foreach ($lines as $key => $L) {
         if (substr($slug, -3) !== '-ko') { $ko = $t; }
         else { $dup = $t; }
     }
-    if (!$ko) { $r = wp_insert_term($L[0], 'product_cat'); $ko = is_wp_error($r) ? null : get_term($r['term_id'], 'product_cat'); echo "CHANGE created KO term $key\n"; $changed++; }
+    if (!$ko) {
+        $r = wp_insert_term($L[0], 'product_cat');
+        if (is_wp_error($r) || empty($r['term_id'])) lyf_fail_stop("create KO term $key: " . (is_wp_error($r) ? $r->get_error_message() : 'no term_id returned'));
+        $ko = get_term($r['term_id'], 'product_cat');
+        if (!$ko || is_wp_error($ko)) lyf_fail_stop("created KO term $key not readable");
+        echo "CHANGE created KO term $key\n"; $changed++;
+    }
     // merge duplicate -ko into main
     if (!empty($dup) && $ko && $dup->term_id !== $ko->term_id) {
-        foreach (get_objects_in_term($dup->term_id, 'product_cat') as $pid) {
+        $dup_objects = get_objects_in_term($dup->term_id, 'product_cat');
+        if (is_wp_error($dup_objects)) lyf_fail_stop("get_objects_in_term dup $key: " . $dup_objects->get_error_message());
+        foreach ($dup_objects as $pid) {
             lyf_set_terms_verified($pid, array((int) $ko->term_id), "merge dup $key");
             echo "CHANGE product $pid moved dup-term {$dup->term_id} -> {$ko->term_id}\n"; $changed++;
         }
         $del = wp_delete_term($dup->term_id, 'product_cat');
         if ($del !== true) lyf_fail_stop("delete dup term {$dup->term_id}");
-        if (get_term($dup->term_id, 'product_cat')) lyf_fail_stop("dup term {$dup->term_id} still exists after delete");
+        $dup_err = '';
+        $dup_left = lyf_fc_db_get_var($wpdb->prepare(
+            "SELECT tt.term_id FROM {$wpdb->term_taxonomy} tt WHERE tt.term_id=%d AND tt.taxonomy='product_cat'",
+            $dup->term_id), $dup_err);
+        if ($dup_err !== '') lyf_fail_stop("verify dup term {$dup->term_id} delete query failed: $dup_err");
+        if ($dup_left !== null) lyf_fail_stop("dup term {$dup->term_id} still exists after delete");
         echo "CHANGE deleted duplicate term {$dup->term_id} ({$dup->slug})\n"; $changed++;
     }
     $ids = array('ko' => $ko ? (int) $ko->term_id : 0);
@@ -131,7 +424,7 @@ foreach ($lines as $key => $L) {
         if (!$t) {
             $r = wp_insert_term($ns[0], 'product_cat', array('slug' => $ns[1]));
             if (is_wp_error($r)) lyf_fail_stop("create $lang term {$ns[1]}: " . $r->get_error_message());
-            else { $t = get_term($r['term_id'], 'product_cat'); echo "CHANGE created $lang term {$ns[0]} ({$ns[1]}) id={$t->term_id}\n"; $changed++; }
+            else { $t = get_term($r['term_id'], 'product_cat'); if (!$t || is_wp_error($t)) lyf_fail_stop("created $lang term {$ns[1]} not readable"); echo "CHANGE created $lang term {$ns[0]} ({$ns[1]}) id={$t->term_id}\n"; $changed++; }
         } else { echo "SKIP $lang term {$ns[1]} exists id={$t->term_id}\n"; }
         $ids[$lang] = $t ? (int) $t->term_id : 0;
     }
@@ -161,6 +454,7 @@ foreach ($lines as $key => $L) {
             $prod = get_page_by_path($slug, OBJECT, 'product');
             if (!$prod) { echo "WARN product not found $slug\n"; $warn++; continue; }
             $cur = wp_get_object_terms($prod->ID, 'product_cat', array('fields' => 'ids'));
+            if (is_wp_error($cur)) lyf_fail_stop("assign $slug cats read: " . $cur->get_error_message());
             if (in_array($ids[$lang], array_map('intval', $cur), true)) { echo "SKIP $slug already in cat {$ids[$lang]}\n"; }
             else { lyf_set_terms_verified($prod->ID, array($ids[$lang]), "assign $slug"); echo "CHANGE $slug -> cat {$ids[$lang]}\n"; $changed++; }
         }
@@ -170,6 +464,7 @@ foreach ($lines as $key => $L) {
 $ko_map = array('cream' => null, 'sound' => null, 'mini' => null, 'gift' => null);
 foreach (get_posts(array('post_type' => 'product', 'posts_per_page' => -1, 'post_status' => 'publish')) as $prod) {
     $cats = wp_get_object_terms($prod->ID, 'product_cat', array('fields' => 'ids'));
+    if (is_wp_error($cats)) lyf_fail_stop("product cats read {$prod->ID}: " . $cats->get_error_message());
     echo "PRODUCT {$prod->ID} " . urldecode($prod->post_name) . " cats=" . implode(',', $cats) . "\n";
 }
 if (function_exists('wp_update_term_count_now')) {

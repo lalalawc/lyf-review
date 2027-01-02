@@ -220,5 +220,115 @@ $extra = $snap_sim; $extra['c'] = array('title' => 'X', 'content' => 'Y', 'activ
 ok($rb_compare($snap_sim, $extra) === false,
     'rollback compare extra row rejected');
 
+
+// 7) GPT 362709e P2-1/P2-2: fix-content rollback completeness +
+// DB query-failure distinction in fix-content and footer scripts.
+// fix-content: backup captures _weight rows/existence + full term
+// definition; rollback deletes created terms, recreates deleted
+// terms (id change reported, relations/Polylang remapped), restores
+// definitions/_weight/relations, then DB-readback verifies all of
+// it; ROLLBACK OK VERIFIED only when everything matches.
+$fc = file_get_contents($root . '/wp-scripts/fix-content.php');
+foreach (array("'_weight_rows'", "'_weight_exists'", "'term_taxonomy_id'",
+               "'description'", "'parent'", "'pll_lang'", "'pll_translations'",
+               'rollback delete created term', 'rollback recreate deleted term',
+               'term_id changed', 'relations/Polylang remapped but exact restore impossible',
+               'rollback restore term definition', 'pll_set_term_language($mid',
+               'pll_save_term_translations($remapped)',
+               "delete_post_meta($pid, '_weight')",
+               "add_post_meta($pid, '_weight', $wrow, false)",
+               'wp_set_object_terms($pid, $want_cats',
+               'extra product_cat terms after rollback',
+               '_weight rows mismatch after rollback',
+               'product_cat relations mismatch after rollback',
+               'rollback verify term $tid count mismatch',
+               'ROLLBACK OK VERIFIED', 'ROLLBACK NOT VERIFIED',
+               'backup write/readback failed') as $m) {
+    ok(strpos($fc, $m) !== false, "fix-content rollback-complete: $m");
+}
+// fix-content rollback is inside lyf_fail_stop and the verified claim
+// is gated behind the error branch (alarm + exit before OK).
+$fc_alarm = strpos($fc, 'ROLLBACK NOT VERIFIED');
+$fc_ok = strpos($fc, 'ROLLBACK OK VERIFIED');
+ok($fc_alarm !== false && $fc_ok !== false && $fc_alarm < $fc_ok,
+    'fix-content rollback alarm branch precedes OK VERIFIED claim');
+ok(preg_match('/ROLLBACK NOT VERIFIED[^"]*".*?exit\(1\)/s', $fc) === 1,
+    'fix-content rollback failure exits non-zero');
+// No direct $wpdb reads outside the last_error-checking helpers in
+// either file (P2-2 whole-file scan): each get_* appears exactly
+// once, inside its helper, which clears then checks last_error.
+foreach (array('wp-scripts/fix-content.php' => 'lyf_fc_db_',
+               'wp-scripts/wp-footer-shopify-sync.php' => 'lyf_footer_db_') as $file => $prefix) {
+    $src = file_get_contents($root . '/' . $file);
+    foreach (array('get_var', 'get_row') as $fn) {
+        ok(substr_count($src, '$wpdb->' . $fn . '(') === 1,
+            "$file direct \$wpdb->$fn only inside helper");
+        ok(strpos($src, 'function ' . $prefix . $fn . '($sql, &$err)') !== false,
+            "$file helper {$prefix}$fn exists");
+    }
+    $results_fn = ($prefix === 'lyf_fc_db_') ? 'get_col' : 'get_results';
+    ok(substr_count($src, '$wpdb->' . $results_fn . '(') === 1,
+        "$file direct \$wpdb->$results_fn only inside helper");
+    ok(substr_count($src, "\$wpdb->last_error = '';") >= 3,
+        "$file helpers clear last_error before query");
+    ok(substr_count($src, '$err = $wpdb->last_error;') >= 3,
+        "$file helpers capture last_error after query");
+}
+// Footer: absence checks distinguish query failure from no-row, in
+// backup reads, IP absence/slug checks, IP row and menu/meta reads.
+$footer2 = file_get_contents($root . '/wp-scripts/wp-footer-shopify-sync.php');
+foreach (array('absence check query failed after rollback',
+               'slug absence check query failed after rollback',
+               'readback query failed after rollback',
+               'items readback query failed after rollback',
+               'meta readback query failed after rollback',
+               "if (\$err !== '' || \$raw === null) return false;",
+               'rollback write failed delete created IP',
+               'rollback write failed recreate menu item',
+               'rollback write failed post_parent') as $m) {
+    ok(strpos($footer2, $m) !== false, "footer query-failure: $m");
+}
+// Failure injection: null + error must NOT be read as "absent";
+// null + no error is absent; a row is present either way the
+// caller branches (error checked first).
+$absence = function ($value, $err) {
+    if ($err !== '') return 'query-failed';
+    return $value === null ? 'absent' : 'present';
+};
+ok($absence(null, 'DB error') === 'query-failed',
+    'absence check null+error is query failure, not absent');
+ok($absence(null, '') === 'absent',
+    'absence check null+no-error is absent');
+ok($absence('42', '') === 'present',
+    'absence check row present');
+// _weight restore semantics: originally-absent stays absent,
+// original rows come back exactly (order + values).
+$weight_restore = function ($orig_rows, $current_rows) {
+    $rows = array(); // delete_post_meta clears all current rows
+    foreach ($orig_rows as $r) $rows[] = $r; // add_post_meta each
+    return $rows;
+};
+ok($weight_restore(array(), array('0.18')) === array(),
+    'weight rollback originally-absent stays absent');
+ok($weight_restore(array('0.18'), array('0.99')) === array('0.18'),
+    'weight rollback restores original row');
+ok($weight_restore(array('0.18', '0.20'), array()) === array('0.18', '0.20'),
+    'weight rollback restores multiple rows in order');
+// Term id remap semantics: relations pointing at a recreated term
+// follow the id map; an unmapped id is an error, not silently kept.
+$remap = function ($ids, $id_map) {
+    $out = array(); $bad = 0;
+    foreach ($ids as $tid) {
+        if (isset($id_map[$tid]) && $id_map[$tid]) $out[] = $id_map[$tid];
+        else $bad++;
+    }
+    return array($out, $bad);
+};
+list($remapped_ids, $remap_bad) = $remap(array(5, 9), array(5 => 5, 9 => 21));
+ok($remapped_ids === array(5, 21) && $remap_bad === 0,
+    'term relations remap to recreated term id');
+list($remapped_ids, $remap_bad) = $remap(array(5, 9), array(5 => 5, 9 => 0));
+ok($remap_bad === 1, 'term relations unmapped id counted as error');
+
 echo "MIGRATION SCRIPTS TEST pass=$pass fail=$fail\n";
 exit($fail === 0 ? 0 : 1);

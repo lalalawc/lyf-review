@@ -38,23 +38,50 @@ $ip_pages = array(
 // first, rolled back on any later failure); Polylang language must
 // be explicitly set and equal to the menu language (empty = fail);
 // menu snapshot carries full item metadata for faithful restore.
+// GPT 362709e P2-2: a null/empty result can mean "no row" OR "query
+// failed". Every direct DB read goes through these helpers: clear
+// $wpdb->last_error before the query, report it after; callers must
+// treat a non-empty error as failure, never as absence.
+function lyf_footer_db_get_var($sql, &$err) {
+    global $wpdb;
+    $wpdb->last_error = '';
+    $v = $wpdb->get_var($sql);
+    $err = $wpdb->last_error;
+    return $v;
+}
+function lyf_footer_db_get_row($sql, &$err) {
+    global $wpdb;
+    $wpdb->last_error = '';
+    $v = $wpdb->get_row($sql);
+    $err = $wpdb->last_error;
+    return $v;
+}
+function lyf_footer_db_get_results($sql, &$err) {
+    global $wpdb;
+    $wpdb->last_error = '';
+    $v = $wpdb->get_results($sql);
+    $err = $wpdb->last_error;
+    return $v;
+}
 function lyf_footer_backup_verified($name, $value) {
     global $wpdb;
     update_option($name, $value, false);
     wp_cache_delete($name, 'options');
     wp_cache_delete('alloptions', 'options');
-    $raw = $wpdb->get_var($wpdb->prepare(
-        "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name));
-    if ($raw === null) return false;
+    $err = '';
+    $raw = lyf_footer_db_get_var($wpdb->prepare(
+        "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name), $err);
+    if ($err !== '' || $raw === null) return false;
     $back = maybe_unserialize($raw);
     return hash_equals(hash('sha256', serialize($back)),
                        hash('sha256', serialize($value)));
 }
 function lyf_footer_backup_readable($name) {
     global $wpdb;
-    $raw = $wpdb->get_var($wpdb->prepare(
-        "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name));
-    if ($raw === null || $raw === '') return false;
+    $err = '';
+    $raw = lyf_footer_db_get_var($wpdb->prepare(
+        "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name), $err);
+    if ($err !== '' || $raw === null || $raw === '') return false;
     $back = maybe_unserialize($raw);
     return $back !== false && $back !== null && $back !== array() && $back !== '';
 }
@@ -83,16 +110,22 @@ if (!lyf_footer_backup_verified('lyf_footer_ip_backup_latest', $ip_snapshot)) {
 echo "BACKUP saved+verified lyf_footer_ip_backup_latest\n";
 
 function lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids) {
+    $errors = array();
     foreach ($ip_pages as $lang => $cfg) {
         $snap = $ip_snapshot[$lang];
         if (!$snap['existed']) {
             if (!empty($ip_ids[$lang])) {
-                wp_delete_post($ip_ids[$lang], true);
+                if (!wp_delete_post($ip_ids[$lang], true)) {
+                    $errors[] = "rollback write failed delete created IP {$cfg['slug']} id={$ip_ids[$lang]}";
+                }
                 echo "ROLLBACK IP deleted created {$cfg['slug']} id={$ip_ids[$lang]}\n";
             }
         } else {
-            wp_update_post(array('ID' => $snap['ID'], 'post_title' => $snap['title'],
-                'post_content' => $snap['content'], 'post_status' => $snap['status']));
+            $res = wp_update_post(array('ID' => $snap['ID'], 'post_title' => $snap['title'],
+                'post_content' => $snap['content'], 'post_status' => $snap['status']), true);
+            if (is_wp_error($res)) {
+                $errors[] = "rollback write failed restore IP {$cfg['slug']}: " . $res->get_error_message();
+            }
             if (function_exists('pll_set_post_language') && $snap['pll_lang']) {
                 pll_set_post_language($snap['ID'], $snap['pll_lang']);
             }
@@ -107,6 +140,7 @@ function lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids) {
             echo "ROLLBACK IP restored {$cfg['slug']} id={$snap['ID']}\n";
         }
     }
+    return $errors;
 }
 
 // GPT c8fda98 P2: rollback is only "restored" once caches are
@@ -124,23 +158,29 @@ function lyf_footer_verify_ip_rollback($ip_pages, $ip_snapshot, $ip_ids) {
             if (!empty($ip_ids[$lang])) {
                 clean_post_cache($ip_ids[$lang]);
                 wp_cache_delete($ip_ids[$lang], 'posts');
-                $gone = $wpdb->get_var($wpdb->prepare(
-                    "SELECT ID FROM {$wpdb->posts} WHERE ID=%d", $ip_ids[$lang]));
-                if ($gone !== null) $errors[] = "IP {$cfg['slug']} created id={$ip_ids[$lang]} still in DB after rollback";
+                $err = '';
+                $gone = lyf_footer_db_get_var($wpdb->prepare(
+                    "SELECT ID FROM {$wpdb->posts} WHERE ID=%d", $ip_ids[$lang]), $err);
+                if ($err !== '') $errors[] = "IP {$cfg['slug']} absence check query failed after rollback: $err";
+                elseif ($gone !== null) $errors[] = "IP {$cfg['slug']} created id={$ip_ids[$lang]} still in DB after rollback";
             }
-            $slug_row = $wpdb->get_var($wpdb->prepare(
+            $err = '';
+            $slug_row = lyf_footer_db_get_var($wpdb->prepare(
                 "SELECT ID FROM {$wpdb->posts} WHERE post_name=%s AND post_type='page' AND post_status NOT IN ('trash','auto-draft')",
-                $cfg['slug']));
-            if ($slug_row !== null) $errors[] = "IP {$cfg['slug']} slug still present id=$slug_row after rollback (originally absent)";
+                $cfg['slug']), $err);
+            if ($err !== '') $errors[] = "IP {$cfg['slug']} slug absence check query failed after rollback: $err";
+            elseif ($slug_row !== null) $errors[] = "IP {$cfg['slug']} slug still present id=$slug_row after rollback (originally absent)";
             $checked++;
             continue;
         }
         clean_post_cache($snap['ID']);
         wp_cache_delete($snap['ID'], 'posts');
-        $row = $wpdb->get_row($wpdb->prepare(
+        $err = '';
+        $row = lyf_footer_db_get_row($wpdb->prepare(
             "SELECT ID,post_title,post_content,post_status,post_name,post_type FROM {$wpdb->posts} WHERE ID=%d",
-            $snap['ID']));
-        if (!$row) { $errors[] = "IP {$cfg['slug']} id={$snap['ID']} missing in DB after rollback"; continue; }
+            $snap['ID']), $err);
+        if ($err !== '') { $errors[] = "IP {$cfg['slug']} id={$snap['ID']} readback query failed after rollback: $err"; $checked++; continue; }
+        if (!$row) { $errors[] = "IP {$cfg['slug']} id={$snap['ID']} missing in DB after rollback"; $checked++; continue; }
         if ($row->post_title !== $snap['title']) $errors[] = "IP {$cfg['slug']} title mismatch after rollback";
         if (!hash_equals(hash('sha256', $row->post_content), hash('sha256', $snap['content'])))
             $errors[] = "IP {$cfg['slug']} content hash mismatch after rollback";
@@ -171,13 +211,19 @@ function lyf_footer_verify_menu_rollback($mid, $items) {
     $errors = array();
     if (function_exists('clean_term_cache')) clean_term_cache($mid, 'nav_menu');
     wp_cache_delete($mid, 'terms');
-    $rows = $wpdb->get_results($wpdb->prepare(
+    $err = '';
+    $rows = lyf_footer_db_get_results($wpdb->prepare(
         "SELECT p.ID,p.post_title,p.post_excerpt,p.post_content,p.menu_order,p.post_parent,p.post_status"
         . " FROM {$wpdb->posts} p"
         . " INNER JOIN {$wpdb->term_relationships} tr ON tr.object_id=p.ID"
         . " INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id=tr.term_taxonomy_id"
         . " WHERE tt.term_id=%d AND tt.taxonomy='nav_menu' AND p.post_type='nav_menu_item'"
-        . " ORDER BY p.menu_order ASC, p.ID ASC", $mid));
+        . " ORDER BY p.menu_order ASC, p.ID ASC", $mid), $err);
+    if ($err !== '') {
+        $errors[] = "menu $mid items readback query failed after rollback: $err";
+        return array(0, $errors);
+    }
+    $rows = (array) $rows;
     $expected = array_values((array) $items);
     usort($expected, function ($a, $b) {
         $pa = isset($a['position']) ? (int) $a['position'] : 0;
@@ -201,8 +247,14 @@ function lyf_footer_verify_menu_rollback($mid, $items) {
         $row = $rows[$i];
         clean_post_cache($row->ID);
         $meta = array();
-        foreach ($wpdb->get_results($wpdb->prepare(
-            "SELECT meta_key,meta_value FROM {$wpdb->postmeta} WHERE post_id=%d", $row->ID)) as $m) {
+        $err = '';
+        $meta_rows = lyf_footer_db_get_results($wpdb->prepare(
+            "SELECT meta_key,meta_value FROM {$wpdb->postmeta} WHERE post_id=%d", $row->ID), $err);
+        if ($err !== '') {
+            $errors[] = "menu $mid item[$i] meta readback query failed after rollback: $err";
+            continue;
+        }
+        foreach ((array) $meta_rows as $m) {
             $meta[$m->meta_key] = $m->meta_value;
         }
         $label = "menu $mid item[$i] {$it['title']}";
@@ -255,8 +307,9 @@ function lyf_footer_verify_menu_rollback($mid, $items) {
 // Roll back IP pages, then verify; prints VERIFIED only when every
 // item matches, otherwise alarms on STDERR. Returns bool.
 function lyf_footer_rollback_ip_verified($ip_pages, $ip_snapshot, $ip_ids) {
-    lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids);
+    $write_errors = lyf_footer_rollback_ip($ip_pages, $ip_snapshot, $ip_ids);
     list($checked, $errors) = lyf_footer_verify_ip_rollback($ip_pages, $ip_snapshot, $ip_ids);
+    $errors = array_merge((array) $write_errors, $errors);
     if ($errors) {
         foreach ($errors as $e) fwrite(STDERR, "ROLLBACK FAIL ALARM $e\n");
         fwrite(STDERR, "ROLLBACK NOT VERIFIED IP pages checked=$checked/" . count($ip_pages)
@@ -428,7 +481,12 @@ if (!$backup_ok) {
 
 function lyf_footer_restore($mid, $items) {
     global $wpdb;
-    foreach ((array) wp_get_nav_menu_items($mid) as $item) wp_delete_post($item->ID, true);
+    $errors = array();
+    foreach ((array) wp_get_nav_menu_items($mid) as $item) {
+        if (!wp_delete_post($item->ID, true)) {
+            $errors[] = "rollback write failed delete menu item {$item->ID} menu $mid";
+        }
+    }
     $pos = 1; $id_map = array(); $created = array();
     foreach ($items as $it) {
         $args = array(
@@ -457,6 +515,9 @@ function lyf_footer_restore($mid, $items) {
         if ($new_id && !is_wp_error($new_id)) {
             if (!empty($it['item_id'])) $id_map[(int) $it['item_id']] = (int) $new_id;
             $created[] = array($it, (int) $new_id);
+        } else {
+            $errors[] = "rollback write failed recreate menu item {$it['title']} menu $mid: "
+                . (is_wp_error($new_id) ? $new_id->get_error_message() : 'no id returned');
         }
     }
     // Second pass: parent may appear after its child in the snapshot,
@@ -466,11 +527,19 @@ function lyf_footer_restore($mid, $items) {
         $orig_parent = isset($it['parent']) ? (int) $it['parent'] : 0;
         $new_parent = ($orig_parent && isset($id_map[$orig_parent])) ? $id_map[$orig_parent] : 0;
         update_post_meta($new_id, '_menu_item_menu_item_parent', $new_parent);
-        $wpdb->update($wpdb->posts, array('post_parent' => $new_parent), array('ID' => $new_id));
+        if ((int) get_post_meta($new_id, '_menu_item_menu_item_parent', true) !== $new_parent) {
+            $errors[] = "rollback write failed parent meta item $new_id menu $mid";
+        }
+        $wpdb->last_error = '';
+        $upd = $wpdb->update($wpdb->posts, array('post_parent' => $new_parent), array('ID' => $new_id));
+        if ($upd === false || $wpdb->last_error !== '') {
+            $errors[] = "rollback write failed post_parent item $new_id menu $mid: {$wpdb->last_error}";
+        }
         clean_post_cache($new_id);
     }
     if (function_exists('clean_term_cache')) clean_term_cache($mid, 'nav_menu');
     wp_cache_delete($mid, 'terms');
+    return $errors;
 }
 
 $fail = 0; $restored_mids = array(); $rb_errors = array();
@@ -478,8 +547,10 @@ foreach ($footer_menu_ids as $mid) {
     $menu = wp_get_nav_menu_object($mid);
     $name = $menu ? $menu->name : '';
     $lang = $menu_lang[$mid];
-    foreach ((array) wp_get_nav_menu_items($mid) as $item) wp_delete_post($item->ID, true);
     $pos = 1; $menu_fail = 0;
+    foreach ((array) wp_get_nav_menu_items($mid) as $item) {
+        if (!wp_delete_post($item->ID, true)) { echo "FAIL menu=$name delete old item {$item->ID}\n"; $menu_fail++; }
+    }
     foreach ($footer[$lang] as $it) {
         $res = wp_update_nav_menu_item($mid, 0, array(
             'menu-item-title' => $it[1], 'menu-item-object-id' => $it[0],
@@ -497,7 +568,11 @@ foreach ($footer_menu_ids as $mid) {
     echo "MENU_TITLES $name: " . implode(' | ', $titles) . "\n";
     if ($menu_fail > 0) {
         echo "ROLLBACK menu=$name restoring snapshot\n";
-        lyf_footer_restore($mid, isset($snapshot[$mid]) ? $snapshot[$mid] : array());
+        $restore_errors = lyf_footer_restore($mid, isset($snapshot[$mid]) ? $snapshot[$mid] : array());
+        if ($restore_errors) {
+            foreach ($restore_errors as $e) fwrite(STDERR, "ROLLBACK FAIL ALARM $e\n");
+            $rb_errors = array_merge($rb_errors, $restore_errors);
+        }
         $restored_mids[] = $mid;
         list($rb_checked, $rb_menu_errors) = lyf_footer_verify_menu_rollback(
             $mid, isset($snapshot[$mid]) ? $snapshot[$mid] : array());
@@ -517,7 +592,11 @@ if ($fail > 0) {
     foreach ($footer_menu_ids as $mid) {
         if (in_array($mid, $restored_mids, true)) continue;
         echo "ROLLBACK menu id=$mid restoring snapshot (sibling menu failed)\n";
-        lyf_footer_restore($mid, isset($snapshot[$mid]) ? $snapshot[$mid] : array());
+        $restore_errors = lyf_footer_restore($mid, isset($snapshot[$mid]) ? $snapshot[$mid] : array());
+        if ($restore_errors) {
+            foreach ($restore_errors as $e) fwrite(STDERR, "ROLLBACK FAIL ALARM $e\n");
+            $rb_errors = array_merge($rb_errors, $restore_errors);
+        }
         $restored_mids[] = $mid;
     }
     $rb_total_items = 0;

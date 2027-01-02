@@ -148,4 +148,11 @@ Production acceptance still open: Function deploy/enable/bypass, PayPal capture/
 - 🟢 Shopify 发货政策 5~12→5~10 手改访客复核
 - 🟢 Shopify 空PCCC拦截：BoomGate免费版1规则 KR+原生栏空拦截访客实测；自有Function Basic不能启用
 - 🟢 Shopify 营销预选美国→韩国（市场只有韩国激活）
-- ⏳ Shopify 首页触感旧款名+购物车错字英文主题改访客复核、并发真机、PayPal capture退款
+- ✅ Shopify 首页触感旧款名+购物车错字英文已于 2027-01-02 15:19-15:23 改完访客复核（触感三卡实际商品整卡链接、购物车标题/推荐区韩化；主题编辑器改动未同步回仓）
+- ⏳ 并发真机、PayPal capture退款
+
+## GPT 362709e review remediation (2027-01-02)
+- ✅ 362709e 已部署首尔 VM（deploy.sh DEPLOY OK、清缓存、访客首页/商店/购物车 200），GPT 报告“尚需部署”是仓库记录未跟上，已更正。
+- ✅ P2-1 fix-content 回滚补全：_weight 行/缺失、分类定义、删新增分类、重建误删分类（term_id 变化重映射关系+Polylang 并报 NOT VERIFIED）、DB 回读逐项验证。
+- ✅ P2-2 footer+fix-content 全部直查 DB 走 last_error helper，查询失败不等于无记录；回滚写结果全查。
+- ⏳ 本轮整改提交待父代理部署 VM+访客复核；生产验收未闭环：Function 启用、并发真机、PayPal capture/退款、token 日志脱敏实查、护照句线上正文。
