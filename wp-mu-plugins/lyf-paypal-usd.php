@@ -212,6 +212,34 @@ add_filter('woocommerce_paypal_payments_sdk_script_args', function($args){
 // first real checkout (2027-01-02, tan's ₩1,600 test).
 add_filter('ppcp_create_order_request_body_data', 'lyf_pp_convert_body', 99);
 add_filter('ppcp_patch_order_request_body_data', 'lyf_pp_convert_body', 99);
+// Do NOT pass the checkout phone to PayPal (2027-01-02, tan test):
+// KR shipping + foreign (+86) billing phone made PayPal guest card
+// checkout validate the number as Korean and reject the last digit.
+// Phone stays on the WC order for customs/delivery; PayPal does not
+// need it to take payment. Strip every phone field from create and
+// patch bodies (payer.phone, shipping phone, patch ops touching
+// phone paths). Revert = remove these two add_filter lines.
+function lyf_pp_strip_phone($data){
+    if (!is_array($data)) return $data;
+    $drop = array('phone'=>true,'phone_number'=>true,'national_number'=>true,
+        'phone_type'=>true,'mobile_number'=>true,'telephone'=>true);
+    $out = array();
+    $was_list = true; $i = 0;
+    foreach (array_keys($data) as $k) { if ($k !== $i++) { $was_list = false; break; } }
+    foreach ($data as $k=>$v){
+        if (is_string($k) && isset($drop[strtolower($k)])) continue;
+        // Patch op whose path targets a phone field: drop whole op.
+        if (is_array($v) && isset($v['op'],$v['path']) && is_string($v['path'])
+            && preg_match('#(^|/)(phone|phone_number|national_number|mobile_number|telephone)(/|$)#', $v['path'])) {
+            continue;
+        }
+        $out[$k] = is_array($v) ? lyf_pp_strip_phone($v) : $v;
+    }
+    // Reindex sequential lists (patch ops) after drops.
+    return $was_list ? array_values($out) : $out;
+}
+add_filter('ppcp_create_order_request_body_data', 'lyf_pp_strip_phone', 98);
+add_filter('ppcp_patch_order_request_body_data', 'lyf_pp_strip_phone', 98);
 // Order note/meta (GPT 629e78f #6): at checkout_processed nothing has
 // been captured yet, so this is an ESTIMATE only -- never label it
 // "charged". The charged meta/note is written exclusively from
