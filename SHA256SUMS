@@ -40,7 +40,7 @@ d35d52508a88720fac36bd5e33990683b4863492364bbc235126c49d65fab351  wp-code-snippe
 0d1dc8a2267088a44ed008443c4f542765360128633f1b2b3d5e8b03ef2c0d8e  wp-code-snippets/lyf-product-size-display-fix.code-snippets.php
 997cf55d85bf91b62486e11e39fb70a95fc4990d5db2bf0e0ddeab7e9b41d44d  wp-mu-plugins/lyf-cart-drawer.php
 a615d971890290846c9c2f30e9b11214125c11b7d91f75a44476f033694d0496  wp-mu-plugins/lyf-drawer-qty-clip-fix.php
-c0c971dbae3c0a7260ea6051b7a719bf48adb6a62c5e57558bf300c6d38209a2  wp-mu-plugins/lyf-fix-20261227.php
+a896f9314936e60b19f02ba9f6742f4811d5c742eaef31c023414dd26dab168b  wp-mu-plugins/lyf-fix-20261227.php
 3a743073ba5978f2774139d63012846e3c25912d7468bf161c52ec9d0d9f2e90  wp-mu-plugins/lyf-free-shipping-auto.php
 612f7bcc8786f5b4074cad7e661b2a945fd81e29c4a5b35d6381adc895912286  wp-mu-plugins/lyf-na-cm-fix.php
 71b5af1089449a1fa557fc7c0bdf70ddb2ef7257e2a9afb11f01f43d1b2ce0b8  wp-mu-plugins/lyf-notice.php
@@ -67,5 +67,5 @@ e1f7cfc11c88bb8c1d1deb01bb47e40f055995a36406cf7d23c1d50341945bba  wp-scripts/pri
 17c06a8f2790c9c370978ec39fefe736d734b0f719fa7b89fc5eea1415d74663  wp-scripts/prod-hash-compare.sh
 2c7e0e1056839f3e47d054c21bbff55fc94f8551e0db0a25bb59c2b46c68c54a  wp-scripts/stock-sync-test.php
 5e406b933cf4e3ffa55ab919638464a7a613c434781549f76b35886183ef690c  wp-scripts/topbar-49900-run.sh
-4d8f6e21ec5cfd3d3993f237e5024a4c4bdde6c2c6fc778c6cc234acf1e97299  wp-scripts/verify.sh
+c4539fae08a20ca26340f7e145dc2797469b29e0d2dea53b2b35511921b4946a  wp-scripts/verify.sh
 2c85cc5e8650ffa9316b40727670f9a190a3907aa5bfc467751322dda35b3556  wp-scripts/visual-audit-run.sh

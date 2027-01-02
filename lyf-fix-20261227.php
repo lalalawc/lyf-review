@@ -186,9 +186,9 @@ if (!function_exists('lyf_fix_render_topbar')) {
         /* Banner must carry BOTH segments (2026-12-31 v2): dispatch
            1-2 business days + transit 5-12 business days, not transit only. */
         $bar = array(
-            'ko' => sprintf('주문 후 1–2영업일 이내 출고 · 배송 5–12영업일 · %s원 이상 무료배송 · 만 14세 이상 성인용 · 미화 150달러 이하 목록통관 시 별도 관세 없음(품목별 상이) · 초과 시 관세·부가세 수령인 부담 가능 · PCCC 필수 안내', lyf_fix_format_amount($thresholds['KRW'])),
-            'ja' => sprintf('ご注文後1–2営業日以内に発送 · 配送5–12営業日 · %s円以上で送料無料 · 14歳以上対象 · 米ドル150ドル以下の簡易通関では別途関税なし（品目により異なる）', lyf_fix_format_amount($thresholds['JPY'])),
-            'en' => sprintf('Ships in 1–2 business days · Delivery 5–12 business days · Free shipping on orders $%s+ · Ages 14+ · Orders up to US$150: no separate customs duty (varies by item)', lyf_fix_format_amount($thresholds['USD'])),
+            'ko' => sprintf('주문 후 1–2영업일 이내 출고 · 배송 5–12영업일 · %s원 이상 무료배송 · 만 14세 이상 성인용 · 150달러 이하 주문은 일반적으로 관부가세 면제 · PCCC 필수 안내', lyf_fix_format_amount($thresholds['KRW'])),
+            'ja' => sprintf('ご注文後1–2営業日以内に発送 · 配送5–12営業日 · %s円以上で送料無料 · 14歳以上対象 · 150米ドル以下のご注文は通常、関税・付加価値税が免除されます', lyf_fix_format_amount($thresholds['JPY'])),
+            'en' => sprintf('Ships in 1–2 business days · Delivery 5–12 business days · Free shipping on orders $%s+ · Ages 14+ · Orders up to US$150 are generally exempt from customs duty and VAT', lyf_fix_format_amount($thresholds['USD'])),
         );
         $nav_labels = array(
             'ko' => '언어 선택',
@@ -885,9 +885,9 @@ add_action('woocommerce_after_single_product_summary', function () {
 if (!function_exists('lyf_fix_neutral_customs_sentence')) {
     function lyf_fix_neutral_customs_sentence($lang) {
         $sentences = array(
-            'ko' => '미화 150달러 이하 목록통관 시 별도 관세 없음(품목별 상이) · 초과 시 관세·부가세 수령인 부담 가능',
-            'ja' => '米ドル150ドル以下の簡易通関では別途関税なし（品目により異なる）· 超過分は関税・付加価値税が受取人負担となる場合があります',
-            'en' => 'Orders up to US$150 under list clearance: no separate customs duty (varies by item); above US$150, duties and VAT may be charged to the recipient',
+            'ko' => '150달러 이하 주문은 일반적으로 관부가세 없이 받아보실 수 있어요. 개인 사용 목적으로 주문하신 경우, 과세가격이 미화 150달러 이하이면 일반적으로 관세와 부가세가 면제됩니다. 대부분의 2~4개 주문은 이 기준 안에 들어갑니다. 다만 최종 면세 여부는 한국 세관의 통관 기준과 적용 환율에 따라 달라질 수 있습니다. 미화 150달러를 초과하는 주문은 전체 과세가격을 기준으로 관세와 부가세(10%)가 부과될 수 있으며, 이 경우 발생하는 세금은 수령인께서 부담하셔야 합니다.',
+            'ja' => '150米ドル以下のご注文は通常、関税・付加価値税なしでお受け取りいただけます。個人使用目的で、課税価格が150米ドル以下の場合、通常は関税と付加価値税が免除されます。最終的な免税可否は韓国税関の基準と適用為替レートにより異なる場合があります。150米ドルを超えるご注文は、課税価格全体を基準に関税と付加価値税（10%）が課される場合があり、その税金は受取人のご負担となります。',
+            'en' => 'Orders up to US$150 can generally be received without customs duty or VAT. For personal use, when the taxable value is US$150 or less, customs duty and VAT are generally exempt. Final exemption depends on Korean customs criteria and the applicable exchange rate. Orders over US$150 may be charged customs duty and 10% VAT on the full taxable value, payable by the recipient.',
         );
         return isset($sentences[$lang]) ? $sentences[$lang] : $sentences['ko'];
     }
