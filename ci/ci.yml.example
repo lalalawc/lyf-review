@@ -1,13 +1,19 @@
-# CI TEMPLATE ONLY -- NOT ENABLED (GPT 629e78f #24).
-# The push token has no GitHub `workflow` permission, so this file cannot
-# be committed as .github/workflows/ci.yml from here (GitHub returns 404
-# at tree creation; verified 2027-01-01). To enable: paste this content
-# into .github/workflows/ci.yml in the GitHub web UI once, then check the
-# first run. Until then nothing here has run in CI -- do not claim green.
+# CI workflow source. Enabled 2027-01-02: tan created
+# .github/workflows/ci.yml in the GitHub web UI (commit 29e4ed1) from
+# this template. First run 53249143486 failed with "No jobs were run":
+# the old one-line flow mapping
+#   concurrency: {group: ci-${{ github.ref }}, ...}
+# is invalid YAML (the ${{ }} braces break the flow mapping), so GitHub
+# could not parse the workflow and ran zero jobs. Fixed below by using
+# a block mapping. The push token has no GitHub `workflow` permission,
+# so .github/workflows/ci.yml itself can only be edited in the web UI;
+# keep this template and the live workflow in sync.
 name: CI
-on: [push, pull_request]
+"on": [push, pull_request]
 permissions: {contents: read}
-concurrency: {group: ci-${{ github.ref }}, cancel-in-progress: true}
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   check:
     runs-on: ubuntu-latest
