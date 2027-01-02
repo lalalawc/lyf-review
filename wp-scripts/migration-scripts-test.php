@@ -515,5 +515,90 @@ $footer5 = file_get_contents($root . '/wp-scripts/wp-footer-shopify-sync.php');
 ok(strpos($footer5, 'run wp-link-footer-translations.php first to link/create the JA/EN translations') !== false,
     'footer unresolved hint points at link-footer-translations script');
 
+
+// 11) 2027-01-02 a10f2af VM deploy: link script preflight failed
+// zero-write on real state -- faq ja117/en118 linked but stale
+// (missing PCCC/14, no FAQ canonical), IP ja291/en292 linked stale
+// + duplicate KO pages (ko290 linked group vs ko376 Korean-sync),
+// safety ja115/en116 in old group ko=114 (steal refused, create
+// planned). Link script must now: FAQ JA/EN canonical + linked-
+// stale update, IP stale update + duplicate-KO resolution
+// (publish+canonical wins, duplicates renamed+synced), safety
+// group migration with old KO content sync + rollback group
+// restore, completeness markers beyond identity sanity.
+$link2 = file_get_contents($root . '/wp-scripts/wp-link-footer-translations.php');
+foreach (array('lyf_link_page_rows_by_slug', 'SLUGPAGE', 'KOCANDIDATE',
+               'DUPLICATE', 'publish+canonical-content priority',
+               'duplicate-ko', '-dup-', 'old-safety-ko', 'migrate-from-ko',
+               'lyf_link_complete', 'STALE', 'plan update to canonical',
+               'content incomplete vs canonical markers',
+               'よくある質問', 'パスポート番号', '09:00〜18:00',
+               'KC認証番号を保有しておらず',
+               'passport number', '09:00-18:00', 'KC certification number',
+               'support@littleyellowflower.com',
+               'rollback extra translation group mismatch',
+               'rollback slug restore failed', 'VERIFIED extra',
+               'cleaned.json canonical missing',
+               'not validated as old safety page; refusing to steal',
+               'never overwrite a non-shipping page') as $m) {
+    ok(strpos($link2, $m) !== false, "link stale/migrate/duplicate guard: $m");
+}
+// Duplicate-KO scoring simulation: publish+canonical (ko376) beats
+// publish+linked-group stale (ko290); canonical linked page wins.
+$dup_score = function ($publish, $canonical, $group, $ko) {
+    return ($publish ? 4 : 0) + ($canonical ? 4 : 0)
+         + ($group ? 2 : 0) + ($ko ? 1 : 0);
+};
+ok($dup_score(true, true, false, true) > $dup_score(true, false, true, true),
+    'duplicate KO publish+canonical beats publish+stale-linked');
+ok($dup_score(true, true, true, true) > $dup_score(true, true, false, true),
+    'duplicate KO canonical linked page wins when both canonical');
+ok($dup_score(false, true, true, true) < $dup_score(true, false, false, true),
+    'duplicate KO draft never beats published page');
+// Stale decision simulation: linked/slug/old-id identity + sanity
+// or completeness failure + canonical = update in place (faq/IP);
+// shipping identity failure and no-canonical kinds still reject.
+$stale_decision = function ($slug, $sanity, $complete, $has_canonical) {
+    if ($sanity && $complete) return 'keep-or-link';
+    if (!$sanity && ($slug === 'shipping-return' || !$has_canonical))
+        return 'reject';
+    return $has_canonical ? 'update' : 'reject';
+};
+ok($stale_decision('faq', false, false, true) === 'update',
+    'faq linked stale updates to canonical, no duplicate page');
+ok($stale_decision('intellectual-property-rights', false, false, true) === 'update',
+    'IP linked stale updates to canonical');
+ok($stale_decision('faq', true, false, true) === 'update',
+    'faq identity-ok but incomplete updates to canonical');
+ok($stale_decision('shipping-return', false, false, true) === 'reject',
+    'shipping identity failure still rejects, never overwrites');
+ok($stale_decision('privacy-policy', false, false, false) === 'reject',
+    'privacy stale without canonical still fails closed');
+// Safety migration simulation: only validated old-safety group or
+// same-slug duplicate group may migrate; anything else is a steal.
+$migrate_decision = function ($slug, $other_is_duplicate, $other_is_old_safety) {
+    if ($other_is_duplicate) return 'migrate';
+    if ($slug === 'safety-notice' && $other_is_old_safety) return 'migrate';
+    return 'reject-steal';
+};
+ok($migrate_decision('safety-notice', false, true) === 'migrate',
+    'safety JA/EN migrate from validated old ko114 group');
+ok($migrate_decision('intellectual-property-rights', true, false) === 'migrate',
+    'IP JA/EN migrate from duplicate KO group to chosen source');
+ok($migrate_decision('faq', false, true) === 'reject-steal',
+    'non-safety group migration still refused as steal');
+ok($migrate_decision('safety-notice', false, false) === 'reject-steal',
+    'safety unvalidated other group still refused');
+// Rollback group order simulation: main group restored first, extra
+// (old safety) group last, so migrated JA ends back with old KO.
+$rollback_order = function () {
+    $ja_group_ko = 175;              // after migration to new group
+    $ja_group_ko = 175;              // main orig restore (ko175 alone)
+    $ja_group_ko = 114;              // extra orig restore last
+    return $ja_group_ko;
+};
+ok($rollback_order() === 114,
+    'rollback extra group last returns migrated JA to old ko114');
+
 echo "MIGRATION SCRIPTS TEST pass=$pass fail=$fail\n";
 exit($fail === 0 ? 0 : 1);

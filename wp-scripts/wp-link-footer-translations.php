@@ -18,10 +18,10 @@
 //   2. slug page <slug>-ja / <slug>-en
 //   3. known old footer page id (shipping ja50/en51, safety
 //      ja115/en116, faq ja117/en118, privacy ja55/en53)
-//   4. create with a faithful JA/EN translation (shipping, safety
-//      and IP have canonical bodies below; about-us is repaired by
-//      wp-brand-story-redirect.php, faq/privacy have no canonical
-//      body here and fail closed with a clear error instead of
+//   4. create with a faithful JA/EN translation (shipping, safety,
+//      faq and IP have canonical bodies below; about-us is repaired
+//      by wp-brand-story-redirect.php, privacy has no canonical
+//      body here and fails closed with a clear error instead of
 //      inventing a partial translation)
 // A candidate is only linked after validation: page type, publish
 // (a draft with correct identity is repaired to publish via the
@@ -52,6 +52,21 @@
 // pages and original translation groups restored) with DB
 // read-back verification, alarm + exit 1 on mismatch. Query
 // failure is never read as "page absent" (last_error helpers).
+//
+// 2027-01-02 VM deploy of a10f2af: deploy OK, this script preflight
+// failed zero-write. Real state: about-us ko173/ja377/en378 keep;
+// shipping ko176 only, ja50 shipping-returns-ja / en51
+// shipping-returns-en linkable fee_ok; safety ko175 only, ja115/
+// en116 sit in the OLD safety group ko=114 (refused steal, planned
+// create); faq ko19 group ja117 faq-ja / en118 faq-en linked but
+// stale (missing PCCC/14, no FAQ canonical -> preflight stop);
+// privacy ko3/ja55/en53 keep; IP source picked ko290 group
+// ja291/en292 stale (no IP marker), while Korean sync wrote IP
+// id=376 -- duplicate same-slug KO pages. Fixes below: FAQ JA/EN
+// canonical + linked-stale update (faq/IP), safety JA/EN group
+// migration from old ko114 with old page content synced, IP
+// duplicate-KO resolution (publish + canonical-content page wins,
+// duplicates renamed + content-synced, never silently wrong).
 if (!defined('ABSPATH')) { fwrite(STDERR, "run via wp eval-file\n"); exit(1); }
 
 function lyf_link_db_get_var($sql, &$err) {
@@ -98,6 +113,35 @@ function lyf_link_page_row_by_slug($slug, &$err) {
         "SELECT ID, post_title, post_content, post_status, post_name"
         . " FROM {$wpdb->posts} WHERE post_name=%s AND post_type='page'"
         . " ORDER BY ID ASC LIMIT 1", $slug), $err);
+}
+function lyf_link_db_get_results($sql, &$err) {
+    global $wpdb;
+    $wpdb->last_error = '';
+    $v = $wpdb->get_results($sql);
+    $err = $wpdb->last_error;
+    return $v;
+}
+// ALL pages carrying a slug (duplicate detection): rows, or null
+// only on query failure ($err set). Empty array = DB-confirmed none.
+function lyf_link_page_rows_by_slug($slug, &$err) {
+    global $wpdb;
+    return lyf_link_db_get_results($wpdb->prepare(
+        "SELECT ID, post_title, post_content, post_status, post_name"
+        . " FROM {$wpdb->posts} WHERE post_name=%s AND post_type='page'"
+        . " ORDER BY ID ASC", $slug), $err);
+}
+// KO canonical title/body from cleaned.json beside this script
+// (same source wp-sync-korean-pages.php writes). Null when the
+// file/entry is missing or invalid; callers fail closed.
+function lyf_link_cleaned_ko($slug) {
+    $file = __DIR__ . '/cleaned.json';
+    if (!is_readable($file)) return null;
+    $data = json_decode(file_get_contents($file), true);
+    if (!is_array($data) || !isset($data[$slug]['title'], $data[$slug]['body'])
+        || !is_string($data[$slug]['title']) || trim($data[$slug]['title']) === ''
+        || !is_string($data[$slug]['body']) || trim($data[$slug]['body']) === '')
+        return null;
+    return array('title' => $data[$slug]['title'], 'body' => $data[$slug]['body']);
 }
 function lyf_link_page_row_by_id($pid, &$err) {
     global $wpdb;
@@ -232,6 +276,60 @@ $lyf_link_canonical = array(
                 . '</div>',
         ),
     ),
+    'faq' => array(
+        'ja' => array(
+            'title' => 'よくある質問',
+            'body' => '<div style="background:#FFF7E8;border:1px solid #F0D9A8;border-radius:12px;padding:16px 18px;margin:0 0 20px"><p style="font-size:15px;line-height:1.7;margin:0"><strong>150米ドル以下のご注文は、一般に関税・付加価値税なしでお受け取りいただけます</strong><br>個人使用目的のご注文で、課税価格が150米ドル以下の場合は、一般に関税と付加価値税が免除されます。2〜4個程度のご注文の多くはこの基準内に入ります。ただし最終的な免税の可否は、韓国税関の通関基準や適用為替レートにより変わる場合があります。150米ドルを超えるご注文は、課税価格全体を基準に関税と付加価値税（10%）が課される場合があり、その場合の税金は受取人様のご負担となります。</p></div>' . "\n"
+                . '<h3>1. 個人通関固有符号（PCCC）とは何ですか？必ず必要ですか？</h3>' . "\n"
+                . '<p>個人通関固有符号（PCCC）は、韓国へ海外直送の商品を受け取る際に通関で使用する個人識別番号です。Pで始まる13桁の番号です。韓国の住所へ配送されるご注文では、お支払い時にPCCCの入力が必須です。入力しないとお支払いが進みません。個人通関固有符号（PCCC）をお持ちでない外国人の受取人様は、パスポート番号をご入力ください。お支払い段階では入力値の形式のみを確認し、実際の通関時には税関が本人情報と照合して確認するため、情報が異なると通関が遅れる場合があります。</p>' . "\n"
+                . '<h3>2. PCCCはどのように発行できますか？</h3>' . "\n"
+                . '<p>韓国関税庁のUNI-PASSホームページまたはモバイル関税庁アプリで無料で発行できます。本人認証後すぐに発行されますので、発行された番号をご注文時に正確にご入力ください。注文者氏名・電話番号・郵便番号がPCCCの登録情報と一致していると、通関が円滑に進みます。</p>' . "\n"
+                . '<h3>3. 配送にはどのくらいかかりますか？</h3>' . "\n"
+                . '<p>お支払い後1〜2営業日以内に出荷され、出荷後5〜10営業日以内に配送されます。韓国内の配送は、通関後に現地配送会社を通じて行われます。海外配送の特性上、通関状況により1〜2日ほど長くかかる場合があります。</p>' . "\n"
+                . '<h3>4. 配送料はいくらですか？関税はどうなりますか？</h3>' . "\n"
+                . '<p>配送料は₩5,000で、₩49,900以上のご注文では配送料無料です。ただし、注文総額（商品代金＋配送料、CIF基準）が150米ドルを超えると、韓国の関税と10%の付加価値税が全体金額に課され、追加費用が発生する場合があります。詳しくは配送・交換・返品のご案内ページをご参照ください。</p>' . "\n"
+                . '<h3>5. スクイーズを水で洗ってもいいですか？</h3>' . "\n"
+                . '<p>いいえ、水洗いはしないでください。汚れた場合は乾いたタオルや乾いた布で軽く拭いてください。直射日光と40°C以上の熱を避け、涼しい場所に保管してください。強く引っ張ったりねじったりすると、表面が破れる場合があります。</p>' . "\n"
+                . '<h3>6. 製品が破損していたり、誤配送された場合はどうすればいいですか？</h3>' . "\n"
+                . '<p>お受け取り後7日以内に、ご注文番号と一緒に破損部分の写真、そして開封過程を最初から最後まで撮影した全体開封動画をカスタマーセンターへお送りください。商品をご返品いただく必要はなく、確認後に返金または再発送いたします。返金は確認後、営業日基準3日以内に元の決済手段で処理されます。詳しくは配送・交換・返品のご案内ページをご参照ください。</p>' . "\n"
+                . '<h3>7. 単なる心変わりで返品できますか？</h3>' . "\n"
+                . '<p>未開封の製品に限り、お受け取り後7日以内に返品できます。往復配送料は購入者様のご負担となります。開封した製品は心変わりによる返品ができません。</p>' . "\n"
+                . '<h3>8. KC認証を受けていますか？</h3>' . "\n"
+                . '<p>当社製品は満14歳以上の大人向けスクイーズで、シリコン素材で作られています。現在KC認証番号を保有しておらず、KC認証を受けたと表示していません。製品の素材と使用年齢は、各商品ページと安全・注意事項ページに記載されています。</p>' . "\n"
+                . '<h3>9. 香りはありますか？</h3>' . "\n"
+                . '<p>香りのない製品です。香料は添加されていません。</p>' . "\n"
+                . '<h3>10. 問い合わせはどこへすればいいですか？</h3>' . "\n"
+                . '<p>カスタマーセンターページに案内されたメール（support@littleyellowflower.com）までご連絡ください。平日09:00〜18:00（KST）基準で、営業日以内に回答いたします。</p>' . "\n"
+                . '<p>詳しくは<a href="/shipping-return/">配送・交換・返品のご案内</a>、<a href="/safety-notice/">安全・注意事項</a>、<a href="/customer-service/">カスタマーセンター</a>ページをご参照ください。</p>' . "\n"
+                . '<p>詳しい案内は<a href="/pccc-guide/">個人通関固有符号（PCCC）のご案内</a>と<a href="/tactile-guide/">触感比較ガイド</a>をご参照ください。</p>',
+        ),
+        'en' => array(
+            'title' => 'FAQ',
+            'body' => '<div style="background:#FFF7E8;border:1px solid #F0D9A8;border-radius:12px;padding:16px 18px;margin:0 0 20px"><p style="font-size:15px;line-height:1.7;margin:0"><strong>Orders of USD 150 or less can generally be received without customs duty or VAT</strong><br>For orders for personal use, if the taxable value is USD 150 or less, customs duty and VAT are generally exempt. Most orders of 2-4 items fall within this threshold. However, final exemption may vary depending on Korean customs clearance standards and the applicable exchange rate. Orders over USD 150 may be charged customs duty and VAT (10%) on the full taxable value, and in that case the taxes are borne by the recipient.</p></div>' . "\n"
+                . '<h3>1. What is a Personal Customs Clearance Code (PCCC)? Is it required?</h3>' . "\n"
+                . '<p>A Personal Customs Clearance Code (PCCC) is a personal identification number used for customs clearance when receiving overseas direct-purchase goods in Korea. It is a 13-character number starting with P. For orders delivered to a Korean address, entering a PCCC at payment is required; payment cannot proceed without it. Foreign recipients who do not have a PCCC should enter their passport number. At the payment step only the format of the entered value is checked; during actual customs clearance, customs compares it with your personal information, so mismatched information may delay clearance.</p>' . "\n"
+                . '<h3>2. How do I get a PCCC?</h3>' . "\n"
+                . '<p>You can get one free of charge from the Korea Customs Service UNI-PASS website or the mobile customs app. It is issued immediately after identity verification; please enter the issued number accurately when ordering. Customs clearance goes smoothly when the orderer name, phone number and postal code match the PCCC registration information.</p>' . "\n"
+                . '<h3>3. How long does delivery take?</h3>' . "\n"
+                . '<p>Orders are dispatched within 1-2 business days after payment and delivered within 5-10 business days after dispatch. Delivery within Korea is made through a local carrier after customs clearance. Due to the nature of international delivery, it may take 1-2 days longer depending on customs conditions.</p>' . "\n"
+                . '<h3>4. How much is shipping? What about customs duty?</h3>' . "\n"
+                . '<p>Shipping is ₩5,000, and free on orders of ₩49,900 or more. However, if the total order amount (product price + shipping, CIF basis) exceeds USD 150, Korean customs duty and 10% VAT are charged on the full amount and additional costs may arise. Please see the Shipping, Exchanges &amp; Returns page for details.</p>' . "\n"
+                . '<h3>5. Can I wash the squishy with water?</h3>' . "\n"
+                . '<p>No, do not wash it with water. If soiled, wipe it gently with a dry towel or dry cloth. Store it in a cool place away from direct sunlight and heat above 40°C. Pulling or twisting it strongly may tear the surface.</p>' . "\n"
+                . '<h3>6. What if the product is damaged or misdelivered?</h3>' . "\n"
+                . '<p>Within 7 days of receipt, please send your order number, photos of the damaged part, and a full unboxing video showing the entire opening process to customer service. You do not need to return the product; after confirmation we will refund or reship it. Refunds are processed to the original payment method within 3 business days after confirmation. Please see the Shipping, Exchanges &amp; Returns page for details.</p>' . "\n"
+                . '<h3>7. Can I return it due to a simple change of mind?</h3>' . "\n"
+                . '<p>Returns are possible within 7 days of receipt for unopened products only, and round-trip shipping is borne by the buyer. Opened products cannot be returned due to a change of mind.</p>' . "\n"
+                . '<h3>8. Is it KC certified?</h3>' . "\n"
+                . '<p>Our products are squishies for adults aged 14 and over, made of silicone material. We do not currently hold a KC certification number and do not claim to be KC certified. The product material and age range are stated on each product page and the Safety &amp; Care page.</p>' . "\n"
+                . '<h3>9. Does it have a scent?</h3>' . "\n"
+                . '<p>It is an unscented product. No fragrance is added.</p>' . "\n"
+                . '<h3>10. Where do I send inquiries?</h3>' . "\n"
+                . '<p>Please contact us by email (support@littleyellowflower.com) as shown on the customer service page. We reply within one business day, weekdays 09:00-18:00 (KST).</p>' . "\n"
+                . '<p>For more details, please see the <a href="/shipping-return/">Shipping, Exchanges &amp; Returns</a>, <a href="/safety-notice/">Safety &amp; Care</a> and <a href="/customer-service/">Customer Service</a> pages.</p>' . "\n"
+                . '<p>For detailed guidance, please see the <a href="/pccc-guide/">Personal Customs Clearance Code (PCCC) guide</a> and the <a href="/tactile-guide/">tactile comparison guide</a>.</p>',
+        ),
+    ),
     'intellectual-property-rights' => array(
         'ja' => array(
             'title' => '知的財産権について',
@@ -315,6 +413,30 @@ function lyf_link_sanity($slug, $lang, $content, &$why, &$fee_ok) {
     $why = 'unknown slug'; return false;
 }
 
+
+// Completeness markers for canonical-backed kinds: identity sanity
+// alone (PCCC/14, IP word) let stale JA/EN faq/IP pages through on
+// the VM, so a linked/slug/old-id page missing these is planned as
+// update-to-canonical instead of keep/link. Shipping keeps its
+// fee-pair rule (local JA/EN terms are never overwritten).
+function lyf_link_complete($slug, $lang, $content) {
+    $markers = array();
+    if ($slug === 'faq')
+        $markers = array('PCCC', '150', '5,000', '49,900',
+                         'support@littleyellowflower.com', '09:00');
+    elseif ($slug === 'intellectual-property-rights')
+        $markers = array('support@littleyellowflower.com',
+                         $lang === 'ja' ? '知的財産' : 'intellectual property');
+    elseif ($slug === 'safety-notice')
+        $markers = ($lang === 'ja')
+            ? array('シリコン', '14', '40°C', '水洗い', '乾いた', '口に入れ', '加熱')
+            : array('silicone', '14', '40°C', 'wash with water', 'dry cloth', 'mouth', 'heat');
+    foreach ($markers as $m) {
+        if (stripos($content, $m) === false) return false;
+    }
+    return true;
+}
+
 $errors = array();
 foreach (array('pll_get_post_translations', 'pll_get_post_language',
                'pll_set_post_language', 'pll_save_post_translations') as $fn) {
@@ -328,13 +450,17 @@ if ($errors) {
 }
 
 // Plan every slug/lang slot BEFORE any write.
-// action: keep | link | update | create
+// action: keep | link | update | create (+ extra page actions:
+// duplicate-KO rename/content-sync, old-safety-KO content sync,
+// chosen-KO canonical sync for IP)
 $plans = array(); $snapshot = array();
 foreach ($lyf_link_pages as $slug => $old_ids) {
     $err = '';
-    $ko_row = lyf_link_page_row_by_slug($slug, $err);
-    if ($err !== '') { $errors[] = "$slug ko lookup query failed: $err"; continue; }
-    if (!$ko_row) {
+    $ko_rows = lyf_link_page_rows_by_slug($slug, $err);
+    if ($err !== '' || $ko_rows === null) {
+        $errors[] = "$slug ko lookup query failed: $err"; continue;
+    }
+    if (!$ko_rows) {
         if ($slug === 'intellectual-property-rights') {
             // Footer script creates the IP pages; nothing to link yet.
             echo "SKIP $slug ko page absent (DB-confirmed); footer script creates IP pages\n";
@@ -343,21 +469,85 @@ foreach ($lyf_link_pages as $slug => $old_ids) {
         $errors[] = "$slug ko page not found by slug; run wp-sync-korean-pages.php first";
         continue;
     }
-    $ko_id = (int) $ko_row->ID;
-    if ($ko_row->post_status !== 'publish')
-        $errors[] = "$slug ko id=$ko_id not published";
-    $ko_lang = pll_get_post_language($ko_id);
-    if ($ko_lang && $ko_lang !== 'ko')
-        $errors[] = "$slug ko id=$ko_id polylang=$ko_lang mismatch; refusing to relabel";
+    $cleaned_ko = lyf_link_cleaned_ko($slug);
+    // Duplicate same-slug KO pages (VM: IP ko290 linked group vs
+    // ko376 Korean-sync page). JA/EN pages sharing the slug are
+    // translations, not duplicates. List every row, then pick the
+    // source by publish + canonical-content + linked group; the
+    // rest are renamed + content-synced so slug resolution (footer
+    // script / runtime mu) can never silently pick the wrong page.
+    $ko_candidates = array();
+    foreach ($ko_rows as $r) {
+        $rl = pll_get_post_language((int) $r->ID);
+        echo "SLUGPAGE $slug id={$r->ID} status={$r->post_status}"
+            . ' polylang=' . ($rl ?: 'none')
+            . ' content_sha=' . substr(hash('sha256', $r->post_content), 0, 12) . "\n";
+        if ($rl && $rl !== 'ko') continue;
+        if (in_array($r->post_status, array('trash', 'auto-draft', 'inherit'), true)) continue;
+        $ko_candidates[] = array('row' => $r, 'language' => $rl ?: '');
+    }
+    if (!$ko_candidates) {
+        $errors[] = "$slug no usable ko page among slug rows; refusing to guess";
+        continue;
+    }
+    $best = null; $best_score = -1;
+    foreach ($ko_candidates as $cand) {
+        $r = $cand['row']; $score = 0;
+        if ($r->post_status === 'publish') $score += 4;
+        if ($cleaned_ko && hash_equals(hash('sha256', $r->post_content),
+                hash('sha256', $cleaned_ko['body']))) $score += 4;
+        $g = (array) pll_get_post_translations((int) $r->ID);
+        if (!empty($g['ja']) || !empty($g['en'])) $score += 2;
+        if ($cand['language'] === 'ko') $score += 1;
+        echo "KOCANDIDATE $slug id={$r->ID} score=$score status={$r->post_status}\n";
+        if ($score > $best_score) { $best_score = $score; $best = $cand; }
+    }
+    $ko_row = $best['row']; $ko_id = (int) $ko_row->ID; $ko_lang = $best['language'];
+    if ($ko_row->post_status !== 'publish') {
+        $errors[] = "$slug no published ko page among slug rows (best id=$ko_id status={$ko_row->post_status}); refusing to guess";
+        continue;
+    }
+    if (count($ko_candidates) > 1)
+        echo "DUPLICATE $slug ko slug rows=" . count($ko_candidates)
+            . " chosen source id=$ko_id (publish+canonical-content priority)\n";
     $orig_group = (array) pll_get_post_translations($ko_id);
     echo "SOURCE $slug ko id=$ko_id polylang=" . ($ko_lang ?: 'none')
         . ' group=' . json_encode($orig_group) . "\n";
     $snapshot[$slug] = array(
-        'ko' => array('ID' => $ko_id, 'language' => $ko_lang ?: '',
-                      'group' => $orig_group),
-        'slots' => array(),
+        'ko' => array('ID' => $ko_id, 'language' => $ko_lang,
+                      'group' => $orig_group,
+                      'slug' => $ko_row->post_name, 'title' => $ko_row->post_title,
+                      'content' => $ko_row->post_content, 'status' => $ko_row->post_status),
+        'slots' => array(), 'extra_pages' => array(), 'extra_groups' => array(),
     );
-    $plans[$slug] = array('ko_id' => $ko_id, 'slots' => array());
+    $plans[$slug] = array('ko_id' => $ko_id, 'slots' => array(),
+                          'extra_actions' => array());
+    $duplicate_ids = array();
+    foreach ($ko_candidates as $cand) {
+        $r = $cand['row'];
+        if ((int) $r->ID === $ko_id) continue;
+        $duplicate_ids[] = (int) $r->ID;
+        $snapshot[$slug]['extra_pages'][(int) $r->ID] = array(
+            'ID' => (int) $r->ID, 'slug' => $r->post_name,
+            'title' => $r->post_title, 'content' => $r->post_content,
+            'status' => $r->post_status, 'language' => $cand['language'],
+            'role' => 'duplicate-ko');
+        $dup_group = (array) pll_get_post_translations((int) $r->ID);
+        if ($dup_group) $snapshot[$slug]['extra_groups'][(int) $r->ID] = $dup_group;
+        $plans[$slug]['extra_actions'][] = array('kind' => 'duplicate-ko',
+            'id' => (int) $r->ID, 'new_slug' => $slug . '-dup-' . (int) $r->ID);
+        echo "PLAN $slug duplicate-ko id={$r->ID} rename slug {$r->post_name}"
+            . ' -> ' . $slug . '-dup-' . (int) $r->ID
+            . ' + content-sync canonical, status kept ' . $r->post_status . "\n";
+    }
+    // Chosen IP source must itself carry the new canonical content.
+    if ($slug === 'intellectual-property-rights' && $cleaned_ko
+        && ($ko_row->post_title !== $cleaned_ko['title']
+            || !hash_equals(hash('sha256', $ko_row->post_content),
+                            hash('sha256', $cleaned_ko['body'])))) {
+        $plans[$slug]['extra_actions'][] = array('kind' => 'ko-sync', 'id' => $ko_id);
+        echo "PLAN $slug ko-sync id=$ko_id content -> cleaned canonical\n";
+    }
 
     foreach (array('ja', 'en') as $lang) {
         $linked_id = isset($orig_group[$lang]) ? (int) $orig_group[$lang] : 0;
@@ -395,8 +585,8 @@ foreach ($lyf_link_pages as $slug => $old_ids) {
                     continue;
                 }
             }
-            if ($pid === $ko_id || $row->post_name === $slug) {
-                $rejections[] = "{$cand['source']} id=$pid is the ko page itself";
+            if ($pid === $ko_id || in_array($pid, $duplicate_ids, true)) {
+                $rejections[] = "{$cand['source']} id=$pid is a ko page itself";
                 continue;
             }
             if (in_array($row->post_name, $lyf_link_old_brand_slugs, true)) {
@@ -408,27 +598,78 @@ foreach ($lyf_link_pages as $slug => $old_ids) {
                 $rejections[] = "{$cand['source']} id=$pid slug={$row->post_name} polylang=$pl language conflict; refusing to relabel";
                 continue;
             }
-            if ($cand['source'] !== 'linked') {
-                $other = (array) pll_get_post_translations($pid);
-                if (!empty($other['ko']) && (int) $other['ko'] !== $ko_id) {
-                    $rejections[] = "{$cand['source']} id=$pid already in another translation group ko={$other['ko']}; refusing to steal";
+            // Group migration, never a blind steal: allowed only when
+            // the current group KO is (a) a duplicate KO page of this
+            // same slug, or (b) the old safety KO page (validated
+            // safety content), whose content is then synced current.
+            $migrate_from = 0; $cand_group = (array) pll_get_post_translations($pid);
+            if ($cand['source'] !== 'linked'
+                && !empty($cand_group['ko']) && (int) $cand_group['ko'] !== $ko_id) {
+                $other_ko = (int) $cand_group['ko'];
+                if (in_array($other_ko, $duplicate_ids, true)) {
+                    $migrate_from = $other_ko;
+                } elseif ($slug === 'safety-notice') {
+                    $err = '';
+                    $old_ko_row = lyf_link_page_row_by_id($other_ko, $err);
+                    $old_ko_lang = $old_ko_row ? pll_get_post_language($other_ko) : '';
+                    if ($err !== '' || !$old_ko_row
+                        || ($old_ko_lang && $old_ko_lang !== 'ko')
+                        || stripos($old_ko_row->post_content, '실리콘') === false
+                        || stripos($old_ko_row->post_content, '14') === false) {
+                        $rejections[] = "{$cand['source']} id=$pid in another group ko=$other_ko not validated as old safety page; refusing to steal";
+                        continue;
+                    }
+                    $migrate_from = $other_ko;
+                    if (!isset($snapshot[$slug]['extra_pages'][$other_ko])) {
+                        $snapshot[$slug]['extra_pages'][$other_ko] = array(
+                            'ID' => $other_ko, 'slug' => $old_ko_row->post_name,
+                            'title' => $old_ko_row->post_title,
+                            'content' => $old_ko_row->post_content,
+                            'status' => $old_ko_row->post_status,
+                            'language' => $old_ko_lang ?: '', 'role' => 'old-safety-ko');
+                        $snapshot[$slug]['extra_groups'][$other_ko] = $cand_group;
+                        $plans[$slug]['extra_actions'][] = array(
+                            'kind' => 'old-ko-sync', 'id' => $other_ko);
+                        echo "PLAN $slug old-safety-ko id=$other_ko slug={$old_ko_row->post_name}"
+                            . " content-sync current safety-notice after JA/EN migration\n";
+                    }
+                } else {
+                    $rejections[] = "{$cand['source']} id=$pid already in another translation group ko=$other_ko; refusing to steal";
                     continue;
                 }
             }
-            $why = ''; $fee_ok = true;
+            $why = ''; $fee_ok = true; $stale = false;
             if (!lyf_link_sanity($slug, $lang, $row->post_content, $why, $fee_ok)) {
-                $rejections[] = "{$cand['source']} id=$pid slug={$row->post_name} content sanity rejected: $why";
-                continue;
+                if (!isset($lyf_link_canonical[$slug][$lang])
+                    || $slug === 'shipping-return') {
+                    // Shipping identity failure still rejects:
+                    // never overwrite a non-shipping page.
+                    $rejections[] = "{$cand['source']} id=$pid slug={$row->post_name} content sanity rejected: $why";
+                    continue;
+                }
+                // Linked/slug/old-id identity is established; stale
+                // content is updated to canonical, never hard-linked
+                // as-is and never duplicated with a fresh page.
+                $stale = true;
+                echo "STALE $slug $lang {$cand['source']} id=$pid slug={$row->post_name}"
+                    . " content sanity: $why; plan update to canonical\n";
+            } elseif (!lyf_link_complete($slug, $lang, $row->post_content)) {
+                $stale = true;
+                echo "STALE $slug $lang {$cand['source']} id=$pid slug={$row->post_name}"
+                    . " content incomplete vs canonical markers; plan update\n";
             }
             $chosen = array('source' => $cand['source'], 'id' => $pid,
-                'row' => $row, 'language' => $pl ?: '', 'fee_ok' => $fee_ok);
+                'row' => $row, 'language' => $pl ?: '', 'fee_ok' => $fee_ok,
+                'stale' => $stale, 'migrate_from' => $migrate_from,
+                'group' => $cand_group);
             break;
         }
         foreach ($rejections as $r) echo "REJECT $slug $lang $r\n";
 
         if ($chosen) {
             $row = $chosen['row'];
-            $needs_update = $row->post_status !== 'publish' || !$chosen['fee_ok'];
+            $needs_update = $row->post_status !== 'publish'
+                || !$chosen['fee_ok'] || $chosen['stale'];
             if ($needs_update && !isset($lyf_link_canonical[$slug][$lang])) {
                 $errors[] = "$slug $lang candidate id={$chosen['id']} needs content repair but no canonical body in this script; refusing to hard-link stale content";
                 continue;
@@ -436,19 +677,23 @@ foreach ($lyf_link_pages as $slug => $old_ids) {
             $action = $needs_update ? 'update'
                 : ($chosen['source'] === 'linked' ? 'keep' : 'link');
             $plans[$slug]['slots'][$lang] = array('action' => $action,
-                'id' => $chosen['id'], 'source' => $chosen['source']);
+                'id' => $chosen['id'], 'source' => $chosen['source'],
+                'migrate_from' => $chosen['migrate_from']);
             $snapshot[$slug]['slots'][$lang] = array('existed' => true,
                 'ID' => $chosen['id'], 'slug' => $row->post_name,
                 'title' => $row->post_title, 'content' => $row->post_content,
                 'status' => $row->post_status, 'language' => $chosen['language'],
-                'source' => $chosen['source']);
+                'source' => $chosen['source'], 'group' => $chosen['group'],
+                'migrate_from' => $chosen['migrate_from']);
             echo "PLAN $slug $lang $action via {$chosen['source']} id={$chosen['id']}"
                 . " slug={$row->post_name} status={$row->post_status}"
                 . ' polylang=' . ($chosen['language'] ?: 'none')
-                . ' fee_ok=' . ($chosen['fee_ok'] ? 'yes' : 'no') . "\n";
+                . ' fee_ok=' . ($chosen['fee_ok'] ? 'yes' : 'no')
+                . ($chosen['migrate_from'] ? " migrate-from-ko={$chosen['migrate_from']}" : '')
+                . "\n";
         } elseif (isset($lyf_link_canonical[$slug][$lang])) {
             $plans[$slug]['slots'][$lang] = array('action' => 'create',
-                'id' => 0, 'source' => 'create');
+                'id' => 0, 'source' => 'create', 'migrate_from' => 0);
             $snapshot[$slug]['slots'][$lang] = array('existed' => false,
                 'slug' => $slug . '-' . $lang);
             echo "PLAN $slug $lang create {$slug}-{$lang} (no usable candidate)\n";
@@ -499,21 +744,41 @@ function lyf_link_rollback($snapshot, $created_ids) {
             elseif ($row !== null) $errors[] = "rollback created $slug $lang id=$pid still in DB";
         }
     }
-    // Restore pre-existing candidate pages + language.
+    // Restore pre-existing candidate pages + language, plus extra
+    // pages (duplicate KO / old safety KO) and the chosen KO page.
     foreach ($snapshot as $slug => $snap) {
-        foreach ($snap['slots'] as $lang => $slot) {
+        $restore = array();
+        foreach ($snap['slots'] as $lang => $slot)
+            if (!empty($slot['existed'])) $restore[$lang] = $slot;
+        foreach ((array) $snap['extra_pages'] as $pid => $slot)
+            $restore['extra-' . $pid] = $slot;
+        if (isset($snap['ko']['content']))
+            $restore['ko'] = array('ID' => $snap['ko']['ID'],
+                'title' => $snap['ko']['title'], 'content' => $snap['ko']['content'],
+                'status' => $snap['ko']['status'], 'slug' => $snap['ko']['slug'],
+                'language' => $snap['ko']['language'], 'existed' => true);
+        foreach ($restore as $lang => $slot) {
             if (empty($slot['existed'])) continue;
             $res = wp_update_post(array('ID' => $slot['ID'],
                 'post_title' => $slot['title'], 'post_content' => $slot['content'],
                 'post_status' => $slot['status'], 'post_name' => $slot['slug']), true);
             if (is_wp_error($res) || !$res)
                 $errors[] = "rollback write failed $slug $lang id={$slot['ID']}";
+            // Exact slug restore: wp_update_post uniquifies duplicate
+            // slugs, so write post_name directly and check the error.
+            $wpdb->last_error = '';
+            $wpdb->update($wpdb->posts, array('post_name' => $slot['slug']),
+                          array('ID' => $slot['ID']));
+            if ($wpdb->last_error !== '')
+                $errors[] = "rollback slug restore failed $slug $lang id={$slot['ID']}: {$wpdb->last_error}";
             if ($slot['language'] !== '')
                 pll_set_post_language($slot['ID'], $slot['language']);
             clean_post_cache($slot['ID']);
         }
     }
-    // Restore each original translation group, then verify.
+    // Restore original translation groups: main group first, then
+    // extra groups (old safety KO / duplicate KO) last so migrated
+    // JA/EN pages end back in their original group. Then verify all.
     foreach ($snapshot as $slug => $snap) {
         $ko_id = (int) $snap['ko']['ID'];
         if ($snap['ko']['language'] !== '')
@@ -522,6 +787,12 @@ function lyf_link_rollback($snapshot, $created_ids) {
         if (empty($orig['ko'])) $orig = array('ko' => $ko_id);
         pll_save_post_translations($orig);
         clean_post_cache($ko_id);
+        foreach ((array) $snap['extra_groups'] as $extra_ko => $extra_group) {
+            if (!empty($extra_group['ko'])) {
+                pll_save_post_translations((array) $extra_group);
+                clean_post_cache((int) $extra_ko);
+            }
+        }
         $now_group = (array) pll_get_post_translations($ko_id);
         foreach ($orig as $l => $pid) {
             if (!isset($now_group[$l]) || (int) $now_group[$l] !== (int) $pid)
@@ -531,11 +802,27 @@ function lyf_link_rollback($snapshot, $created_ids) {
             if (!isset($orig[$lang]) && isset($now_group[$lang]))
                 $errors[] = "rollback translation group still links $slug $lang id={$now_group[$lang]}";
         }
+        foreach ((array) $snap['extra_groups'] as $extra_ko => $extra_group) {
+            $now_extra = (array) pll_get_post_translations((int) $extra_ko);
+            foreach ((array) $extra_group as $l => $pid) {
+                if (!isset($now_extra[$l]) || (int) $now_extra[$l] !== (int) $pid)
+                    $errors[] = "rollback extra translation group mismatch $slug ko=$extra_ko $l expected id=$pid";
+            }
+        }
     }
-    // DB read-back verification of restored pages.
+    // DB read-back verification of restored pages (slots+extra+ko).
     foreach ($snapshot as $slug => $snap) {
-        foreach ($snap['slots'] as $lang => $slot) {
-            if (empty($slot['existed'])) continue;
+        $check = array();
+        foreach ($snap['slots'] as $lang => $slot)
+            if (!empty($slot['existed'])) $check[$lang] = $slot;
+        foreach ((array) $snap['extra_pages'] as $pid => $slot)
+            $check['extra-' . $pid] = $slot;
+        if (isset($snap['ko']['content']))
+            $check['ko'] = array('ID' => $snap['ko']['ID'],
+                'title' => $snap['ko']['title'], 'content' => $snap['ko']['content'],
+                'status' => $snap['ko']['status'], 'slug' => $snap['ko']['slug'],
+                'language' => $snap['ko']['language']);
+        foreach ($check as $lang => $slot) {
             $err = '';
             $row = lyf_link_db_get_row($wpdb->prepare(
                 "SELECT post_title, post_content, post_status, post_name FROM {$wpdb->posts} WHERE ID=%d",
@@ -563,6 +850,38 @@ foreach ($plans as $slug => $plan) {
     $final_ids[$slug] = array('ko' => $ko_id);
     if ($snapshot[$slug]['ko']['language'] === '')
         pll_set_post_language($ko_id, 'ko');
+    // Extra page actions first: duplicate-KO rename+sync, old
+    // safety-KO sync, chosen-KO canonical sync. Cleaned KO body is
+    // the canonical source; missing cleaned entry fails the run.
+    foreach ((array) $plan['extra_actions'] as $extra) {
+        $epid = (int) $extra['id'];
+        $cleaned_ko = lyf_link_cleaned_ko($slug);
+        if (!$cleaned_ko) {
+            $fail[] = "extra {$extra['kind']} $slug id=$epid cleaned.json canonical missing; refusing partial sync";
+            continue;
+        }
+        $snap_page = isset($snapshot[$slug]['extra_pages'][$epid])
+            ? $snapshot[$slug]['extra_pages'][$epid] : null;
+        $update = array('ID' => $epid,
+            'post_title' => $cleaned_ko['title'],
+            'post_content' => $cleaned_ko['body']);
+        if ($extra['kind'] === 'duplicate-ko') {
+            $update['post_name'] = $extra['new_slug'];
+            if ($snap_page) $update['post_status'] = $snap_page['status'];
+        }
+        $res = wp_update_post($update, true);
+        if (is_wp_error($res) || !$res) {
+            $fail[] = "extra {$extra['kind']} $slug id=$epid failed: "
+                . (is_wp_error($res) ? $res->get_error_message() : 'no id');
+            continue;
+        }
+        if ($snap_page && $snap_page['language'] !== '')
+            pll_set_post_language($epid, $snap_page['language']);
+        clean_post_cache($epid);
+        echo "EXTRA {$extra['kind']} $slug id=$epid done"
+            . ($extra['kind'] === 'duplicate-ko' ? " slug -> {$extra['new_slug']}" : '')
+            . " content=cleaned-canonical\n";
+    }
     foreach (array('ja', 'en') as $lang) {
         $slot = $plan['slots'][$lang];
         $action = $slot['action']; $pid = (int) $slot['id'];
@@ -636,6 +955,8 @@ if (!$fail) {
                 $fail[] = "verify $slug $lang id=$pid content sanity rejected: $why";
             if (!$fee_ok)
                 $fail[] = "verify $slug $lang id=$pid shipping fee pair still stale";
+            if (!lyf_link_complete($slug, $lang, $row->post_content))
+                $fail[] = "verify $slug $lang id=$pid content still incomplete vs canonical markers";
             $action = $plan['slots'][$lang]['action'];
             if ($action === 'create' || $action === 'update') {
                 $cfg = $lyf_link_canonical[$slug][$lang];
@@ -646,6 +967,24 @@ if (!$fail) {
                     $fail[] = "verify $slug $lang created slug {$row->post_name} != {$slug}-{$lang}";
             }
             echo "VERIFIED $slug $lang id=$pid slug={$row->post_name} title={$row->post_title}\n";
+        }
+        // Extra actions read-back: duplicates renamed + canonical,
+        // old safety KO / chosen KO carry cleaned canonical content.
+        foreach ((array) $plan['extra_actions'] as $extra) {
+            $epid = (int) $extra['id'];
+            $cleaned_ko = lyf_link_cleaned_ko($slug);
+            $err = '';
+            $erow = lyf_link_db_get_row($GLOBALS['wpdb']->prepare(
+                "SELECT post_title, post_content, post_status, post_name FROM {$GLOBALS['wpdb']->posts} WHERE ID=%d",
+                $epid), $err);
+            if ($err !== '') { $fail[] = "verify extra {$extra['kind']} $slug id=$epid readback query failed: $err"; continue; }
+            if (!$erow) { $fail[] = "verify extra {$extra['kind']} $slug id=$epid missing in DB"; continue; }
+            if (!$cleaned_ko || $erow->post_title !== $cleaned_ko['title']
+                || !hash_equals(hash('sha256', $erow->post_content), hash('sha256', $cleaned_ko['body'])))
+                $fail[] = "verify extra {$extra['kind']} $slug id=$epid content != cleaned canonical";
+            if ($extra['kind'] === 'duplicate-ko' && $erow->post_name !== $extra['new_slug'])
+                $fail[] = "verify duplicate-ko $slug id=$epid slug {$erow->post_name} != {$extra['new_slug']}";
+            echo "VERIFIED extra {$extra['kind']} $slug id=$epid slug={$erow->post_name} status={$erow->post_status}\n";
         }
     }
 }
