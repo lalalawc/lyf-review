@@ -17,18 +17,15 @@
       blocks KR checkout when the NATIVE SHIPPING_CREDENTIAL_KR field
       is empty, so no cart input / cart-attribute flag is needed.
       Do not re-add a second PCCC input here -- buyers would have to
-      enter the number twice. Legacy plaintext attributes cleared below.
+      enter the number twice. Legacy plaintext attributes: cleanup
+      snippet below warns, blocks checkout and verifies deletion
+      (GPT P2-9) -- sync to live theme with theme.liquid.
     {%- endcomment -%}
     <div class="lyf-pccc-notice" style="margin:12px 0 0;">
       <p style="margin:0 0 4px;font-weight:600;">개인통관고유부호(PCCC) 안내</p>
       <p style="margin:0 0 4px;">한국 배송은 결제 페이지 추가 정보란에 개인통관고유부호(P+숫자 12자리) 입력이 필수입니다. 입력하지 않으면 결제가 진행되지 않습니다.</p>
       <a href="/pages/pccc-guide">발급 방법 보기</a>
     </div>
-    {% if cart.attributes['PCCC'] != blank or cart.attributes['PCCC_provided'] != blank or cart.attributes['ship_country'] != blank %}
-    <script>
-      fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({attributes:{PCCC:'',PCCC_provided:'',ship_country:''}})}).catch(function(){});
-    </script>
-    {% endif %}
+    {% render 'lyf-legacy-pccc-cleanup' %}
   </div>
 {% endunless %}

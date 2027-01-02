@@ -22,7 +22,7 @@
 
 ## 2. lyf-fast-checkout：pointerdown 误触 + 全局 busy 锁
 
-文件：`shopify-theme/assets/lyf-fast-checkout.js`（v4 → v7（现行），整体重写，视觉与数量框样式不变）。
+文件：`shopify-theme/assets/lyf-fast-checkout.js`（v4 → v7 → v8（现行，文件头 v8），整体重写，视觉与数量框样式不变）。
 
 旧问题：
 - `pointerdown` 即加购：手指在按钮上起滑滚动/拖动就误触加购并跳购物车；

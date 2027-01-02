@@ -255,43 +255,49 @@ add_action('woocommerce_checkout_order_processed', function($order_id){
         $order->save();
     }
 }, 99);
-add_action('woocommerce_payment_complete', function($order_id){
+function lyf_pp_payment_complete($order_id){
     $order=wc_get_order($order_id); if(!$order) return;
     if ($order->get_currency()!=='KRW' || strpos((string)$order->get_payment_method(),'ppcp')!==0) return;
-    if ($order->get_meta('_lyf_paypal_charged_amount_usd')) return; // idempotent
-    // GPT 8e483a2 #5: payment_complete alone does not prove the estimate
-    // equals PayPal's captured amount. Only record "charged" from actual
-    // capture evidence: a gateway/filter-supplied capture amount (+txn).
-    // Without it, mark unverified and keep the estimate separate -- never
-    // relabel an estimate as charged.
+    if ((string)$order->get_meta('_lyf_paypal_charged_status')==='verified_capture') return;
+    // GPT 8e483a2 #5 / P2-7: payment_complete alone proves neither the
+    // amount nor that it covers the order total. Route every piece of
+    // capture evidence through lyf_pp_record_capture(), which compares
+    // the cumulative captured total with the expected payable total and
+    // marks partial/over captures explicitly instead of verified.
     $capture = apply_filters('lyf_paypal_capture_amount_usd', null, $order);
+    $source = 'cumulative_meta';
+    if (is_array($capture) && isset($capture['amount'])) {
+        $source = (string)($capture['source'] ?? 'api');
+        $capture = $capture['amount'];
+    }
+    // Only meta whose name proves USD is trusted (P1-3), and only when
+    // it says MORE than the ledger already knows -- otherwise it is our
+    // own cumulative total being fed back as a new capture. A larger
+    // cumulative snapshot is exactly how a partial capture completes.
+    $known_cents = lyf_pp_capture_ledger_total_cents(lyf_pp_capture_ledger($order));
     if ($capture === null) {
-        // GPT 3dbd1f7 P1-3: only meta whose name proves USD (written by
-        // lyf_pp_record_capture from verified capture data) is trusted.
-        // _ppcp_capture_amount/_paypal_capture_amount scalars carry no
-        // currency proof and are NOT read.
-        foreach (array('_lyf_paypal_capture_amount_usd') as $k) {
-            $v = $order->get_meta($k);
-            if ($v !== '' && is_numeric($v)) { $capture = $v; break; }
-        }
+        $v = lyf_pp_money_cents($order->get_meta('_lyf_paypal_capture_amount_usd'));
+        if ($v !== null && $v > $known_cents) $capture = lyf_pp_cents_money($v);
     }
     if($capture===null && function_exists('lyf_pp_capture_from_fee_meta')){
         $fee_cap=lyf_pp_capture_from_fee_meta($order);
-        if($fee_cap) $capture=$fee_cap['amount'];
+        if($fee_cap && lyf_pp_money_cents($fee_cap['amount']) > $known_cents){
+            $capture=$fee_cap['amount']; $source='fee_meta';
+        }
     }
     $txn=method_exists($order,'get_transaction_id') ? (string)$order->get_transaction_id() : '';
     if ($capture !== null && is_numeric($capture) && (float)$capture > 0 && $txn !== '') {
-        $usd=number_format((float)$capture,2,'.','');
-        $order->update_meta_data('_lyf_paypal_charged_currency','USD');
-        $order->update_meta_data('_lyf_paypal_charged_amount_usd',$usd);
-        $order->update_meta_data('_lyf_paypal_charged_status','verified_capture');
-        $order->add_order_note(sprintf('PayPal capture verified: charged USD %s, txn %s.',$usd,$txn));
-    } else {
+        lyf_pp_record_capture($order, array('amount'=>number_format((float)$capture,2,'.',''),
+            'currency'=>'USD','capture_id'=>$txn,'source'=>$source));
+        return;
+    }
+    if ((string)$order->get_meta('_lyf_paypal_charged_status')==='') {
         $order->update_meta_data('_lyf_paypal_charged_status','unverified_no_capture_amount');
         $order->add_order_note('PayPal payment completed but capture amount not available from gateway; USD estimate kept separate, charged amount NOT recorded. Reconcile in PayPal'.($txn!==''?' (txn '.$txn.')':'').'.');
+        $order->save();
     }
-    $order->save();
-}, 99);
+}
+add_action('woocommerce_payment_complete', 'lyf_pp_payment_complete', 99);
 
 /* GPT 44c7219 #5: ingest REAL PPCP capture evidence instead of relying
  * on a filter nobody supplies. Two sources, both gateway-written:
@@ -300,40 +306,177 @@ add_action('woocommerce_payment_complete', function($order_id){
  * 2) PPCP fee/payout order meta (_ppcp_paypal_fees + payout) written
  *    by the gateway webhook; gross = fee + payout when both USD.
  * Estimate is never relabelled; unverified stays unverified. */
+function lyf_pp_money_cents($v){
+    // Strict money: numeric with at most 2 decimals. Anything else is
+    // not verified evidence (no silent rounding of gateway amounts).
+    if (!is_numeric($v)) return null;
+    $str = trim((string)$v);
+    if (preg_match('/^-?[0-9]+(\.[0-9]{1,2})?$/', $str) !== 1) return null;
+    return (int) round(((float)$str) * 100);
+}
+function lyf_pp_cents_money($c){ return number_format(((int)$c) / 100, 2, '.', ''); }
+function lyf_pp_order_lock_acquire($order_id){
+    // P2-7 concurrency: per-order named lock so two callbacks carrying
+    // DIFFERENT capture/refund ids cannot read-modify-write the ledger
+    // over each other. MySQL GET_LOCK in production; in-process registry
+    // when there is no $wpdb (tests/CLI). Re-entrant acquire for the
+    // same order fails closed -- the inner callback must retry later
+    // (webhook/reconcile) instead of interleaving writes.
+    $order_id = (int)$order_id;
+    if (!isset($GLOBALS['lyf_pp_held_locks']) || !is_array($GLOBALS['lyf_pp_held_locks']))
+        $GLOBALS['lyf_pp_held_locks'] = array();
+    if (isset($GLOBALS['lyf_pp_held_locks'][$order_id])) return false;
+    $wpdb = isset($GLOBALS['wpdb']) ? $GLOBALS['wpdb'] : null;
+    if (is_object($wpdb) && method_exists($wpdb,'get_var') && method_exists($wpdb,'prepare')) {
+        $name = 'lyf_pp_ord_' . $order_id;
+        $got = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', $name, 5));
+        if ((string)$got !== '1') {
+            error_log(sprintf('[lyf-pp] order lock unavailable order=%d; deferring ledger write', $order_id));
+            return false;
+        }
+        $GLOBALS['lyf_pp_held_locks'][$order_id] = $name;
+        return true;
+    }
+    $GLOBALS['lyf_pp_held_locks'][$order_id] = 'local';
+    return true;
+}
+function lyf_pp_order_lock_release($order_id){
+    $order_id = (int)$order_id;
+    if (!isset($GLOBALS['lyf_pp_held_locks'][$order_id])) return;
+    $name = $GLOBALS['lyf_pp_held_locks'][$order_id];
+    unset($GLOBALS['lyf_pp_held_locks'][$order_id]);
+    $wpdb = isset($GLOBALS['wpdb']) ? $GLOBALS['wpdb'] : null;
+    if ($name !== 'local' && is_object($wpdb) && method_exists($wpdb,'get_var') && method_exists($wpdb,'prepare'))
+        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $name));
+}
+function lyf_pp_capture_ledger($order){
+    // Normalized ledger: capture_id => {amount, source}. Legacy entries
+    // were plain amount strings (source api). Sources: api = a real
+    // per-capture record; fee_meta/cumulative_meta/legacy = a cumulative
+    // gross snapshot (placeholder) that real captures supersede.
+    $raw = $order->get_meta('_lyf_paypal_captures');
+    $out = array();
+    if (!is_array($raw)) return $out;
+    foreach ($raw as $id => $entry) {
+        $amount = is_array($entry) ? ($entry['amount'] ?? null) : $entry;
+        $cents = lyf_pp_money_cents($amount);
+        if ((string)$id === '' || $cents === null || $cents <= 0) continue;
+        $out[(string)$id] = array('amount' => lyf_pp_cents_money($cents),
+            'source' => is_array($entry) && !empty($entry['source'])
+                ? (string)$entry['source'] : 'api');
+    }
+    return $out;
+}
+function lyf_pp_capture_ledger_total_cents($ledger){
+    // Real captures sum. A cumulative placeholder (fee gross / meta
+    // snapshot / legacy total) is the gross those captures belong to,
+    // so the total is max(api sum, placeholder) -- never their sum,
+    // which would double-count the same money.
+    $api = 0; $placeholder = 0;
+    foreach ($ledger as $entry) {
+        $cents = lyf_pp_money_cents($entry['amount']);
+        if (($entry['source'] ?? 'api') === 'api') $api += $cents;
+        elseif ($cents > $placeholder) $placeholder = $cents;
+    }
+    return max($api, $placeholder);
+}
+function lyf_pp_expected_capture($order){
+    // Expected payable total in USD cents (P2-7), or null when it cannot
+    // be established -- then no capture, however large, is "verified".
+    // Priority: explicit expected meta; current KRW total at the rate
+    // recorded for this order; the checkout estimate meta.
+    $v = $order->get_meta('_lyf_paypal_expected_amount_usd');
+    $cents = lyf_pp_money_cents($v);
+    if ($cents !== null && $cents > 0) return array($cents, 'explicit');
+    $rate = (float) $order->get_meta('_lyf_paypal_krw_usd_rate');
+    $total = method_exists($order,'get_total') ? (float)$order->get_total() : 0.0;
+    if ($total > 0 && $rate >= 900 && $rate <= 2200)
+        return array((int) round($total / $rate * 100), 'order_total_at_recorded_rate');
+    $v = $order->get_meta('_lyf_paypal_estimated_amount_usd');
+    $cents = lyf_pp_money_cents($v);
+    if ($cents !== null && $cents > 0) return array($cents, 'estimate');
+    return array(null, '');
+}
+function lyf_pp_capture_status($total_cents, $expected_cents){
+    if ($expected_cents === null) return 'capture_expected_unknown';
+    $diff = $total_cents - $expected_cents;
+    if (abs($diff) <= 1) return 'verified_capture'; // 1-cent FX rounding
+    return $diff < 0 ? 'partial_capture' : 'over_capture';
+}
 function lyf_pp_parse_capture_response($body){
     $d=is_string($body)?json_decode($body,true):$body;
     if(!is_array($d) || empty($d['purchase_units']) || !is_array($d['purchase_units'])) return null;
-    $total=0.0; $ids=array(); $custom=''; $invoice=''; $captures=array();
+    $total_cents=0; $ids=array(); $custom=''; $invoice=''; $captures=array();
     foreach($d['purchase_units'] as $pu){
         if(!is_array($pu)) continue;
         $caps=isset($pu['payments']['captures'])&&is_array($pu['payments']['captures'])
             ?$pu['payments']['captures']:array();
         foreach($caps as $cap){
-            if(!is_array($cap) || ($cap['status']??'')!=='COMPLETED') continue;
+            if(!is_array($cap)) continue;
+            // PARTIALLY_REFUNDED/REFUNDED captures were still captured
+            // gross; the refund ledger nets them. PENDING/DECLINED/
+            // FAILED never count.
+            if(!in_array(($cap['status']??''),array('COMPLETED','PARTIALLY_REFUNDED','REFUNDED'),true)) continue;
             $amt=$cap['amount']??null;
             // Currency must be explicit USD and capture id present;
             // anything else is not verified USD evidence (P1-3).
-            if(!is_array($amt) || ($amt['currency_code']??'')!=='USD'
-               || !isset($amt['value']) || !is_numeric($amt['value']) || (float)$amt['value']<=0
-               || empty($cap['id'])) continue;
-            $total+=(float)$amt['value']; $ids[]=(string)$cap['id'];
+            if(!is_array($amt) || ($amt['currency_code']??'')!=='USD' || empty($cap['id'])) continue;
+            $cents=lyf_pp_money_cents($amt['value']??null);
+            if($cents===null || $cents<=0) continue;
+            $total_cents+=$cents; $ids[]=(string)$cap['id'];
             $captures[]=array('id'=>(string)$cap['id'],
-                'amount'=>number_format((float)$amt['value'],2,'.',''));
+                'amount'=>lyf_pp_cents_money($cents));
             if($custom==='') $custom=(string)($pu['custom_id']??($cap['custom_id']??''));
             if($invoice==='') $invoice=(string)($pu['invoice_id']??'');
         }
     }
-    if($total<=0 || !$ids) return null;
-    return array('amount'=>number_format($total,2,'.',''),
+    $refunds = function_exists('lyf_pp_extract_refunds') ? lyf_pp_extract_refunds($d) : array();
+    if($total_cents<=0 || !$ids){
+        if (!$refunds) return null;
+        // Refund-only order body: still surface it for the refund ledger.
+        foreach($d['purchase_units'] as $pu){
+            if(!is_array($pu)) continue;
+            if($custom==='') $custom=(string)($pu['custom_id']??'');
+            if($invoice==='') $invoice=(string)($pu['invoice_id']??'');
+        }
+        return array('amount'=>'0.00','currency'=>'USD','capture_id'=>'',
+            'custom_id'=>$custom,'invoice_id'=>$invoice,'captures'=>array(),
+            'refunds'=>$refunds,'paypal_order_id'=>(string)($d['id']??''));
+    }
+    return array('amount'=>lyf_pp_cents_money($total_cents),
         'currency'=>'USD','capture_id'=>implode(',',$ids),
         'custom_id'=>$custom,'invoice_id'=>$invoice,'captures'=>$captures,
+        'refunds'=>$refunds,
         'paypal_order_id'=>(string)($d['id']??''));
+}
+function lyf_pp_ledger_contains($order, $incoming){
+    $ledger = lyf_pp_capture_ledger($order);
+    foreach ($incoming as $cid => $entry) {
+        if (!isset($ledger[$cid])) return false;
+        $have = lyf_pp_money_cents($ledger[$cid]['amount']);
+        $want = lyf_pp_money_cents($entry['amount']);
+        if (($entry['source'] ?? 'api') === 'api') {
+            if (($ledger[$cid]['source'] ?? 'api') !== 'api' || $have !== $want) return false;
+        } elseif (($ledger[$cid]['source'] ?? 'api') !== 'api' && $have < $want) {
+            return false; // stale placeholder snapshot overwrote ours
+        }
+    }
+    return true;
+}
+function lyf_pp_fresh_order($order_id){
+    // CAS verification must see the DB, not the object cache: force a
+    // meta re-read so a concurrent overwrite is actually detected.
+    if (!function_exists('wc_get_order')) return null;
+    $order = wc_get_order($order_id);
+    if ($order && method_exists($order,'read_meta_data')) $order->read_meta_data(true);
+    return $order;
 }
 function lyf_pp_record_capture($order,$cap){
     if(!$order || !is_array($cap) || empty($cap['amount'])) return false;
     // Never record unverified currency/amount as USD charged (P1-3).
-    if(($cap['currency']??'')!=='USD' || !is_numeric($cap['amount'])
-       || (float)$cap['amount']<=0) return false;
+    if(($cap['currency']??'')!=='USD') return false;
+    $cap_cents = lyf_pp_money_cents($cap['amount']);
+    if($cap_cents===null || $cap_cents<=0) return false;
     // GPT 65c2e91 P2-5: bind capture evidence to THIS order: KRW
     // order, PPCP/PayPal payment method, and (when either side
     // knows it) the expected PayPal order id must match.
@@ -345,23 +488,23 @@ function lyf_pp_record_capture($order,$cap){
             (int)$order->get_id(),$method));
         return false;
     }
-    $expected_pp='';
-    foreach(array('_ppcp_paypal_order_id','_paypal_order_id','_lyf_paypal_order_id') as $k){
-        $v=(string)$order->get_meta($k); if($v!==''){ $expected_pp=$v; break; }
-    }
     $cap_pp=(string)($cap['paypal_order_id']??'');
-    if($expected_pp!=='' && $cap_pp!=='' && !hash_equals($expected_pp,$cap_pp)){
-        error_log(sprintf('[lyf-pp] capture refused order=%d paypal_order_id mismatch', (int)$order->get_id()));
-        return false;
-    }
+    $source=(string)($cap['source']??'api');
     // Per-capture ledger: partial captures accumulate by capture id;
     // same id with a different amount is a conflict, never merged.
     $incoming=array();
     if(!empty($cap['captures']) && is_array($cap['captures'])){
         foreach($cap['captures'] as $c){
-            if(!empty($c['id']) && isset($c['amount']) && is_numeric($c['amount'])
-               && (float)$c['amount']>0){
-                $incoming[(string)$c['id']]=number_format((float)$c['amount'],2,'.','');
+            $cents = is_array($c) ? lyf_pp_money_cents($c['amount']??null) : null;
+            if(!empty($c['id']) && $cents!==null && $cents>0){
+                $cid=(string)$c['id'];
+                if (isset($incoming[$cid])
+                    && lyf_pp_money_cents($incoming[$cid]['amount']) !== $cents) {
+                    error_log(sprintf('[lyf-pp] capture %s conflicting amounts in one callback order=%d',
+                        $cid,(int)$order->get_id()));
+                    return false;
+                }
+                $incoming[$cid]=array('amount'=>lyf_pp_cents_money($cents),'source'=>'api');
             }
         }
     }
@@ -369,43 +512,128 @@ function lyf_pp_record_capture($order,$cap){
         $txn=(string)($cap['capture_id']??'');
         if($txn==='' && method_exists($order,'get_transaction_id')) $txn=(string)$order->get_transaction_id();
         if($txn==='') return false;
-        $incoming[$txn]=number_format((float)$cap['amount'],2,'.','');
+        $incoming[$txn]=array('amount'=>lyf_pp_cents_money($cap_cents),'source'=>$source);
     }
-    $ledger=$order->get_meta('_lyf_paypal_captures');
-    $ledger=is_array($ledger)?$ledger:array();
-    $existing=(string)$order->get_meta('_lyf_paypal_charged_amount_usd');
-    if($existing!=='' && !$ledger){
-        // Legacy record without a ledger: only an identical total
-        // is idempotent; anything else needs manual reconciliation.
-        if($existing===number_format((float)$cap['amount'],2,'.','')) return true;
-        error_log(sprintf('[lyf-pp] capture amount conflict order=%d recorded=%s new=%s; keeping recorded',
-            (int)$order->get_id(),$existing,$cap['amount']));
-        return false;
-    }
-    foreach($incoming as $cid=>$amt){
-        if(isset($ledger[$cid]) && $ledger[$cid]!==$amt){
-            error_log(sprintf('[lyf-pp] capture %s amount conflict order=%d recorded=%s new=%s',
-                $cid,(int)$order->get_id(),$ledger[$cid],$amt));
-            return false;
+    $order_id=(int)$order->get_id();
+    if (!lyf_pp_order_lock_acquire($order_id)) return false;
+    try {
+        // CAS loop (P2-7): merge -> save -> re-read and verify our
+        // captures survived. A concurrent writer that overwrote the
+        // ledger (different capture id) is detected and re-merged
+        // from the fresh copy instead of silently losing either side.
+        for ($attempt=0; $attempt<3; $attempt++) {
+            $work = $order;
+            if ($attempt > 0) {
+                $work = lyf_pp_fresh_order($order_id);
+                if (!$work) break;
+            }
+            $expected_pp='';
+            foreach(array('_ppcp_paypal_order_id','_paypal_order_id','_lyf_paypal_order_id') as $k){
+                $v=(string)$work->get_meta($k); if($v!==''){ $expected_pp=$v; break; }
+            }
+            if($expected_pp!=='' && $cap_pp!=='' && !hash_equals($expected_pp,$cap_pp)){
+                error_log(sprintf('[lyf-pp] capture refused order=%d paypal_order_id mismatch', $order_id));
+                return false;
+            }
+            $ledger=lyf_pp_capture_ledger($work);
+            if (!$ledger) {
+                // Legacy charged total without a ledger: preserve it as a
+                // cumulative placeholder so a later partial capture can
+                // never shrink the recorded total.
+                $legacy=lyf_pp_money_cents($work->get_meta('_lyf_paypal_charged_amount_usd'));
+                if ($legacy!==null && $legacy>0)
+                    $ledger['legacy']=array('amount'=>lyf_pp_cents_money($legacy),'source'=>'legacy');
+            }
+            $merged=$ledger; $changed=false; $conflict=null;
+            foreach($incoming as $cid=>$entry){
+                $want=lyf_pp_money_cents($entry['amount']);
+                if (!isset($merged[$cid])) { $merged[$cid]=$entry; $changed=true; continue; }
+                $have=lyf_pp_money_cents($merged[$cid]['amount']);
+                $have_source=$merged[$cid]['source']??'api';
+                if (($entry['source']??'api')==='api') {
+                    if ($have_source==='api') {
+                        if ($have!==$want) { $conflict=$cid; break; }
+                    } else { $merged[$cid]=$entry; $changed=true; } // api supersedes placeholder
+                } elseif ($want>$have) {
+                    // Cumulative snapshot grew beyond the recorded entry
+                    // for this txn (partial api capture, older snapshot):
+                    // the snapshot is the gross, replace -- total uses
+                    // max(api sum, placeholder), never their sum.
+                    $merged[$cid]=$entry; $changed=true;
+                }
+                // Stale (smaller/equal) cumulative snapshot: ignored.
+            }
+            if ($conflict!==null) {
+                error_log(sprintf('[lyf-pp] capture %s amount conflict order=%d recorded=%s new=%s',
+                    $conflict,$order_id,$merged[$conflict]['amount'],$incoming[$conflict]['amount']));
+                return false;
+            }
+            $total_cents=lyf_pp_capture_ledger_total_cents($merged);
+            list($expected_cents,$expected_source)=lyf_pp_expected_capture($work);
+            $status=lyf_pp_capture_status($total_cents,$expected_cents);
+            $total=lyf_pp_cents_money($total_cents);
+            $ids=array_keys($merged);
+            $old_status=(string)$work->get_meta('_lyf_paypal_charged_status');
+            $old_total=(string)$work->get_meta('_lyf_paypal_charged_amount_usd');
+            $work->update_meta_data('_lyf_paypal_captures',$merged);
+            $work->update_meta_data('_lyf_paypal_capture_ids',$ids);
+            $work->update_meta_data('_lyf_paypal_capture_id',implode(',',$ids));
+            if($cap_pp!=='') $work->update_meta_data('_lyf_paypal_order_id',$cap_pp);
+            if($method!=='') $work->update_meta_data('_lyf_paypal_payment_method',$method);
+            $work->update_meta_data('_lyf_paypal_capture_amount_usd',$total);
+            $work->update_meta_data('_lyf_paypal_charged_currency','USD');
+            $work->update_meta_data('_lyf_paypal_charged_amount_usd',$total);
+            $work->update_meta_data('_lyf_paypal_charged_status',$status);
+            if ($expected_cents!==null) {
+                // Derived expected goes to its own meta: writing it to
+                // the explicit-input meta would freeze it forever.
+                $work->update_meta_data('_lyf_paypal_expected_derived_usd',lyf_pp_cents_money($expected_cents));
+                $work->update_meta_data('_lyf_paypal_expected_source',$expected_source);
+                $work->update_meta_data('_lyf_paypal_capture_remaining_usd',
+                    lyf_pp_cents_money(max(0,$expected_cents-$total_cents)));
+                $work->update_meta_data('_lyf_paypal_capture_over_usd',
+                    lyf_pp_cents_money(max(0,$total_cents-$expected_cents)));
+            } else {
+                $work->update_meta_data('_lyf_paypal_capture_remaining_usd','');
+                $work->update_meta_data('_lyf_paypal_capture_over_usd','');
+            }
+            if (function_exists('lyf_pp_refresh_refund_totals'))
+                lyf_pp_refresh_refund_totals($work,$total_cents);
+            if ($changed || $old_status!==$status || $old_total!==$total) {
+                $note=sprintf('PayPal capture recorded: %s, captured USD %s, capture %s.',
+                    $status,$total,implode(',',$ids));
+                if ($expected_cents!==null)
+                    $note.=sprintf(' Expected USD %s (%s), remaining USD %s.',
+                        lyf_pp_cents_money($expected_cents),$expected_source,
+                        lyf_pp_cents_money(max(0,$expected_cents-$total_cents)));
+                else
+                    $note.=' Expected payable total unknown; NOT verified.';
+                $work->add_order_note($note);
+            }
+            $work->save();
+            $fresh=lyf_pp_fresh_order($order_id); if(!$fresh) $fresh=$work;
+            if ($fresh && lyf_pp_ledger_contains($fresh,$incoming)) {
+                if ($fresh!==$order) {
+                    // Sync the caller's copy with the winning state.
+                    foreach(array('_lyf_paypal_captures','_lyf_paypal_capture_ids',
+                        '_lyf_paypal_capture_id','_lyf_paypal_capture_amount_usd',
+                        '_lyf_paypal_charged_currency','_lyf_paypal_charged_amount_usd',
+                        '_lyf_paypal_charged_status','_lyf_paypal_expected_derived_usd',
+                        '_lyf_paypal_capture_remaining_usd','_lyf_paypal_capture_over_usd',
+                        '_lyf_paypal_refunded_amount_usd','_lyf_paypal_net_charged_amount_usd',
+                        '_lyf_paypal_refund_status') as $k)
+                        $order->update_meta_data($k,$fresh->get_meta($k));
+                }
+                return true;
+            }
+            error_log(sprintf('[lyf-pp] capture CAS retry order=%d attempt=%d (concurrent ledger write)',
+                $order_id,$attempt+1));
         }
-        $ledger[$cid]=$amt;
+        error_log(sprintf('[lyf-pp] capture CAS exhausted order=%d; reconcile will retry', $order_id));
+        return false;
+    } finally {
+        lyf_pp_order_lock_release($order_id);
     }
-    $total=0.0; foreach($ledger as $amt) $total+=(float)$amt;
-    $total=number_format($total,2,'.','');
-    $ids=array_keys($ledger);
-    $order->update_meta_data('_lyf_paypal_captures',$ledger);
-    $order->update_meta_data('_lyf_paypal_capture_ids',$ids);
-    $order->update_meta_data('_lyf_paypal_capture_id',implode(',',$ids));
-    if($cap_pp!=='') $order->update_meta_data('_lyf_paypal_order_id',$cap_pp);
-    if($method!=='') $order->update_meta_data('_lyf_paypal_payment_method',$method);
-    $order->update_meta_data('_lyf_paypal_capture_amount_usd',$total);
-    $order->update_meta_data('_lyf_paypal_charged_currency','USD');
-    $order->update_meta_data('_lyf_paypal_charged_amount_usd',$total);
-    $order->update_meta_data('_lyf_paypal_charged_status','verified_capture');
-    $order->add_order_note(sprintf('PayPal capture verified from gateway data: charged USD %s, capture %s.',$total,implode(',',$ids)));
-    $order->save();
-    $fresh=function_exists('wc_get_order')?wc_get_order($order->get_id()):null;
-    return $fresh && (string)$fresh->get_meta('_lyf_paypal_charged_amount_usd')===(string)$total;
 }
 function lyf_pp_capture_from_fee_meta($order){
     // PPCP webhook writes _ppcp_paypal_fees + payout meta; gross =
@@ -426,45 +654,372 @@ function lyf_pp_capture_from_fee_meta($order){
     if($payout===null) return null;
     $gross=round((float)$fee['value']+(float)$payout,2);
     if($gross<=0) return null;
-    return array('amount'=>number_format($gross,2,'.',''),'currency'=>'USD',
+    return array('amount'=>number_format($gross,2,'.',''),'currency'=>'USD','source'=>'fee_meta',
         'capture_id'=>method_exists($order,'get_transaction_id')?(string)$order->get_transaction_id():'');
+}
+/* Refund ledger (P2-7 closure): every PayPal refund is recorded by
+ * refund id with amount/status; duplicate callbacks are idempotent,
+ * PENDING -> COMPLETED transitions count once, and the net charged
+ * amount is always captured - refunded. WC-side refunds (KRW) open an
+ * expectation that only explicit USD gateway evidence can close --
+ * a converted estimate is never recorded as a USD refund. */
+function lyf_pp_extract_refunds($d){
+    $out=array();
+    if(!is_array($d) || empty($d['purchase_units']) || !is_array($d['purchase_units'])) return $out;
+    foreach($d['purchase_units'] as $pu){
+        if(!is_array($pu)) continue;
+        $refs=isset($pu['payments']['refunds'])&&is_array($pu['payments']['refunds'])
+            ?$pu['payments']['refunds']:array();
+        foreach($refs as $ref){
+            $r=lyf_pp_normalize_refund($ref);
+            if($r) $out[]=$r;
+        }
+    }
+    return $out;
+}
+function lyf_pp_normalize_refund($ref){
+    if(!is_array($ref) || empty($ref['id'])) return null;
+    $status=strtoupper((string)($ref['status']??''));
+    if(!in_array($status,array('COMPLETED','PENDING','CANCELLED','FAILED'),true)) return null;
+    $amt=$ref['amount']??null;
+    if(!is_array($amt) || ($amt['currency_code']??'')!=='USD') return null;
+    $cents=lyf_pp_money_cents($amt['value']??null);
+    if($cents===null || $cents<=0) return null;
+    $capture_id='';
+    if(!empty($ref['links']) && is_array($ref['links'])){
+        foreach($ref['links'] as $link){
+            $href=is_array($link)?(string)($link['href']??''):'';
+            if(preg_match('#/captures/([^/]+)#',$href,$m)){ $capture_id=$m[1]; break; }
+        }
+    }
+    return array('id'=>(string)$ref['id'],'status'=>$status,
+        'amount'=>lyf_pp_cents_money($cents),'currency'=>'USD',
+        'capture_id'=>$capture_id);
+}
+function lyf_pp_parse_refund_response($body,$is_refund_endpoint=false){
+    $d=is_string($body)?json_decode($body,true):$body;
+    if(!is_array($d)) return null;
+    $custom=''; $invoice=''; $pp_order='';
+    $refunds=lyf_pp_extract_refunds($d);
+    if($refunds){
+        $pp_order=(string)($d['id']??'');
+        foreach((array)($d['purchase_units']??array()) as $pu){
+            if(!is_array($pu)) continue;
+            if($custom==='') $custom=(string)($pu['custom_id']??'');
+            if($invoice==='') $invoice=(string)($pu['invoice_id']??'');
+        }
+    } elseif($is_refund_endpoint || isset($d['seller_payable_breakdown'])){
+        // Single refund object from POST /v2/payments/captures/{id}/refund.
+        // A bare capture object (seller_RECEIVABLE_breakdown) never
+        // reaches here without the endpoint hint.
+        $r=lyf_pp_normalize_refund($d);
+        if($r) $refunds=array($r);
+        $custom=(string)($d['custom_id']??'');
+        $invoice=(string)($d['invoice_id']??'');
+    }
+    if(!$refunds) return null;
+    return array('refunds'=>$refunds,'custom_id'=>$custom,'invoice_id'=>$invoice,
+        'paypal_order_id'=>$pp_order);
+}
+function lyf_pp_refund_ledger($order){
+    $raw=$order->get_meta('_lyf_paypal_refunds');
+    $out=array();
+    if(!is_array($raw)) return $out;
+    foreach($raw as $id=>$entry){
+        if(!is_array($entry)) continue;
+        $cents=lyf_pp_money_cents($entry['amount']??null);
+        $status=strtoupper((string)($entry['status']??''));
+        if((string)$id==='' || $cents===null || $cents<=0
+           || !in_array($status,array('COMPLETED','PENDING','CANCELLED','FAILED'),true)) continue;
+        $out[(string)$id]=array('amount'=>lyf_pp_cents_money($cents),'status'=>$status,
+            'capture_id'=>(string)($entry['capture_id']??''));
+    }
+    return $out;
+}
+function lyf_pp_refresh_refund_totals($order,$capture_total_cents=null){
+    // Recompute refunded/net/status from the ledger. Called after every
+    // capture AND refund write, so a refund that landed before its
+    // capture (net temporarily negative, over_refund) self-corrects
+    // when the capture is recorded. Caller saves.
+    $ledger=lyf_pp_refund_ledger($order);
+    $refunded=0; $pending=0;
+    foreach($ledger as $entry){
+        $cents=lyf_pp_money_cents($entry['amount']);
+        if($entry['status']==='COMPLETED') $refunded+=$cents;
+        elseif($entry['status']==='PENDING') $pending+=$cents;
+    }
+    if($capture_total_cents===null){
+        $capture_total_cents=lyf_pp_money_cents($order->get_meta('_lyf_paypal_charged_amount_usd'));
+        if($capture_total_cents===null) $capture_total_cents=0;
+    }
+    // Close WC refund expectations only when recorded USD refunds cover
+    // the expected USD value (KRW expectation at the order's rate).
+    $expectations=$order->get_meta('_lyf_paypal_refund_expectations');
+    $open_expectation=false;
+    if(is_array($expectations) && $expectations){
+        $rate=(float)$order->get_meta('_lyf_paypal_krw_usd_rate');
+        $unallocated=$refunded; // FIFO: one refund closes one expectation
+        foreach($expectations as $rid=>$exp){
+            if(!is_array($exp) || ($exp['status']??'')!=='awaiting') continue;
+            $krw=(float)($exp['amount_krw']??0);
+            $expected_cents=($rate>=900 && $rate<=2200 && $krw>0)
+                ? (int)round($krw/$rate*100) : 0;
+            if($expected_cents>0 && $unallocated >= $expected_cents-1){
+                $expectations[$rid]['status']='closed';
+                $unallocated=max(0,$unallocated-$expected_cents);
+            } else $open_expectation=true;
+        }
+        $order->update_meta_data('_lyf_paypal_refund_expectations',$expectations);
+    }
+    if($refunded>0 && $refunded>$capture_total_cents) $status='over_refund';
+    elseif($refunded>0 && $capture_total_cents>0 && $refunded>=$capture_total_cents-1) $status='full_refund';
+    elseif($refunded>0) $status='partial_refund';
+    elseif($pending>0) $status='pending_refund';
+    elseif($open_expectation) $status='awaiting_gateway_refund';
+    else $status='';
+    $order->update_meta_data('_lyf_paypal_refunded_amount_usd',lyf_pp_cents_money($refunded));
+    $order->update_meta_data('_lyf_paypal_refund_pending_usd',lyf_pp_cents_money($pending));
+    $order->update_meta_data('_lyf_paypal_net_charged_amount_usd',
+        lyf_pp_cents_money($capture_total_cents-$refunded));
+    $order->update_meta_data('_lyf_paypal_refund_status',$status);
+    return $status;
+}
+function lyf_pp_record_refund($order,$refund){
+    if(!$order || !is_array($refund) || empty($refund['id'])) return false;
+    if(($refund['currency']??'')!=='USD') return false;
+    $cents=lyf_pp_money_cents($refund['amount']??null);
+    $status=strtoupper((string)($refund['status']??''));
+    if($cents===null || $cents<=0
+       || !in_array($status,array('COMPLETED','PENDING','CANCELLED','FAILED'),true)) return false;
+    if(method_exists($order,'get_currency') && $order->get_currency()!=='KRW') return false;
+    $method=method_exists($order,'get_payment_method')?(string)$order->get_payment_method():'';
+    if($method!=='' && strpos($method,'ppcp')!==0 && strpos($method,'paypal')!==0) return false;
+    $rid=(string)$refund['id'];
+    $rank=array('PENDING'=>1,'FAILED'=>2,'CANCELLED'=>2,'COMPLETED'=>3);
+    $order_id=(int)$order->get_id();
+    if(!lyf_pp_order_lock_acquire($order_id)) return false;
+    try{
+        for($attempt=0;$attempt<3;$attempt++){
+            $work=$order;
+            if($attempt>0){
+                $work=lyf_pp_fresh_order($order_id);
+                if(!$work) break;
+            }
+            $ledger=lyf_pp_refund_ledger($work);
+            $changed=false;
+            if(isset($ledger[$rid])){
+                $have=lyf_pp_money_cents($ledger[$rid]['amount']);
+                if($have!==$cents){
+                    error_log(sprintf('[lyf-pp] refund %s amount conflict order=%d recorded=%s new=%s',
+                        $rid,$order_id,$ledger[$rid]['amount'],$refund['amount']));
+                    return false;
+                }
+                if($rank[$status]>$rank[$ledger[$rid]['status']]){
+                    $ledger[$rid]['status']=$status; $changed=true;
+                }
+                if(!empty($refund['capture_id']) && empty($ledger[$rid]['capture_id'])){
+                    $ledger[$rid]['capture_id']=(string)$refund['capture_id']; $changed=true;
+                }
+                // Duplicate / status-regressing callback: idempotent no-op.
+            } else {
+                $ledger[$rid]=array('amount'=>lyf_pp_cents_money($cents),'status'=>$status,
+                    'capture_id'=>(string)($refund['capture_id']??''));
+                $changed=true;
+            }
+            $work->update_meta_data('_lyf_paypal_refunds',$ledger);
+            $work->update_meta_data('_lyf_paypal_refund_ids',array_keys($ledger));
+            $refund_status=lyf_pp_refresh_refund_totals($work);
+            if($changed){
+                $work->add_order_note(sprintf(
+                    'PayPal refund recorded: %s USD %s (%s); refunded total USD %s, net charged USD %s, refund status %s.',
+                    $rid,lyf_pp_cents_money($cents),$status,
+                    (string)$work->get_meta('_lyf_paypal_refunded_amount_usd'),
+                    (string)$work->get_meta('_lyf_paypal_net_charged_amount_usd'),
+                    $refund_status!==''?$refund_status:'none'));
+            }
+            $work->save();
+            $fresh=lyf_pp_fresh_order($order_id); if(!$fresh) $fresh=$work;
+            $fresh_ledger=$fresh?lyf_pp_refund_ledger($fresh):array();
+            if($fresh && isset($fresh_ledger[$rid])
+               && lyf_pp_money_cents($fresh_ledger[$rid]['amount'])===$cents
+               && $rank[$fresh_ledger[$rid]['status']]>=$rank[$status]){
+                if($fresh!==$order){
+                    foreach(array('_lyf_paypal_refunds','_lyf_paypal_refund_ids',
+                        '_lyf_paypal_refund_expectations','_lyf_paypal_refunded_amount_usd',
+                        '_lyf_paypal_refund_pending_usd','_lyf_paypal_net_charged_amount_usd',
+                        '_lyf_paypal_refund_status') as $k)
+                        $order->update_meta_data($k,$fresh->get_meta($k));
+                }
+                return true;
+            }
+            error_log(sprintf('[lyf-pp] refund CAS retry order=%d attempt=%d',$order_id,$attempt+1));
+        }
+        error_log(sprintf('[lyf-pp] refund CAS exhausted order=%d; reconcile will retry',$order_id));
+        return false;
+    } finally {
+        lyf_pp_order_lock_release($order_id);
+    }
+}
+function lyf_pp_order_refunded($order_id,$refund_id){
+    // WC refund created (admin/gateway): amount is store KRW, so open an
+    // expectation keyed by the WC refund id. Only explicit USD gateway
+    // evidence (lyf_pp_record_refund) closes it; duplicate hook fires
+    // for the same refund id are idempotent.
+    if(!function_exists('wc_get_order')) return;
+    $order=wc_get_order($order_id); if(!$order) return;
+    if($order->get_currency()!=='KRW'
+       || strpos((string)$order->get_payment_method(),'ppcp')!==0) return;
+    $refund=wc_get_order($refund_id);
+    $amount_krw=0.0;
+    if($refund){
+        if(method_exists($refund,'get_amount')) $amount_krw=abs((float)$refund->get_amount());
+        elseif(method_exists($refund,'get_total')) $amount_krw=abs((float)$refund->get_total());
+    }
+    if($amount_krw<=0) return;
+    $oid=(int)$order->get_id();
+    if(!lyf_pp_order_lock_acquire($oid)) return;
+    try{
+        for($attempt=0;$attempt<3;$attempt++){
+            $work=$order;
+            if($attempt>0){
+                $work=lyf_pp_fresh_order($oid);
+                if(!$work) break;
+            }
+            $expectations=$work->get_meta('_lyf_paypal_refund_expectations');
+            $expectations=is_array($expectations)?$expectations:array();
+            $key=(string)$refund_id;
+            if(!isset($expectations[$key])){
+                $expectations[$key]=array('amount_krw'=>number_format($amount_krw,2,'.',''),
+                    'status'=>'awaiting');
+                $work->update_meta_data('_lyf_paypal_refund_expectations',$expectations);
+                lyf_pp_refresh_refund_totals($work);
+                $work->add_order_note(sprintf(
+                    'WC refund #%s of KRW %s awaiting PayPal USD refund evidence; not recorded as USD refund yet.',
+                    $key,number_format($amount_krw,0,'.','')));
+            }
+            $work->save();
+            $fresh=lyf_pp_fresh_order($oid);
+            $fresh_exp=$fresh?$fresh->get_meta('_lyf_paypal_refund_expectations'):null;
+            if(is_array($fresh_exp) && isset($fresh_exp[$key])) return;
+        }
+    } finally {
+        lyf_pp_order_lock_release($oid);
+    }
+}
+add_action('woocommerce_order_refunded','lyf_pp_order_refunded',10,2);
+function lyf_pp_find_order_by_capture_id($capture_id){
+    if($capture_id==='' || !function_exists('wc_get_orders')) return null;
+    $orders=wc_get_orders(array('limit'=>20,'meta_key'=>'_lyf_paypal_capture_id',
+        'meta_value'=>$capture_id,'meta_compare'=>'LIKE'));
+    foreach((array)$orders as $order){
+        $ledger=lyf_pp_capture_ledger($order);
+        if(isset($ledger[$capture_id])) return $order; // exact id, not substring
+    }
+    return null;
+}
+function lyf_pp_find_order_for_paypal_evidence($custom_id,$invoice_id){
+    if(!function_exists('wc_get_order')) return null;
+    if($custom_id!=='' && is_numeric($custom_id)){
+        $order=wc_get_order((int)$custom_id);
+        if($order) return $order;
+    }
+    if($invoice_id!=='' && preg_match('/(\d+)$/',$invoice_id,$m))
+        return wc_get_order((int)$m[1]);
+    return null;
+}
+function lyf_pp_handle_paypal_api_response($url,$raw_body){
+    if(!is_string($url)) return;
+    $is_orders=strpos($url,'api-m.paypal.com/v2/checkout/orders')!==false
+        || strpos($url,'api-m.sandbox.paypal.com/v2/checkout/orders')!==false;
+    $url_capture_id='';
+    $is_refund_endpoint=(strpos($url,'api-m.paypal.com/v2/payments/captures/')!==false
+        || strpos($url,'api-m.sandbox.paypal.com/v2/payments/captures/')!==false)
+        && preg_match('#/captures/([^/]+)/refund#',$url,$m);
+    if($is_refund_endpoint) $url_capture_id=$m[1];
+    if(!$is_orders && !$is_refund_endpoint) return;
+    if($is_orders){
+        // P1 (GPT bd41a5b): PayPal create-order response carries the
+        // PayPal order id in THIS request, where the guard just reserved
+        // a per-attempt reservation. Record id -> attempt exactly, so
+        // later WC order creation binds that attempt, never "oldest".
+        $decoded=is_string($raw_body)?json_decode($raw_body,true):null;
+        if(is_array($decoded) && !empty($decoded['id'])
+           && in_array(($decoded['status']??''),array('CREATED','APPROVED','PAYER_ACTION_REQUIRED'),true)
+           && function_exists('lyf_stock_res_note_paypal_order')){
+            lyf_stock_res_note_paypal_order((string)$decoded['id']);
+        }
+        $cap=lyf_pp_parse_capture_response($raw_body);
+        if(!$cap) return;
+        $order=lyf_pp_find_order_for_paypal_evidence($cap['custom_id'],$cap['invoice_id']);
+        if(!$order || $order->get_currency()!=='KRW') return;
+        // Capture first, then refunds, each independently idempotent:
+        // a partial failure leaves the other side recorded and the
+        // failed side retryable by duplicate callback / reconcile.
+        if(!empty($cap['captures'])) lyf_pp_record_capture($order,$cap);
+        foreach((array)($cap['refunds']??array()) as $refund)
+            lyf_pp_record_refund($order,$refund);
+        return;
+    }
+    $parsed=lyf_pp_parse_refund_response($raw_body,true);
+    if(!$parsed) return;
+    $order=lyf_pp_find_order_for_paypal_evidence($parsed['custom_id'],$parsed['invoice_id']);
+    if(!$order) $order=lyf_pp_find_order_by_capture_id($url_capture_id);
+    if(!$order || $order->get_currency()!=='KRW') return;
+    foreach($parsed['refunds'] as $refund){
+        if(empty($refund['capture_id'])) $refund['capture_id']=$url_capture_id;
+        lyf_pp_record_refund($order,$refund);
+    }
 }
 // Observe PPCP's own PayPal API responses (no extra API calls, no keys).
 add_action('http_api_debug',function($response,$context,$class,$args,$url){
-    if($context!=='response' || !is_string($url)) return;
-    if(strpos($url,'api-m.paypal.com/v2/checkout/orders')===false
-       && strpos($url,'api-m.sandbox.paypal.com/v2/checkout/orders')===false) return;
-    if(!function_exists('wp_remote_retrieve_body')) return;
-    $raw_body=wp_remote_retrieve_body($response);
-    // P1 (GPT bd41a5b): PayPal create-order response carries the
-    // PayPal order id in THIS request, where the guard just reserved
-    // a per-attempt reservation. Record id -> attempt exactly, so
-    // later WC order creation binds that attempt, never "oldest".
-    $decoded=is_string($raw_body)?json_decode($raw_body,true):null;
-    if(is_array($decoded) && !empty($decoded['id'])
-       && in_array(($decoded['status']??''),array('CREATED','APPROVED','PAYER_ACTION_REQUIRED'),true)
-       && function_exists('lyf_stock_res_note_paypal_order')){
-        lyf_stock_res_note_paypal_order((string)$decoded['id']);
-    }
-    $cap=lyf_pp_parse_capture_response($raw_body);
-    if(!$cap || !function_exists('wc_get_order')) return;
-    $order=null;
-    if($cap['custom_id']!=='' && is_numeric($cap['custom_id'])) $order=wc_get_order((int)$cap['custom_id']);
-    if(!$order && $cap['invoice_id']!==''
-       && preg_match('/(\d+)$/',$cap['invoice_id'],$m)) $order=wc_get_order((int)$m[1]);
-    if($order && $order->get_currency()==='KRW') lyf_pp_record_capture($order,$cap);
+    if($context!=='response' || !function_exists('wp_remote_retrieve_body')) return;
+    lyf_pp_handle_paypal_api_response($url,wp_remote_retrieve_body($response));
 },10,5);
-// Reconcile unverified orders from gateway fee/payout meta (webhook may
-// land after payment_complete): hourly, bounded, read-only otherwise.
-add_action('lyf_pp_capture_reconcile',function(){
-    if(!function_exists('wc_get_orders')) return;
-    $orders=wc_get_orders(array('limit'=>20,'status'=>array('processing','completed','on-hold'),
-        'meta_key'=>'_lyf_paypal_charged_status','meta_value'=>'unverified_no_capture_amount'));
-    foreach((array)$orders as $order){
-        $cap=lyf_pp_capture_from_fee_meta($order);
-        if($cap) lyf_pp_record_capture($order,$cap);
+// Reconcile unverified/partial orders from gateway fee/payout meta
+// (webhook may land after payment_complete). P2-7 pagination: page
+// size 50 with a persisted per-status cursor, up to 10 pages per run,
+// so orders beyond the first page are never starved by ones that
+// cannot reconcile yet; the cursor wraps after a short page.
+function lyf_pp_reconcile_captures($page_size=50,$max_pages=10){
+    $result=array('processed'=>0,'reconciled'=>0,'examined_ids'=>array(),'cursor'=>array());
+    if(!function_exists('wc_get_orders')) return $result;
+    $page_size=max(1,(int)$page_size); $max_pages=max(1,(int)$max_pages);
+    $cursor=function_exists('get_option')?get_option('lyf_pp_reconcile_cursor',array()):array();
+    $cursor=is_array($cursor)?$cursor:array();
+    foreach(array('unverified_no_capture_amount','partial_capture','capture_expected_unknown') as $status){
+        $offset=isset($cursor[$status])?max(0,(int)$cursor[$status]):0;
+        for($page=0;$page<$max_pages;$page++){
+            $orders=wc_get_orders(array('limit'=>$page_size,'offset'=>$offset,
+                'status'=>array('processing','completed','on-hold'),
+                'meta_key'=>'_lyf_paypal_charged_status','meta_value'=>$status,
+                'orderby'=>'id','order'=>'ASC'));
+            $orders=is_array($orders)?array_values($orders):array();
+            if(!$orders){ $offset=0; break; }
+            $removed=0;
+            foreach($orders as $order){
+                $result['processed']++;
+                $result['examined_ids'][]=(int)$order->get_id();
+                $cap=lyf_pp_capture_from_fee_meta($order);
+                if($cap && lyf_pp_record_capture($order,$cap)){
+                    $fresh=lyf_pp_fresh_order($order->get_id()); if(!$fresh) $fresh=$order;
+                    if($fresh && (string)$fresh->get_meta('_lyf_paypal_charged_status')!==$status){
+                        $removed++; $result['reconciled']++;
+                    }
+                }
+            }
+            // Reconciled orders leave the result set and unseen orders
+            // shift left by that many; advance past only the examined
+            // orders that remain, so nothing unseen is skipped.
+            $offset+=max(0,count($orders)-$removed);
+            if(count($orders)<$page_size){ $offset=0; break; }
+        }
+        $cursor[$status]=$offset;
     }
-});
+    $result['cursor']=$cursor;
+    if(function_exists('update_option')) update_option('lyf_pp_reconcile_cursor',$cursor,false);
+    return $result;
+}
+add_action('lyf_pp_capture_reconcile',function(){ lyf_pp_reconcile_captures(); });
 if(function_exists('wp_next_scheduled') && function_exists('wp_schedule_event')
    && !wp_next_scheduled('lyf_pp_capture_reconcile'))
     wp_schedule_event(time()+3600,'hourly','lyf_pp_capture_reconcile');
@@ -509,22 +1064,310 @@ function lyf_pp_valid_pccc($v, $country = ''){
         && preg_match('/[0-9]/', $v)) return $v;
     return '';
 }
-function lyf_pp_session_pccc(){
-    if (!function_exists('WC') || !WC() || !WC()->session) return '';
-    $enc = (string) WC()->session->get('lyf_pccc_enc', '');
-    if ($enc === '' || !function_exists('lyf_pccc_decrypt')) return '';
-    // TTL (GPT 21ece76 P1): a PCCC saved for one recipient must not be
-    // silently reused by a later checkout in the same browser. Entries
-    // without a timestamp (pre-fix) are treated as expired.
-    $saved_at = (int) WC()->session->get('lyf_pccc_enc_at', 0);
-    if ($saved_at <= 0 || time() - $saved_at > 1800) { lyf_pp_clear_session_pccc(); return ''; }
-    return lyf_pp_valid_pccc(lyf_pccc_decrypt($enc));
+/* P2-6: a session PCCC is bound to ONE checkout attempt and ONE
+ * recipient. Binding = attempt id (fresh per save) + recipient summary
+ * (country + per-field address hashes) + cart fingerprint. Any later
+ * create/patch/order whose recipient or cart differs invalidates the
+ * session entry instead of reusing it -- so a second tab that changed
+ * the recipient (or an abandoned attempt) can never lend its PCCC to
+ * a new order for someone else. Entries without binding metadata
+ * (pre-fix) are treated as expired. */
+function lyf_pp_clean_text($v){
+    if (!is_scalar($v)) return '';
+    if (function_exists('wp_unslash')) $v = wp_unslash($v);
+    if (function_exists('sanitize_text_field')) return sanitize_text_field($v);
+    return trim((string)$v);
+}
+function lyf_pp_recipient_norm($v){
+    $v = function_exists('mb_strtoupper') ? mb_strtoupper(trim((string)$v)) : strtoupper(trim((string)$v));
+    // Punctuation/spacing differences between the checkout form, the
+    // PayPal wallet address and the WC order must not false-mismatch.
+    $v = preg_replace('/[^\p{L}\p{N}]+/u', '', $v);
+    return $v === null ? '' : $v;
+}
+function lyf_pp_recipient_summary($country, $fields){
+    // Strong recipient fields only: name, address lines, postcode.
+    // City/state are excluded -- the same city arrives as Seoul /
+    // 서울특별시 / KR-11 depending on the source and would false-block.
+    $country = lyf_pp_norm_country(is_string($country) ? $country : '');
+    $parts = array();
+    foreach (array('name','address1','address2','postal') as $k) {
+        $raw = isset($fields[$k]) && is_scalar($fields[$k]) ? (string)$fields[$k] : '';
+        if ($k === 'name') {
+            // Name token order differs (family-first vs given-first).
+            $tokens = preg_split('/\s+/u', trim($raw));
+            $tokens = array_filter(array_map('lyf_pp_recipient_norm', (array)$tokens));
+            sort($tokens);
+            $norm = implode('', $tokens);
+        } else {
+            $norm = lyf_pp_recipient_norm($raw);
+        }
+        if ($norm !== '') $parts[$k] = hash('sha256', $norm);
+    }
+    $hash_parts = $parts; ksort($hash_parts);
+    return array('country' => $country, 'parts' => $parts,
+        'hash' => hash('sha256', $country . '|' . json_encode($hash_parts)),
+        'full' => isset($parts['postal'], $parts['address1']));
+}
+function lyf_pp_body_recipient($data){
+    // Recipient stated by a PPCP create body or PATCH ops, or null when
+    // the body states no shipping at all. Last explicit value wins
+    // (PATCH sequential semantics), mirroring lyf_pp_body_country().
+    if (!is_array($data)) return null;
+    $fields = array(); $country = null; $saw_shipping = false;
+    $take = function($addr, $name) use (&$fields, &$country) {
+        if (is_array($addr)) {
+            if (isset($addr['country_code'])) $country = $addr['country_code'];
+            if (isset($addr['address_line_1'])) $fields['address1'] = $addr['address_line_1'];
+            if (isset($addr['address_line_2'])) $fields['address2'] = $addr['address_line_2'];
+            if (isset($addr['postal_code'])) $fields['postal'] = $addr['postal_code'];
+        }
+        if (is_string($name) && $name !== '') $fields['name'] = $name;
+    };
+    foreach ($data as $op) {
+        if (!is_array($op) || !isset($op['path']) || !is_string($op['path'])
+            || strpos($op['path'], 'shipping') === false) continue;
+        $saw_shipping = true;
+        $v = isset($op['value']) ? $op['value'] : null;
+        if (is_array($v)) {
+            $take($v['address'] ?? $v, $v['name']['full_name'] ?? null);
+        } elseif (is_string($v)) {
+            if (preg_match('#/country_code$#', $op['path'])) $country = $v;
+            elseif (preg_match('#/postal_code$#', $op['path'])) $fields['postal'] = $v;
+            elseif (preg_match('#/address_line_1$#', $op['path'])) $fields['address1'] = $v;
+            elseif (preg_match('#/address_line_2$#', $op['path'])) $fields['address2'] = $v;
+            elseif (preg_match('#/full_name$#', $op['path'])) $fields['name'] = $v;
+        }
+    }
+    if ($saw_shipping)
+        return lyf_pp_recipient_summary($country === null ? 'UNKNOWN' : $country, $fields);
+    $units = isset($data['purchase_units']) && is_array($data['purchase_units'])
+        ? $data['purchase_units'] : array($data);
+    foreach ($units as $u) {
+        if (!is_array($u) || !isset($u['shipping'])) continue;
+        $saw_shipping = true;
+        if (!is_array($u['shipping'])) continue;
+        $take($u['shipping']['address'] ?? null, $u['shipping']['name']['full_name'] ?? null);
+    }
+    if (!$saw_shipping) return null;
+    return lyf_pp_recipient_summary($country === null ? 'UNKNOWN' : $country, $fields);
+}
+function lyf_pp_person_recipient($obj, $prefix){
+    // $obj is WC_Customer or WC_Order; both expose get_{prefix}_*.
+    $get = function($field) use ($obj, $prefix) {
+        $m = 'get_' . $prefix . '_' . $field;
+        return method_exists($obj, $m) ? (string)$obj->$m() : '';
+    };
+    return lyf_pp_recipient_summary($get('country'), array(
+        'name' => trim($get('first_name') . ' ' . $get('last_name')),
+        'address1' => $get('address_1'), 'address2' => $get('address_2'),
+        'postal' => $get('postcode')));
+}
+function lyf_pp_customer_recipient(){
+    if (!function_exists('WC') || !WC() || !WC()->customer) return null;
+    $r = lyf_pp_person_recipient(WC()->customer, 'shipping');
+    if ($r['country'] === '' && !$r['parts'])
+        $r = lyf_pp_person_recipient(WC()->customer, 'billing');
+    return $r;
+}
+function lyf_pp_order_recipient($order){
+    if (!is_object($order)) return null;
+    $r = lyf_pp_person_recipient($order, 'shipping');
+    if ($r['country'] === '' && !$r['parts'])
+        $r = lyf_pp_person_recipient($order, 'billing');
+    return $r;
+}
+function lyf_pp_posted_recipient(){
+    // Shipping fields count only when actually filled; an unchecked
+    // ship-to-different box leaves a default shipping_country behind
+    // while billing is the real recipient.
+    $shipping_filled = (isset($_POST['shipping_address_1'])
+            && lyf_pp_clean_text($_POST['shipping_address_1']) !== '')
+        || (isset($_POST['shipping_first_name'])
+            && lyf_pp_clean_text($_POST['shipping_first_name']) !== '');
+    $prefix = $shipping_filled ? 'shipping' : 'billing';
+    $get = function($field) use ($prefix) {
+        $k = $prefix . '_' . $field;
+        return isset($_POST[$k]) ? lyf_pp_clean_text($_POST[$k]) : '';
+    };
+    return lyf_pp_recipient_summary($get('country'), array(
+        'name' => trim($get('first_name') . ' ' . $get('last_name')),
+        'address1' => $get('address_1'), 'address2' => $get('address_2'),
+        'postal' => $get('postcode')));
+}
+function lyf_pp_cart_fingerprint(){
+    if (!function_exists('WC') || !WC() || !isset(WC()->cart) || !WC()->cart
+        || !method_exists(WC()->cart, 'get_cart')) return '';
+    $lines = array();
+    foreach ((array)WC()->cart->get_cart() as $item) {
+        if (!is_array($item)) continue;
+        $lines[] = (int)($item['product_id'] ?? 0) . ':'
+            . (int)($item['variation_id'] ?? 0) . ':' . (int)($item['quantity'] ?? 0);
+    }
+    if (!$lines) return '';
+    sort($lines);
+    return hash('sha256', implode('|', $lines));
+}
+function lyf_pp_order_items_fingerprint($order){
+    if (!is_object($order) || !method_exists($order, 'get_items')) return '';
+    $lines = array();
+    foreach ((array)$order->get_items() as $item) {
+        if (!is_object($item)) continue;
+        $lines[] = (method_exists($item,'get_product_id') ? (int)$item->get_product_id() : 0) . ':'
+            . (method_exists($item,'get_variation_id') ? (int)$item->get_variation_id() : 0) . ':'
+            . (method_exists($item,'get_quantity') ? (int)$item->get_quantity() : 0);
+    }
+    if (!$lines) return '';
+    sort($lines);
+    return hash('sha256', implode('|', $lines));
 }
 function lyf_pp_clear_session_pccc(){
     if (!function_exists('WC') || !WC() || !WC()->session) return;
-    WC()->session->set('lyf_pccc_enc', null);
-    WC()->session->set('lyf_pccc_enc_at', null);
+    foreach (array('lyf_pccc_enc','lyf_pccc_enc_at','lyf_pccc_attempt',
+                   'lyf_pccc_recipient','lyf_pccc_cart') as $k)
+        WC()->session->set($k, null);
 }
+function lyf_pp_pccc_session_cleanup(){
+    // Expiry cleanup on every WC init, not only when the PCCC is read:
+    // an expired or unbound (pre-fix) entry must not linger in the
+    // session for a later recipient on the same browser.
+    if (!function_exists('WC') || !WC() || !WC()->session) return;
+    if (defined('COOKIEHASH')) {
+        // Never start a WC session just to clean it: no session cookie
+        // means no bound PCCC can exist for this visitor.
+        $has_cookie = false;
+        foreach (array_keys((array)($_COOKIE ?? array())) as $k) {
+            if (strpos((string)$k, 'wp_woocommerce_session_') === 0) { $has_cookie = true; break; }
+        }
+        if (!$has_cookie) return;
+    }
+    $enc = (string) WC()->session->get('lyf_pccc_enc', '');
+    if ($enc === '') return;
+    $saved_at = (int) WC()->session->get('lyf_pccc_enc_at', 0);
+    $attempt = (string) WC()->session->get('lyf_pccc_attempt', '');
+    $recipient = WC()->session->get('lyf_pccc_recipient', null);
+    if ($saved_at <= 0 || time() - $saved_at > 1800 || $attempt === ''
+        || !is_array($recipient)) lyf_pp_clear_session_pccc();
+}
+add_action('woocommerce_init', 'lyf_pp_pccc_session_cleanup', 30);
+function lyf_pp_bind_session_pccc($pccc, $recipient = null){
+    // Start a NEW attempt: fresh attempt id, recipient summary and cart
+    // fingerprint replace whatever a previous tab/attempt saved.
+    $pccc = lyf_pp_valid_pccc($pccc);
+    if ($pccc === '' || !function_exists('lyf_pccc_encrypt')
+        || !function_exists('WC') || !WC()->session) return '';
+    $enc = lyf_pccc_encrypt($pccc);
+    if (!$enc) return '';
+    if (!is_array($recipient)) $recipient = lyf_pp_customer_recipient();
+    if (!is_array($recipient))
+        $recipient = lyf_pp_recipient_summary(
+            function_exists('get_woocommerce_currency') && get_woocommerce_currency() === 'KRW'
+                ? 'KR' : '', array());
+    if (($recipient['country'] ?? '') === '')
+        $recipient['country'] = 'KR'; // PCCC only exists for KR delivery
+    try { $attempt = bin2hex(random_bytes(16)); }
+    catch (Exception $e) { $attempt = hash('sha256', uniqid('', true) . $enc); }
+    WC()->session->set('lyf_pccc_enc', $enc);
+    WC()->session->set('lyf_pccc_enc_at', time());
+    WC()->session->set('lyf_pccc_attempt', $attempt);
+    WC()->session->set('lyf_pccc_recipient', $recipient);
+    WC()->session->set('lyf_pccc_cart', lyf_pp_cart_fingerprint());
+    return $attempt;
+}
+function lyf_pp_recipient_mismatch($bound, $expected){
+    // True when both sides state a country / strong field and they
+    // differ. Partial-vs-full is not a mismatch: the binding upgrades
+    // to the fuller summary on first use (cart save knows no address;
+    // the PayPal patch states it).
+    if (!is_array($bound) || !is_array($expected)) return false;
+    $bc = (string)($bound['country'] ?? ''); $ec = (string)($expected['country'] ?? '');
+    if ($bc !== '' && $bc !== 'UNKNOWN' && $ec !== '' && $ec !== 'UNKNOWN' && $bc !== $ec)
+        return true;
+    foreach ((array)($expected['parts'] ?? array()) as $k => $hash) {
+        if (isset($bound['parts'][$k]) && !hash_equals((string)$bound['parts'][$k], (string)$hash))
+            return true;
+    }
+    return false;
+}
+function lyf_pp_session_pccc($expected_recipient = null, $expected_cart = null){
+    if (!function_exists('WC') || !WC() || !WC()->session) return '';
+    $enc = (string) WC()->session->get('lyf_pccc_enc', '');
+    if ($enc === '' || !function_exists('lyf_pccc_decrypt')) return '';
+    // TTL (GPT 21ece76 P1) + binding (P2-6): expired, timestamp-less or
+    // unbound entries are cleared, never reused for a later checkout.
+    $saved_at = (int) WC()->session->get('lyf_pccc_enc_at', 0);
+    $attempt = (string) WC()->session->get('lyf_pccc_attempt', '');
+    $bound = WC()->session->get('lyf_pccc_recipient', null);
+    if ($saved_at <= 0 || time() - $saved_at > 1800 || $attempt === ''
+        || !is_array($bound)) { lyf_pp_clear_session_pccc(); return ''; }
+    if (is_array($expected_recipient)
+        && lyf_pp_recipient_mismatch($bound, $expected_recipient)) {
+        // Address/recipient changed since the PCCC was entered (or a
+        // second tab saved for someone else): invalidate, do not reuse.
+        lyf_pp_clear_session_pccc();
+        return '';
+    }
+    $bound_cart = (string) WC()->session->get('lyf_pccc_cart', '');
+    if (is_string($expected_cart) && $expected_cart !== ''
+        && $bound_cart !== '' && !hash_equals($bound_cart, $expected_cart)) {
+        lyf_pp_clear_session_pccc();
+        return '';
+    }
+    $pccc = lyf_pp_valid_pccc(lyf_pccc_decrypt($enc));
+    if ($pccc === '') { lyf_pp_clear_session_pccc(); return ''; }
+    // Bind-on-first-use upgrade: fill in recipient fields / cart the
+    // save-time context did not know yet, keeping the same attempt and
+    // the original expiry clock. Later changes then mismatch above.
+    $dirty = false;
+    if (is_array($expected_recipient)) {
+        $ec = (string)($expected_recipient['country'] ?? '');
+        if ((($bound['country'] ?? '') === '' || ($bound['country'] ?? '') === 'UNKNOWN')
+            && $ec !== '' && $ec !== 'UNKNOWN') { $bound['country'] = $ec; $dirty = true; }
+        foreach ((array)($expected_recipient['parts'] ?? array()) as $k => $hash) {
+            if (!isset($bound['parts'][$k])) { $bound['parts'][$k] = $hash; $dirty = true; }
+        }
+        if ($dirty) {
+            $hash_parts = $bound['parts']; ksort($hash_parts);
+            $bound['hash'] = hash('sha256', $bound['country'] . '|' . json_encode($hash_parts));
+            $bound['full'] = isset($bound['parts']['postal'], $bound['parts']['address1']);
+            WC()->session->set('lyf_pccc_recipient', $bound);
+        }
+    }
+    if (is_string($expected_cart) && $expected_cart !== '' && $bound_cart === '')
+        WC()->session->set('lyf_pccc_cart', $expected_cart);
+    return $pccc;
+}
+function lyf_pp_pccc_address_changed($recipient){
+    // Address-change invalidation: checkout order-review / saved-address
+    // updates that state a different recipient clear the binding at
+    // once, before any PayPal create can reuse it.
+    if (!function_exists('WC') || !WC() || !WC()->session) return false;
+    $bound = WC()->session->get('lyf_pccc_recipient', null);
+    if (!is_array($bound) || !is_array($recipient)) return false;
+    if (!lyf_pp_recipient_mismatch($bound, $recipient)) return false;
+    lyf_pp_clear_session_pccc();
+    return true;
+}
+add_action('woocommerce_checkout_update_order_review', function($post_data){
+    $fields = array();
+    if (is_string($post_data)) parse_str($post_data, $fields);
+    elseif (is_array($post_data)) $fields = $post_data;
+    if (!$fields) return;
+    $prefix = (!empty($fields['shipping_address_1']) || !empty($fields['shipping_first_name']))
+        ? 'shipping' : 'billing';
+    $get = function($f) use ($fields, $prefix) {
+        $k = $prefix . '_' . $f;
+        return isset($fields[$k]) ? lyf_pp_clean_text($fields[$k]) : '';
+    };
+    lyf_pp_pccc_address_changed(lyf_pp_recipient_summary($get('country'), array(
+        'name' => trim($get('first_name') . ' ' . $get('last_name')),
+        'address1' => $get('address_1'), 'address2' => $get('address_2'),
+        'postal' => $get('postcode'))));
+}, 30);
+add_action('woocommerce_customer_save_address', function(){
+    $recipient = lyf_pp_customer_recipient();
+    if ($recipient) lyf_pp_pccc_address_changed($recipient);
+}, 30);
 // Clear once the order exists (PCCC is then encrypted on the order meta);
 // a failed/rejected checkout keeps the session value for retry. Also
 // clear when the cart is emptied so a new recipient starts clean.
@@ -534,7 +1377,7 @@ add_action('woocommerce_cart_emptied', 'lyf_pp_clear_session_pccc', 30);
 function lyf_pp_posted_pccc(){
     foreach (array('billing_pccc','lyf_pccc','pccc') as $k) {
         if (isset($_POST[$k])) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- PPCP request, validated by format only
-            $v = lyf_pp_valid_pccc(sanitize_text_field(wp_unslash($_POST[$k])));
+            $v = lyf_pp_valid_pccc(lyf_pp_clean_text($_POST[$k]));
             if ($v !== '') return $v;
         }
     }
@@ -616,9 +1459,24 @@ function lyf_pp_express_guard($data, $mode = 'create'){
     // reservation as taken), 'patch' reuses the unbound attempt the
     // create made. Same-request re-entry (both create filters) reuses
     // the attempt already made in this request.
-    if (lyf_pp_is_kr_context($data)
-        && lyf_pp_session_pccc() === '' && lyf_pp_posted_pccc() === '') {
-        throw new Exception('개인통관고유부호(PCCC)를 먼저 입력해 주세요. P로 시작하는 13자리 부호가 필요합니다.');
+    if (lyf_pp_is_kr_context($data)) {
+        // P2-6: the session PCCC must belong to THIS attempt's recipient
+        // and cart. A mismatch clears it; a PCCC posted with this very
+        // request is fresh entry for this attempt and rebinds.
+        $recipient = lyf_pp_body_recipient($data);
+        if ($recipient === null) {
+            // Body states no shipping yet (create before wallet address):
+            // compare country only. Comparing against a stale WC
+            // customer address would false-block; the patch/order
+            // recipient is compared in full before any order exists.
+            $recipient = lyf_pp_recipient_summary('KR', array());
+        }
+        if (lyf_pp_session_pccc($recipient, lyf_pp_cart_fingerprint()) === '') {
+            $posted = lyf_pp_posted_pccc();
+            if ($posted === '' || lyf_pp_bind_session_pccc($posted, $recipient) === '') {
+                throw new Exception('개인통관고유부호(PCCC)를 먼저 입력해 주세요. P로 시작하는 13자리 부호가 필요합니다.');
+            }
+        }
     }
     if (!function_exists('lyf_stock_reserve_cart')) {
         throw new Exception('Sorry, checkout is temporarily unavailable. Please try again.');
@@ -635,35 +1493,53 @@ function lyf_pp_express_guard_patch($data){ return lyf_pp_express_guard($data, '
 add_filter('ppcp_create_order_request_body_data', 'lyf_pp_express_guard', 1);
 add_filter('ppcp_patch_order_request_body_data', 'lyf_pp_express_guard_patch', 1);
 // Backstop at WC order creation (express + classic PPCP).
-add_action('woocommerce_checkout_create_order', function($order, $data){
-    if (!($order instanceof WC_Order)) return;
-    $method = (string) ($data['payment_method'] ?? $order->get_payment_method());
+function lyf_pp_checkout_create_order_guard($order, $data){
+    if (!is_object($order) || !method_exists($order,'get_shipping_country')) return;
+    $method = (string) (($data['payment_method'] ?? null) ?: $order->get_payment_method());
     if (strpos($method, 'ppcp') !== 0) return;
     $country = strtoupper((string) $order->get_shipping_country());
     if ($country === '') $country = strtoupper((string) $order->get_billing_country());
     if ($country !== 'KR') return;
     if ($order->get_meta('_billing_pccc_enc')) return; // classic path stored it
-    $pccc = lyf_pp_session_pccc();
-    if ($pccc === '') $pccc = lyf_pp_posted_pccc();
+    // P2-6: a PCCC posted with THIS order is fresh entry for this
+    // recipient and wins; otherwise the session entry must match this
+    // order's recipient summary and items -- a previous tab/attempt's
+    // PCCC for a different recipient or cart is invalidated, not used.
+    $pccc = lyf_pp_posted_pccc();
+    if ($pccc === '') {
+        $pccc = lyf_pp_session_pccc(lyf_pp_order_recipient($order),
+            lyf_pp_order_items_fingerprint($order));
+    }
     $stored = $pccc !== '' && function_exists('lyf_store_pccc_encrypted')
         && lyf_store_pccc_encrypted($order, $pccc) === true;
     if (!$stored) {
         throw new Exception('개인통관고유부호(PCCC)를 먼저 입력해 주세요.');
     }
-}, 5, 2);
+}
+add_action('woocommerce_checkout_create_order', 'lyf_pp_checkout_create_order_guard', 5, 2);
 // AJAX: save PCCC (encrypted) to session before express click.
 add_action('wp_ajax_lyf_save_pccc', 'lyf_pp_ajax_save_pccc');
 add_action('wp_ajax_nopriv_lyf_save_pccc', 'lyf_pp_ajax_save_pccc');
+function lyf_pp_save_session_pccc_from_post(){
+    // Bind to the recipient stated on the form right now (falling back
+    // to the WC customer); a later address change invalidates it.
+    $recipient = lyf_pp_posted_recipient();
+    if (($recipient['country'] ?? '') === '' && empty($recipient['parts'])) {
+        // Cart-page save knows no recipient yet: country-only binding,
+        // upgraded on first use. A stale customer address must not be
+        // bound as if the buyer had stated it for this attempt.
+        $recipient = lyf_pp_recipient_summary('KR', array());
+    }
+    return lyf_pp_bind_session_pccc(lyf_pp_posted_pccc(), $recipient);
+}
 function lyf_pp_ajax_save_pccc(){
     check_ajax_referer('lyf_save_pccc');
-    $pccc = lyf_pp_posted_pccc();
-    if ($pccc === '' || !function_exists('lyf_pccc_encrypt') || !function_exists('WC') || !WC()->session) {
+    if (lyf_pp_posted_pccc() === '') {
         wp_send_json_error(array('message' => 'PCCC 형식을 확인해 주세요.'), 422);
     }
-    $enc = lyf_pccc_encrypt($pccc);
-    if (!$enc) wp_send_json_error(array('message' => 'PCCC secure storage unavailable.'), 500);
-    WC()->session->set('lyf_pccc_enc', $enc);
-    WC()->session->set('lyf_pccc_enc_at', time());
+    if (lyf_pp_save_session_pccc_from_post() === '') {
+        wp_send_json_error(array('message' => 'PCCC secure storage unavailable.'), 500);
+    }
     wp_send_json_success();
 }
 // Cart PCCC field + express-button gate (cart & checkout, KRW only).
@@ -688,6 +1564,21 @@ add_action('wp_footer', function(){
             'style="width:100%;padding:10px"></label></p>');
       }
       $(document).on('input', '#billing_pccc, #lyf_cart_pccc', function(){ saved=false; });
+      // Address/cart change invalidates the saved binding server-side;
+      // force a re-save with the new recipient on the next click.
+      $(document).on('input change',
+        '#shipping_first_name,#shipping_last_name,#shipping_country,#shipping_address_1,'+
+        '#shipping_address_2,#shipping_postcode,#billing_first_name,#billing_last_name,'+
+        '#billing_country,#billing_address_1,#billing_address_2,#billing_postcode,'+
+        'input.qty', function(){ saved=false; });
+      $(document.body).on('updated_checkout updated_cart_totals', function(){ saved=false; });
+      function recipientFields(){
+        var p=($('#shipping_address_1').val()||$('#shipping_first_name').val())?'shipping':'billing', f={};
+        ['first_name','last_name','country','address_1','address_2','postcode'].forEach(function(k){
+          f[p+'_'+k]=$('#'+p+'_'+k).val()||'';
+        });
+        return f;
+      }
       // Capture-phase gate: express buttons must not fire without PCCC.
       document.addEventListener('click', function(e){
         var t=e.target.closest('.ppc-button-wrapper, #ppc-button-ppcp-gateway, [id^="ppc-button"], .paypal-buttons');
@@ -702,7 +1593,8 @@ add_action('wp_footer', function(){
         if(saving){ e.preventDefault(); e.stopPropagation(); return; }
         e.preventDefault(); e.stopPropagation(); saving=true;
         $.post(<?php echo wp_json_encode($ajax); ?>,
-          {action:'lyf_save_pccc', _ajax_nonce:<?php echo wp_json_encode($nonce); ?>, lyf_pccc:v})
+          $.extend({action:'lyf_save_pccc', _ajax_nonce:<?php echo wp_json_encode($nonce); ?>, lyf_pccc:v},
+            recipientFields()))
          .done(function(){ saved=true; saving=false; t.click(); })
          .fail(function(){ saving=false; alert('PCCC 저장에 실패했습니다. 다시 시도해 주세요.'); });
       }, true);
@@ -711,4 +1603,13 @@ add_action('wp_footer', function(){
     <?php
 });
 
-add_action('woocommerce_store_api_checkout_update_order_from_request', function($order,$request){ if($order instanceof WC_Order && strtoupper((string)$order->get_shipping_country())==='KR' && !$order->get_meta('_billing_pccc_enc') && lyf_pp_session_pccc()==='' && lyf_pp_posted_pccc()==='') throw new Exception('개인통관고유부호(PCCC)를 먼저 입력해 주세요.'); },5,2);
+add_action('woocommerce_store_api_checkout_update_order_from_request', function($order,$request){
+    if(!($order instanceof WC_Order)) return;
+    if(strtoupper((string)$order->get_shipping_country())!=='KR') return;
+    if($order->get_meta('_billing_pccc_enc')) return;
+    // P2-6: session PCCC must match this order's recipient/items.
+    if(lyf_pp_session_pccc(lyf_pp_order_recipient($order),
+        lyf_pp_order_items_fingerprint($order))!=='') return;
+    if(lyf_pp_posted_pccc()!=='') return;
+    throw new Exception('개인통관고유부호(PCCC)를 먼저 입력해 주세요.');
+},5,2);

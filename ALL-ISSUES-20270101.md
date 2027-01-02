@@ -187,3 +187,19 @@ Production acceptance still open: Function deploy/enable/bypass, PayPal capture/
 - ✅ 旧安全页 ko114/ja115/en116 原地内容同步对应语言 canonical（韩 cleaned safety-notice、日英 canonical 安全译文），保留 slug/status/语言/原组不删页，日志 OLD-SAFETY SYNCED；不存在/身份或语言不符日志 OLD-SAFETY SKIP 不 fail 全脚本（查询失败仍 fail-closed）；已 canonical 日志 KEEP。备份/回滚/回读覆盖。
 - ✅ 已改名重复页（<slug>-dup-<id>，如 IP ko376）日志 DUPLICATE-ALREADY-RENAMED 明示 id/slug/status/语言，过期只同步内容不重复改名，canonical 不重写；无论 c0ab9c6 那轮回滚与否重跑幂等。
 - ⏳ 本轮提交尚未部署，待父代理 VM 重跑 link→footer→清缓存→三语访客复核。
+
+## GPT 85ade70 深挖审查整改 (2027-01-02)
+- ✅ 85ade70 已部署首尔 VM + 访客复核三语页脚各 8 项 (P1-8 仓库记录已更正, 见 README 生产状态节)。本轮整改提交未部署, 待父代理部署+访客复核。
+- ✅ P1-1 PCCC 残留扫描三态 clean/residual/unknown, unknown 不 done; LYF_ALLOW_SAVE_PCCC_TO_USERMETA=true 强制含 usermeta 扫描永不误报 clean。故障注入测试 +76 (pccc-otp 117 PASS)。
+- ✅ P1-2 库存订单三态 open/closed/unknown, unknown 保留预占+重试。P1-3 清理逐条续租+快照哈希合并+DB CAS+回读验证。stock-sync 164 PASS。
+- ✅ P1-4 价格唯一来源: 默认表换现行 14x3 (韩31900/33900x2/34900x4/36900x4/39900x3, 日3480-4180, 美21.99-26.99), 旧15 ID (旧5款x三语含礼盒) 全排除, ID15 是配送页非商品; lyf_fixed_price_ids 完整性校验, 无效 fail-closed 挡价挡购, 完整 option 单独使用不合并默认。price-fix3 禁用桩。frontend-guards 117 PASS。部署后须 VM 核 option 现值+访客三语价格序。
+- ✅ P1-5/6+P2-8 Function run.js 缺失 deliveryGroups/未知国家 fail-closed (30/30 PASS); README/DEPLOY 明示未启用 (Basic 限制)、BoomGate 只拦空值、原生明文字段无保留/删除机制、Express 未全覆盖, 不假装解决。
+- ✅ P1-7+P2-13 wp-shipping-5-10 白名单收窄 (page/product 正文+配送文案 meta_key), 禁订单/用户/电话 meta, last_error 全查, 备份过期说明, 新增 --check-backup 只读核查 (只报计数+meta_key) 与 --purge-backup。VM 待跑 --check-backup。
+- ✅ P2-1 经典结账 purge 三态检查+标记/告警/重试。P2-2 国家 ISO/WC 列表校验未知 fail-closed。P2-3 保留期只清终止/完成, 查询失败告警。P2-4 OTP 清理查询失败告警+确认后回读。P2-5 token 代码侧 no-referrer/no-store/表单无 token URL/replaceState; Nginx 脱敏样例 deploy-20270101/nginx-pccc-log-redaction.md, 生产未验收。
+- ✅ P2-6 PayPal PCCC session 绑 attempt+收件摘要+cart 指纹, 地址变更失效。P2-7 capture 应付比较/partial/over/expected_unknown、GET_LOCK+CAS 并发、reconcile 游标分页、退款账本闭环。
+- ✅ P2-9 主题旧购物车 PCCC 清理阻断+告警+验证清除 (新 snippet lyf-legacy-pccc-cleanup, 须同步线上主题)。P2-10 fast-checkout v8 售罄随变体更新/超时/cart.js 核对防重复。P2-11 首页批量加购基线核对只补差额。
+- ✅ P2-12 DDP/PCCC 去重稳定标记+平衡扫描 (lyf-fix 与 wp-ddp-pccc)。P2-14 历史脚本备份先行+回读+回滚补齐 (series-nav/ip-dup/material/fix-na-cm/ddp-pccc/shopify-pages-source 超时+全局回滚)。migration 新增第13节约127断言。
+- ⚠️ P2-14 legacy 文件 wp/notice-pccc-fix.sh、wp/wp-sync.php、wp/pccc-guide.html 只在仓库 legacy 层, 本地 src 无副本, 本轮未改: 标注为历史遗留勿运行; pccc-guide 统一来源 = cleaned.json FAQ + wp-link-footer-translations FAQ canonical (含护照句三语), legacy guide 作废勿再同步。
+- ✅ P2-15 price-fix3/topbar-49900/visual-audit 禁用桩 exit1; deploy.sh 回滚建维护文件失败明确 STOP 不半回滚。
+- ✅ P3: 14/15 ID 对齐 (见 P1-4)、Snippet 启用数文档更正 (#8 inert inactive)、fast-checkout v8 文档、SHA256SUMS 覆盖说明 (18 legacy 不在清单)、PCCC/护照三语 (韩 cleaned 여권句、日 FAQ パスポート、英 passport)、README 生产状态唯一节。ci.yml.example 已含 npm ci --dry-run, 实际 workflow 缺该步 (token 无 workflow scope, 待 tan 网页同步)。分支保护待 tan 网页开。
+- ⏳ 生产验收未闭环: 本轮部署+访客复核、VM 核 lyf_fixed_price_ids 与 --check-backup、Function 启用、原生 PCCC 保留/删除、PayPal capture/退款真机、并发抢最后一件、token 日志脱敏实查、主题 snippet 同步线上、Snippet #9 后台同步。

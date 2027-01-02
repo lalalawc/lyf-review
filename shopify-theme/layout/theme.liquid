@@ -160,20 +160,11 @@
       {% render 'quick-add-modal' %}
     {% endif %}
 <script src="{{ 'lyf-fast-checkout.js' | asset_url }}" defer></script>
-    {%- comment -%} PCCC attribute hygiene (GPT 629e78f #1): cart attributes
-      are plaintext and survive an emptied/completed cart. When the cart
-      is empty (post-checkout landing, manual emptying) clear PCCC +
-      ship_country so the number does not linger for the next session/
-      buyer on a shared device. This does NOT encrypt the attribute
-      while the cart is active -- that needs a Checkout Validation
-      extension (see snippets/lyf-cart-notices.liquid). {%- endcomment -%}
-    {%- if cart.empty? -%}
-      {%- if cart.attributes['PCCC'] != blank or cart.attributes['PCCC_provided'] != blank or cart.attributes['ship_country'] != blank or cart.attributes['lyf_customs_id_provided'] != blank -%}
-    <script>
-      fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({attributes:{PCCC:'',PCCC_provided:'',ship_country:'',lyf_customs_id_provided:''}})}).catch(function(){});
-    </script>
-      {%- endif -%}
-    {%- endif -%}
+    {%- comment -%} Legacy PCCC cart-attribute cleanup (GPT P2-9):
+      warn + block checkout + verify cleared, any cart state (empty
+      post-checkout cart included). Logic in the snippet; DEPLOY: sync
+      this file + snippets/lyf-legacy-pccc-cleanup.liquid +
+      snippets/lyf-cart-notices.liquid to the LIVE theme together. {%- endcomment -%}
+    {% render 'lyf-legacy-pccc-cleanup' %}
   </body>
 </html>

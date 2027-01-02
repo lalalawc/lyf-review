@@ -4,6 +4,88 @@ if (!defined('ABSPATH')) exit;
 function lyf_pccc_clear_sess_cookie() {
 if (!headers_sent()) setcookie('lyf_pccc_sess', '', ['expires' => time() - 3600, 'path' => '/', 'secure' => function_exists('is_ssl') ? is_ssl() : false, 'httponly' => true, 'samesite' => 'Lax']);
 }
+function lyf_pccc_is_valid_country_code($country) {
+/* P2-2 standalone country validation (store-custom normally owns
+   this; its validator is preferred when loaded). Without it, only
+   a code WooCommerce itself lists is valid: empty, XX, EU, UK,
+   3-letter and unknown codes fail closed, never "non-KR". If the
+   WC country list cannot be read, fail closed rather than guess. */
+if (function_exists('lyf_is_valid_country_code')) return lyf_is_valid_country_code($country);
+$c = strtoupper(trim(sanitize_text_field((string) $country)));
+if (!preg_match('/^[A-Z]{2}\z/', $c)) return false;
+if (in_array($c, ['XX', 'EU', 'UK', 'UN', 'ZZ', 'AA'], true)) return false;
+try {
+if (function_exists('WC') && WC() && isset(WC()->countries) && is_object(WC()->countries)
+    && method_exists(WC()->countries, 'get_countries')) {
+$wc_countries = WC()->countries->get_countries();
+return is_array($wc_countries) && isset($wc_countries[$c]);
+}
+} catch (Throwable $e) {
+error_log('lyf-pccc-confirm: WC country list lookup failed: ' . $e->getMessage());
+}
+return false;
+}
+function lyf_pccc_otp_rows_remaining($order) {
+/* P2-4: every OTP meta row still present on this order object
+   (duplicate rows included when the crypto helper is loaded). */
+$remaining = [];
+if (!$order || !is_a($order, 'WC_Order')) return ['(no-order)'];
+foreach (['_billing_customs_auth', '_billing_customs_auth_enc', '_billing_customs_auth_expires'] as $k) {
+$values = function_exists('lyf_order_meta_all_values')
+? lyf_order_meta_all_values($order, $k)
+: (((string) $order->get_meta($k) !== '') ? [(string) $order->get_meta($k)] : []);
+if ($values) $remaining[] = $k;
+}
+return $remaining;
+}
+function lyf_pccc_verify_otp_purged_after_confirm($order_id) {
+/* P2-4: buyer confirmation must purge the customs OTP, and that
+   purge is verified by a cache-cleared DB reread -- the deferred
+   in-memory delete folded into the confirm save is not proof (a
+   save can report success while rows remain, and the crypto
+   plugin's confirmed-hook sees the already-deleted in-memory meta
+   and does nothing). On residual rows: one immediate verified
+   purge attempt, then alert option + error_log + scheduled sweep
+   retry. Returns true only when the database shows zero OTP rows.
+   Confirmation itself is already persisted by the caller, so a
+   false here never un-confirms the buyer; it only keeps the OTP
+   purge visibly unfinished until the retry verifies it. */
+$order_id = (int) $order_id;
+foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
+if (function_exists('wp_cache_delete')) wp_cache_delete($order_id, $cache_group);
+}
+if (function_exists('wc_delete_shop_order_transients')) wc_delete_shop_order_transients($order_id);
+$fresh = function_exists('wc_get_order') ? wc_get_order($order_id) : null;
+$remaining = $fresh ? lyf_pccc_otp_rows_remaining($fresh) : ['(reread-failed)'];
+if ($fresh && !$remaining) return true;
+if ($fresh && function_exists('lyf_purge_customs_auth')) {
+try {
+if (lyf_purge_customs_auth($fresh) === true) {
+foreach (['post_meta', 'orders', 'order_meta', 'wc_orders', 'shop_order'] as $cache_group) {
+if (function_exists('wp_cache_delete')) wp_cache_delete($order_id, $cache_group);
+}
+$recheck = wc_get_order($order_id);
+if ($recheck && !lyf_pccc_otp_rows_remaining($recheck)) return true;
+$remaining = $recheck ? lyf_pccc_otp_rows_remaining($recheck) : ['(reread-failed)'];
+}
+} catch (Throwable $e) {
+error_log('lyf-pccc-confirm: post-confirm OTP purge threw for order ' . $order_id . ': ' . $e->getMessage());
+}
+}
+error_log('lyf-pccc-confirm: OTP purge after buyer confirmation NOT verified for order '
+. $order_id . ' remaining=' . implode(',', $remaining) . '; alert + retry scheduled.');
+if (function_exists('update_option')) {
+update_option('lyf_otp_confirm_purge_alert', [
+'time' => time(), 'order_id' => $order_id,
+'reason' => 'otp_purge_unverified_after_confirm',
+'remaining' => $remaining], false);
+}
+if (function_exists('wp_schedule_single_event')
+    && !wp_next_scheduled('lyf_purge_expired_customs_auth_continue')) {
+wp_schedule_single_event(time() + 60, 'lyf_purge_expired_customs_auth_continue');
+}
+return false;
+}
 add_action('woocommerce_checkout_process', function () {
 /* Duplicate-error guard (2027-01-01): lyf-store-custom is the single
    classic-checkout PCCC validator (required/format/key-missing). This
@@ -22,7 +104,7 @@ $ship_diff = !empty($_POST['ship_to_different_address']);
 $sc = ($ship_diff && !empty($_POST['shipping_country']))
 ? strtoupper(trim(sanitize_text_field(wp_unslash($_POST['shipping_country'])))) : $bc;
 }
-if ($sc === '') { wc_add_notice('Please select your shipping country. / 배송 국가를 선택해 주세요.', 'error'); return; }
+if (!lyf_pccc_is_valid_country_code($sc)) { wc_add_notice('Please select your shipping country. / 배송 국가를 선택해 주세요.', 'error'); return; } // P2-2: empty/invalid/unknown (XX etc.) fail closed
 if ($sc !== 'KR') return;
 $p = isset($_POST['billing_pccc']) ? strtoupper(trim(sanitize_text_field(wp_unslash($_POST['billing_pccc'])))) : '';
 if (!preg_match('/^P[0-9]{12}$/', $p) && !(preg_match('/^[A-Z0-9]{6,20}$/', $p) && preg_match('/[0-9]/', $p))) wc_add_notice("PCCC: P + 12 digits, or passport number. \u{AC1C}\u{C778}\u{D1B5}\u{AD00}\u{ACE0}\u{C720}\u{BD80}\u{D638}", 'error');
@@ -307,8 +389,19 @@ $is_post = (($_SERVER["REQUEST_METHOD"] ?? "") === "POST");
 $src = $is_post ? $_POST : $_GET;
 if (!isset($src["lyf_pccc_confirm"]) && !isset($_COOKIE["lyf_pccc_sess"])) return;
 if (!isset($src["lyf_pccc_confirm"])) return;
+/* P2-5 token-in-URL, code side: every confirm response (GET page,
+   POST exchange redirect, session page, errors) is no-referrer +
+   no-store + noindex, the token is single-use, stored hash-only,
+   exchanged by user-clicked POST into a cookie session, and never
+   written to error_log or echoed as visible page text.
+   PRODUCTION NOT VERIFIED (生产未验收): code cannot stop the
+   first email-link GET URL from reaching the Nginx access log.
+   Nginx log redaction for the token query parameter is a server
+   config item (sample to be documented separately) and has NOT
+   been verified on the production server; do not claim the token
+   is absent from production logs until that is checked there. */
 if (function_exists('nocache_headers')) nocache_headers();
-if (!headers_sent()) { header('Referrer-Policy: no-referrer'); header('Cache-Control: no-store, private'); header('X-Robots-Tag: noindex, nofollow'); } // GPT 8e483a2 #14 residual: token in email URL, single-use+hash-only+POST exchange; logs may still record URL
+if (!headers_sent()) { header('Referrer-Policy: no-referrer'); header('Cache-Control: no-store, private'); header('Pragma: no-cache'); header('X-Robots-Tag: noindex, nofollow'); header('X-Content-Type-Options: nosniff'); }
 $id = isset($src["order_id"]) ? absint($src["order_id"]) : 0;
 $order = $id ? wc_get_order($id) : false;
 $hash = $order ? (string) $order->get_meta("_pccc_confirm_token_hash") : "";
@@ -323,11 +416,18 @@ if (!$is_post) {
    consuming/rotating the token or creating a session, so mail security
    scanners and link prefetchers cannot burn the buyer's link. Only the
    buyer's own POST below exchanges the token. */
-$form = "<form method=post><input type=hidden name=lyf_pccc_confirm value=1>";
+/* P2-5: form action is token-free, so the exchange POST URL never
+   carries the token into another access-log line. The token rides
+   only in the hidden field of this no-store page (never visible
+   text); the inline script strips it from the address bar /
+   history entry immediately. Without JS the hidden field still
+   lets the buyer confirm. */
+$form = "<form method=post autocomplete=off action=\"" . esc_url(add_query_arg(['lyf_pccc_confirm' => '1', 'order_id' => $id], home_url('/'))) . "\"><input type=hidden name=lyf_pccc_confirm value=1>";
 $form .= "<input type=hidden name=lyf_pccc_exchange value=1>";
 $form .= "<input type=hidden name=order_id value=" . esc_attr($id) . ">";
 $form .= "<input type=hidden name=token value=" . esc_attr($token) . ">";
 $form .= "<p>Please confirm the PCCC you entered is correct. (Buyer confirmation only; this is not customs verification.)</p><button type=submit>Confirm</button></form>";
+$form .= "<script>try{history.replaceState(null,'',location.pathname+'?lyf_pccc_confirm=1&order_id=" . (int) $id . "');}catch(e){}</script>";
 wp_die($form, "PCCC", ["response" => 200]);
 }
 if (!isset($_POST["lyf_pccc_exchange"])) wp_die("Invalid link.", "PCCC", ["response" => 403]);
@@ -490,6 +590,10 @@ $sp = explode('|', $sess_val);
 if ($order && count($sp) === 3 && (int) $sp[0] === $id && time() < (int) $sp[2]
     && $order->get_meta("pccc_confirmed") === "yes"
     && $order->get_meta("_pccc_confirmed") === "yes") {
+/* P2-4: an earlier confirm may have persisted while its OTP purge
+   did not; verify/retry that purge (alert inside) before answering,
+   so this idempotent path cannot strand a live OTP. */
+lyf_pccc_verify_otp_purged_after_confirm($id);
 delete_option($sess_key); lyf_pccc_clear_sess_cookie();
 wp_die("Already confirmed by buyer. (Buyer confirmation only; not customs verification.)", "PCCC", ["response" => 200]);
 }
@@ -500,7 +604,7 @@ wp_die("Invalid or expired session. Please use the email link again.", "PCCC", [
 }
 if (!$exp || time() >= $exp) { delete_option($sess_key); lyf_pccc_clear_sess_cookie(); $order->delete_meta_data("_pccc_confirm_token_hash"); $order->delete_meta_data("_pccc_confirm_expires"); $order->save(); wp_die("Link expired.", "PCCC", ["response" => 410]); }
 if ($order->get_meta("pccc_confirmed") === "yes") { delete_option($sess_key); lyf_pccc_clear_sess_cookie(); wp_die("Already confirmed by buyer. (Buyer confirmation only; not customs verification.)", "PCCC", ["response" => 200]); }
-if (!$is_post) { $form = "<form method=post><input type=hidden name=lyf_pccc_confirm value=1>";
+if (!$is_post) { $form = "<form method=post autocomplete=off action=\"" . esc_url(add_query_arg(['lyf_pccc_confirm' => '1', 'order_id' => $id], home_url('/'))) . "\"><input type=hidden name=lyf_pccc_confirm value=1>"; // session page: no token anywhere
 $form .= "<input type=hidden name=order_id value=" . esc_attr($id) . ">";
 $form .= "<p>Please confirm the PCCC you entered is correct. (Buyer confirmation only; this is not customs verification.)</p><button type=submit>Confirm</button></form>";
 wp_die($form, "PCCC", ["response" => 200]); }
@@ -566,6 +670,11 @@ error_log('lyf-pccc-confirm: final confirm reread verification failed for order 
 $lyf_cond_delete($lock_key, $lock_val);
 wp_die("Temporary error. Please try confirming again.", "PCCC", ["response" => 500]);
 }
+/* P2-4: DB-reread verification that the OTP rows folded into the
+   confirm save are really gone; failure alerts + schedules the
+   sweep retry inside the helper. Confirmation is already proven
+   persisted above, so the buyer still gets the thank-you. */
+lyf_pccc_verify_otp_purged_after_confirm($id);
 $lyf_cond_delete($lock_key, $lock_val);
 delete_option($sess_key);
 lyf_pccc_clear_sess_cookie();
@@ -643,14 +752,23 @@ $prefixes = array(
 'lyf_pccc_send_claim_' => 3600,
 'lyf_pccc_confirm_lock_' => 3600,
 );
+$lyf_cleanup_failed = 0;
 foreach ($prefixes as $prefix => $max_age) {
 $last_name = '';
 for ($batch = 0; $batch < 20; $batch++) {
+$wpdb->last_error = '';
 $rows = $wpdb->get_results($wpdb->prepare(
 "SELECT option_name, option_value FROM {$wpdb->options}
  WHERE option_name LIKE %s AND option_name > %s
  ORDER BY option_name ASC LIMIT 500",
 $wpdb->esc_like($prefix) . '%', $last_name));
+/* Query failure is not "nothing expired": alert + log, and the
+   5-minute periodic sweep is the retry. */
+if ($rows === false || $wpdb->last_error) {
+$lyf_cleanup_failed++;
+error_log('lyf-pccc-confirm: session cleanup query failed prefix=' . $prefix . ': ' . $wpdb->last_error);
+break;
+}
 if (!$rows) break;
 foreach ((array) $rows as $row) {
 $last_name = (string) $row->option_name;
@@ -662,14 +780,26 @@ $ts = isset($parts[1]) ? (int) $parts[1] : 0;
 $expired = (!$ts || time() - $ts > $max_age);
 }
 if (!$expired) continue;
+$wpdb->last_error = '';
 $n = $wpdb->delete($wpdb->options, array(
 'option_name' => $row->option_name,
 'option_value' => $row->option_value));
+if ($wpdb->last_error) {
+$lyf_cleanup_failed++;
+error_log('lyf-pccc-confirm: session cleanup delete failed ' . $row->option_name . ': ' . $wpdb->last_error);
+}
 if ($n && function_exists('wp_cache_delete')) {
 wp_cache_delete($row->option_name, 'options');
 }
 }
 if (count($rows) < 500) break;
 }
+}
+if ($lyf_cleanup_failed > 0 && function_exists('update_option')) {
+update_option('lyf_pccc_sess_cleanup_alert', [
+'time' => time(), 'reason' => 'query_or_delete_failed',
+'failed' => $lyf_cleanup_failed], false);
+} elseif (function_exists('delete_option')) {
+delete_option('lyf_pccc_sess_cleanup_alert');
 }
 });

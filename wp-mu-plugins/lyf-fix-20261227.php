@@ -588,26 +588,161 @@ if (!function_exists('lyf_fix_render_trust')) {
 add_action('astra_footer_before', 'lyf_fix_render_trust', 5);
 add_action('wp_footer', 'lyf_fix_render_trust', 5);
 
-/* lyf-fixed-price-20261227: maintainable fixed prices by product ID; no Premmerce. */
-if (!function_exists('lyf_fixed_price_config')) {
-    function lyf_fixed_price_config() {
-        $cfg = array(
-            'ko' => array('currency'=>'KRW','decimals'=>0,'symbol'=>'₩','prices'=>array(10=>'29900',11=>'31900',12=>'32900',13=>'34900',14=>'59900')),
-            'ja' => array('currency'=>'JPY','decimals'=>0,'symbol'=>'¥','prices'=>array(31=>'1490',33=>'1590',35=>'1690',37=>'1890',39=>'3980')),
-            'en' => array('currency'=>'USD','decimals'=>2,'symbol'=>'$','prices'=>array(32=>'9.99',34=>'10.99',36=>'11.99',38=>'12.99',40=>'25.99')),
+/* lyf-fixed-price: ONE price source of truth (GPT P1-4, 2027-01-02).
+   Current catalog = 14 SKUs x ko/ja/en. Prices in menu_order:
+   KRW 31900,33900x2,34900x4,36900x4,39900x3;
+   JPY 3480,3580x2,3780x4,3880x4,4180x3;
+   USD 21.99,22.99x2,23.99x4,24.99x4,26.99x3.
+   IDs below are the live VM IDs verified 2027-01-01 (homepage explicit
+   ID lists: ko 224,226,228,230,232,234,236,238,240,242,248,244,246,250
+   in menu_order -- position 11 is 248, created after 244/246;
+   ja 253..279 odd, en 254..280 even). If products are ever rebuilt the
+   IDs change: the option below is then authoritative and this table
+   must be re-verified on the VM before relying on it as fallback.
+   EXCLUDED on purpose: the old 5-product line, stock groups
+   (10,31,32)(11,33,34)(12,35,36)(13,37,38)(14,39,40) = 15 IDs incl.
+   the discontinued gift set 14/39/40; all 15 are draft since
+   2027-01-01 and must never get a fixed price again (their old table
+   29900/31900/32900/34900/59900 etc. is gone, not merged back).
+   (Post ID 15 is the shipping page, not a product.)
+   Option 'lyf_fixed_price_ids' (written by the trilingual sync script,
+   id=>price per lang) semantics, fail-closed:
+   - present and complete (>=14 valid entries per lang, no old-line ID,
+     no ID in two languages): used ALONE; defaults are not merged in,
+     so a removed SKU cannot resurrect from the built-in table.
+   - missing: built-in current table above is used (never old prices)
+     and a warning is logged + shown in wp-admin.
+   - present but incomplete/invalid: BROKEN. A warning is logged +
+     shown in wp-admin and frontend prices are blanked (products
+     unpurchasable, add-to-cart/checkout blocked) instead of silently
+     selling at a partial/stale price. Fix the option to recover. */
+if (!function_exists('lyf_fixed_price_old_line_ids')) {
+    function lyf_fixed_price_old_line_ids() {
+        return array(10, 11, 12, 13, 14, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40);
+    }
+    function lyf_fixed_price_expected_per_lang() { return 14; }
+    function lyf_fixed_price_defaults() {
+        return array(
+            'ko' => array('currency'=>'KRW','decimals'=>0,'symbol'=>'₩','prices'=>array(
+                224=>'31900',226=>'33900',228=>'33900',230=>'34900',232=>'34900',
+                234=>'34900',236=>'34900',238=>'36900',240=>'36900',242=>'36900',
+                248=>'36900',244=>'39900',246=>'39900',250=>'39900')),
+            'ja' => array('currency'=>'JPY','decimals'=>0,'symbol'=>'¥','prices'=>array(
+                253=>'3480',255=>'3580',257=>'3580',259=>'3780',261=>'3780',
+                263=>'3780',265=>'3780',267=>'3880',269=>'3880',271=>'3880',
+                273=>'3880',275=>'4180',277=>'4180',279=>'4180')),
+            'en' => array('currency'=>'USD','decimals'=>2,'symbol'=>'$','prices'=>array(
+                254=>'21.99',256=>'22.99',258=>'22.99',260=>'23.99',262=>'23.99',
+                264=>'23.99',266=>'23.99',268=>'24.99',270=>'24.99',272=>'24.99',
+                274=>'24.99',276=>'26.99',278=>'26.99',280=>'26.99')),
         );
-        // 2027-01-01 trilingual 14 SKU: deploy script writes id=>price per lang
-        // (option lyf_fixed_price_ids); merged so JA/EN fixed prices survive rebuilds.
+    }
+    /* Pure validator for the option shape. Returns
+       array('status'=>'missing|invalid|ok','problems'=>[...],
+             'prices'=>array(lang=>array(id=>price))|null). */
+    function lyf_fixed_price_validate_option($extra) {
+        if ($extra === null || $extra === false) {
+            return array('status' => 'missing',
+                'problems' => array('lyf_fixed_price_ids option missing; using built-in current 14-SKU table'),
+                'prices' => null);
+        }
+        $problems = array();
+        if (!is_array($extra) || !$extra) {
+            return array('status' => 'invalid',
+                'problems' => array('lyf_fixed_price_ids option is not a non-empty array'),
+                'prices' => null);
+        }
+        $old = array_flip(lyf_fixed_price_old_line_ids());
+        $seen = array();
+        $clean = array();
+        foreach (array('ko', 'ja', 'en') as $lang) {
+            if (!isset($extra[$lang]) || !is_array($extra[$lang])) {
+                $problems[] = "lyf_fixed_price_ids missing language $lang";
+                continue;
+            }
+            $clean[$lang] = array();
+            foreach ($extra[$lang] as $id => $price) {
+                $id = (int) $id;
+                if ($id <= 0 || !is_numeric($price) || (float) $price <= 0) {
+                    $problems[] = "lyf_fixed_price_ids $lang entry id=$id has invalid price";
+                    continue;
+                }
+                if (isset($old[$id])) {
+                    $problems[] = "lyf_fixed_price_ids $lang contains discontinued old-line id $id";
+                    continue;
+                }
+                if (isset($seen[$id])) {
+                    $problems[] = "lyf_fixed_price_ids id $id appears in both {$seen[$id]} and $lang";
+                    continue;
+                }
+                $seen[$id] = $lang;
+                $clean[$lang][$id] = (string) $price;
+            }
+            if (count($clean[$lang]) < lyf_fixed_price_expected_per_lang()) {
+                $problems[] = "lyf_fixed_price_ids $lang has " . count($clean[$lang])
+                    . ' valid entries, expected at least '
+                    . lyf_fixed_price_expected_per_lang();
+            }
+        }
+        foreach (array_keys($extra) as $lang) {
+            if (!in_array($lang, array('ko', 'ja', 'en'), true)) {
+                $problems[] = "lyf_fixed_price_ids has unknown language $lang";
+            }
+        }
+        if ($problems) {
+            return array('status' => 'invalid', 'problems' => $problems, 'prices' => null);
+        }
+        return array('status' => 'ok', 'problems' => array(), 'prices' => $clean);
+    }
+    function lyf_fixed_price_option_state() {
         $extra = function_exists('get_option') ? get_option('lyf_fixed_price_ids', null) : null;
-        if (is_array($extra)) {
-            foreach ($extra as $lang=>$prices) {
-                if (!isset($cfg[$lang]) || !is_array($prices)) continue;
-                foreach ($prices as $id=>$price) {
-                    if ((int)$id > 0 && is_numeric($price)) $cfg[$lang]['prices'][(int)$id] = (string)$price;
+        return lyf_fixed_price_validate_option($extra);
+    }
+    /* Problems worth warning about (missing or invalid); empty when ok.
+       Logged once per distinct problem set per request. */
+    function lyf_fixed_price_config_problems() {
+        $state = lyf_fixed_price_option_state();
+        if ($state['problems']) {
+            static $logged = array();
+            $key = md5(implode("\n", $state['problems']));
+            if (!isset($logged[$key])) {
+                $logged[$key] = true;
+                error_log('[lyf-fixed-price] ' . implode('; ', $state['problems']));
+            }
+        }
+        return $state['problems'];
+    }
+    /* True only when an option exists but is incomplete/invalid:
+       the fail-closed state (missing option uses current defaults). */
+    function lyf_fixed_price_config_is_broken() {
+        return lyf_fixed_price_option_state()['status'] === 'invalid';
+    }
+    function lyf_fixed_price_config() {
+        $cfg = lyf_fixed_price_defaults();
+        $state = lyf_fixed_price_option_state();
+        if ($state['status'] === 'ok') {
+            foreach ($state['prices'] as $lang => $prices) {
+                $cfg[$lang]['prices'] = $prices;
+            }
+        } else {
+            // Missing: defaults stand. Invalid: defaults are kept only
+            // for currency/lang resolution; price filters blank every
+            // frontend price while broken (see below), so no stale or
+            // partial price can actually be sold.
+            lyf_fixed_price_config_problems();
+        }
+        $cfg = apply_filters('lyf_fixed_price_config', $cfg);
+        // A filter must not resurrect the discontinued old line either.
+        if (is_array($cfg)) {
+            foreach (array('ko', 'ja', 'en') as $lang) {
+                if (isset($cfg[$lang]['prices']) && is_array($cfg[$lang]['prices'])) {
+                    foreach (lyf_fixed_price_old_line_ids() as $old_id) {
+                        unset($cfg[$lang]['prices'][$old_id]);
+                    }
                 }
             }
         }
-        return apply_filters('lyf_fixed_price_config', $cfg);
+        return $cfg;
     }
     function lyf_fixed_price_for_product($product_id) {
         foreach (lyf_fixed_price_config() as $lang=>$cfg) {
@@ -635,6 +770,16 @@ if (!function_exists('lyf_fixed_price_config')) {
         return isset($all[$lang]) ? $all[$lang] : $all['ko'];
     }
 }
+add_action('admin_notices', function () {
+    $problems = lyf_fixed_price_config_problems();
+    if (!$problems || !function_exists('esc_html')) return;
+    $broken = lyf_fixed_price_config_is_broken();
+    echo '<div class="notice notice-' . ($broken ? 'error' : 'warning') . '"><p><strong>'
+        . esc_html($broken
+            ? 'LYF fixed-price config is incomplete/invalid: frontend prices are blocked (fail-closed) until lyf_fixed_price_ids is fixed.'
+            : 'LYF fixed-price option missing: built-in current 14-SKU table in use; re-run the trilingual sync to write lyf_fixed_price_ids.')
+        . '</strong><br>' . esc_html(implode('; ', $problems)) . '</p></div>';
+});
 /* lyf-p1-20261227 + GPT 629e78f #9: fixed-price overrides (currency,
    decimals, price/regular/sale/HTML) are frontend-only. Admin screens,
    CLI, cron and non-Store REST APIs (wc/v3, wp/v2, ...) must see the
@@ -695,6 +840,10 @@ add_filter('wc_get_price_decimals', function($value){ if (!lyf_fixed_price_is_fr
 foreach (array('woocommerce_product_get_price','woocommerce_product_get_regular_price','woocommerce_product_variation_get_price','woocommerce_product_variation_get_regular_price') as $hook) {
     add_filter($hook, function($price,$product){
         if (!lyf_fixed_price_is_frontend()) return $price;
+        // Fail-closed (P1-4): incomplete/invalid lyf_fixed_price_ids
+        // blanks every frontend price (unpurchasable) rather than
+        // selling at a partial/stale table. Admin/CLI still see stored.
+        if (lyf_fixed_price_config_is_broken()) return '';
         $found = lyf_fixed_price_for_product($product->get_id());
         return $found ? $found[2] : $price;
     }, 99, 2);
@@ -702,11 +851,13 @@ foreach (array('woocommerce_product_get_price','woocommerce_product_get_regular_
 foreach (array('woocommerce_product_get_sale_price','woocommerce_product_variation_get_sale_price') as $hook) {
     add_filter($hook, function($price,$product){
         if (!lyf_fixed_price_is_frontend()) return $price;
+        if (lyf_fixed_price_config_is_broken()) return '';
         return lyf_fixed_price_for_product($product->get_id()) ? '' : $price;
     }, 99, 2);
 }
 add_filter('woocommerce_get_price_html', function($html,$product){
     if (!lyf_fixed_price_is_frontend()) return $html;
+    if (lyf_fixed_price_config_is_broken()) return '';
     $found = lyf_fixed_price_for_product($product->get_id());
     if (!$found) return $html;
     return wc_price($found[2], array('currency'=>$found[1]['currency'],'decimals'=>$found[1]['decimals']));
@@ -725,6 +876,12 @@ function lyf_fixed_price_effective_id($product_id, $variation_id = 0) {
     if ($variation_id > 0 && lyf_fixed_price_for_product($variation_id)) return $variation_id;
     return (int) $product_id;
 }
+function lyf_fixed_price_broken_message() {
+    $lang = function_exists('lyf_fix_current_lang') ? lyf_fix_current_lang() : 'ko';
+    if ($lang === 'ja') return '価格設定を確認中のため、現在ご注文いただけません。しばらくしてからお試しください。';
+    if ($lang === 'en') return 'Ordering is temporarily unavailable while prices are being verified. Please try again later.';
+    return '가격 설정을 확인 중이라 현재 주문할 수 없습니다. 잠시 후 다시 시도해 주세요.';
+}
 function lyf_mixed_currency_message() {
     $lang = function_exists('lyf_fix_current_lang') ? lyf_fix_current_lang() : 'ko';
     if ($lang === 'ja') return '言語・通貨が混在したカートはご注文いただけません。カートを空にして、1つの言語・通貨の商品のみを追加してください。';
@@ -738,6 +895,13 @@ function lyf_mixed_currency_notice_once() {
     }
 }
 add_filter('woocommerce_add_to_cart_validation', function($passed,$product_id,$quantity,$variation_id = 0){
+    if ($passed && lyf_fixed_price_config_is_broken()) {
+        if (function_exists('wc_add_notice')
+            && (!function_exists('wc_has_notice') || !wc_has_notice(lyf_fixed_price_broken_message(), 'error'))) {
+            wc_add_notice(lyf_fixed_price_broken_message(), 'error');
+        }
+        return false;
+    }
     if (!$passed || !function_exists('WC') || !WC()->cart) return $passed;
     $new_bucket = lyf_fixed_price_bucket_for_id(lyf_fixed_price_effective_id($product_id, $variation_id));
     foreach (WC()->cart->get_cart() as $item) {
@@ -778,11 +942,24 @@ function lyf_fixed_price_cart_is_mixed() {
 }
 add_action('woocommerce_check_cart_items', function(){
     if (lyf_fixed_price_cart_is_mixed()) lyf_mixed_currency_notice_once();
+    if (lyf_fixed_price_config_is_broken() && function_exists('wc_add_notice')
+        && (!function_exists('wc_has_notice') || !wc_has_notice(lyf_fixed_price_broken_message(), 'error'))) {
+        wc_add_notice(lyf_fixed_price_broken_message(), 'error');
+    }
 }, 1);
 add_action('woocommerce_checkout_process', function(){
     if (lyf_fixed_price_cart_is_mixed()) lyf_mixed_currency_notice_once();
+    if (lyf_fixed_price_config_is_broken() && function_exists('wc_add_notice')
+        && (!function_exists('wc_has_notice') || !wc_has_notice(lyf_fixed_price_broken_message(), 'error'))) {
+        wc_add_notice(lyf_fixed_price_broken_message(), 'error');
+    }
 }, 1);
 add_action('woocommerce_store_api_checkout_update_order_from_request', function($order, $request){
+    if (lyf_fixed_price_config_is_broken()) {
+        $msg = lyf_fixed_price_broken_message();
+        if (class_exists('Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) throw new Automattic\WooCommerce\StoreApi\Exceptions\RouteException('lyf_fixed_price_config_broken', $msg, 400);
+        throw new Exception($msg);
+    }
     if (count(lyf_fixed_price_item_currencies($order->get_items(), true)) > 1 || lyf_fixed_price_cart_is_mixed()) {
         $msg = lyf_mixed_currency_message();
         if (class_exists('Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) throw new Automattic\WooCommerce\StoreApi\Exceptions\RouteException('lyf_mixed_currency_cart', $msg, 400);
@@ -790,6 +967,7 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function(
     }
 }, 1, 2);
 add_action('woocommerce_checkout_create_order', function($order){
+    if (lyf_fixed_price_config_is_broken()) throw new Exception('Fixed-price config incomplete; checkout blocked (fail-closed).');
     $buckets = lyf_fixed_price_item_currencies($order->get_items(), true);
     if (count($buckets) > 1) throw new Exception('Mixed-currency carts cannot be checked out.');
     foreach ($order->get_items() as $item) {
@@ -928,6 +1106,79 @@ if (!function_exists('lyf_fix_neutral_customs_sentence')) {
         return isset($sentences[$lang]) ? $sentences[$lang] : $sentences['ko'];
     }
 }
+if (!function_exists('lyf_fix_ddp_pccc_block_spans')) {
+    /* Locate every highlight block as [start, length] spans.
+       GPT P2-12: the old regex stopped at the FIRST </div>, so a block
+       containing nested <div>s was cut in half and its tail leaked
+       into the page on dedup. This scanner instead:
+       - prefers stable comment markers
+         <!-- lyf:ddp-pccc:start --> ... <!-- lyf:ddp-pccc:end -->
+         when present (future writers should emit these);
+       - else finds the opening tag carrying id="ddp-pccc-highlight"
+         (or class lyf-ddp-pccc-highlight / data-lyf-ddp-pccc="1")
+         and walks div open/close tags counting depth, skipping HTML
+         comments and quoted attribute values, until depth returns
+         to 0 -- nested divs stay inside the span;
+       - an unbalanced block (no matching close) yields NO span, so
+         dedup leaves it untouched instead of eating the page tail. */
+    function lyf_fix_ddp_pccc_block_spans($content) {
+        $spans = array();
+        if (!is_string($content) || $content === '') return $spans;
+        // 1) Comment-marker spans.
+        if (preg_match_all('/<!--\s*lyf:ddp-pccc:start\s*-->.*?<!--\s*lyf:ddp-pccc:end\s*-->/is',
+                $content, $m, PREG_OFFSET_CAPTURE)) {
+            foreach ($m[0] as $hit) $spans[] = array($hit[1], strlen($hit[0]));
+            return $spans;
+        }
+        // 2) Legacy id/class marker + balanced div scan.
+        $open_re = '/<div\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>/is';
+        $offset = 0;
+        $len = strlen($content);
+        while ($offset < $len
+            && preg_match($open_re, $content, $m, PREG_OFFSET_CAPTURE, $offset)) {
+            $tag = $m[0][0];
+            $tag_pos = $m[0][1];
+            $is_marker = (bool) preg_match(
+                '/\bid\s*=\s*(["\'])ddp-pccc-highlight\1'
+                . '|\bclass\s*=\s*(["\'])[^"\']*\blyf-ddp-pccc-highlight\b[^"\']*\2'
+                . '|\bdata-lyf-ddp-pccc\s*=\s*(["\'])1\3/i', $tag);
+            if (!$is_marker) {
+                $offset = $tag_pos + strlen($tag);
+                continue;
+            }
+            if (preg_match('/\/\s*>$/', $tag)) { // self-closing: whole block
+                $spans[] = array($tag_pos, strlen($tag));
+                $offset = $tag_pos + strlen($tag);
+                continue;
+            }
+            $depth = 1;
+            $scan = $tag_pos + strlen($tag);
+            $end = null;
+            while ($scan < $len && preg_match(
+                    '/<!--.*?-->|<\/?div\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>/is',
+                    $content, $t, PREG_OFFSET_CAPTURE, $scan)) {
+                $tok = $t[0][0];
+                $tok_pos = $t[0][1];
+                $scan = $tok_pos + strlen($tok);
+                if (strpos($tok, '<!--') === 0) continue;
+                if (preg_match('/^<\/div/i', $tok)) {
+                    $depth--;
+                    if ($depth === 0) { $end = $scan; break; }
+                } elseif (!preg_match('/\/\s*>$/', $tok)) {
+                    $depth++;
+                }
+            }
+            if ($end === null) {
+                // Unbalanced: fail safe, leave this block (and the
+                // rest of the content) exactly as authored.
+                break;
+            }
+            $spans[] = array($tag_pos, $end - $tag_pos);
+            $offset = $end;
+        }
+        return $spans;
+    }
+}
 if (!function_exists('lyf_fix_dedup_ddp_pccc_block')) {
     function lyf_fix_dedup_ddp_pccc_block($content) {
         if (!is_string($content) || $content === '') {
@@ -953,29 +1204,26 @@ if (!function_exists('lyf_fix_dedup_ddp_pccc_block')) {
             'Duties and taxes included' => $neutral,
         );
         $content = str_replace(array_keys($claims), array_values($claims), $content);
-        if (strpos($content, 'ddp-pccc-highlight') === false) {
+        if (strpos($content, 'ddp-pccc-highlight') === false
+            && strpos($content, 'lyf:ddp-pccc:start') === false
+            && strpos($content, 'data-lyf-ddp-pccc') === false) {
             return $content;
         }
+        $spans = lyf_fix_ddp_pccc_block_spans($content);
+        if (!$spans) return $content; // unbalanced: never mangle content
         static $rendered_on_singular = false;
         $singular = (function_exists('is_singular') && is_singular())
             || (function_exists('is_product') && is_product());
-        $seen_in_string = false;
-        $deduped = preg_replace_callback(
-            '/<div[^>]*\bid=(["\'])ddp-pccc-highlight\1[^>]*>.*?<\/div>/is',
-            function ($m) use (&$seen_in_string, &$rendered_on_singular, $singular) {
-                if ($seen_in_string || ($singular && $rendered_on_singular)) {
-                    return '';
-                }
-                $seen_in_string = true;
-                if ($singular) {
-                    $rendered_on_singular = true;
-                }
-                return $m[0];
-            },
-            $content
-        );
-        // Regex failure must never blank the page: keep original content.
-        return is_string($deduped) ? $deduped : $content;
+        $keep_first = !($singular && $rendered_on_singular);
+        if ($singular && $keep_first) $rendered_on_singular = true;
+        // Remove spans back-to-front so offsets stay valid; keep the
+        // first block in this string unless a singular view already
+        // rendered one in an earlier field of this request.
+        for ($i = count($spans) - 1; $i >= 0; $i--) {
+            if ($i === 0 && $keep_first) continue;
+            $content = substr_replace($content, '', $spans[$i][0], $spans[$i][1]);
+        }
+        return $content;
     }
 }
 add_filter('the_content', 'lyf_fix_dedup_ddp_pccc_block', 20);

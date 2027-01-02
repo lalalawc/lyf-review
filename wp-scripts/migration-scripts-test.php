@@ -689,5 +689,155 @@ ok($rerun_decision(true, true, true) === 'keep',
 ok($rerun_decision(true, false, false) === 'update',
     'rerun rolled-back stale slot updates to canonical');
 
+// 13) GPT P1-7/P2-12/P2-13/P2-14: migration/history script group.
+// Shipping: whitelisted scope only (no full postmeta scan, no
+// woocommerce_% wildcard), last_error-checked helpers, read-only
+// --check-backup (counts + meta_key only), --purge-backup cleanup.
+$ship2 = file_get_contents($root . '/wp-scripts/wp-shipping-5-10.php');
+foreach (array("post_type IN ('page','product')", 'lyf_510_meta_whitelist',
+               'lyf_510_option_whitelist', 'pm.meta_key IN ($meta_keys_sql)',
+               'JOIN {$wpdb->posts} p ON p.ID = pm.post_id',
+               'lyf_510_db_get_results', 'lyf_510_db_get_row',
+               'lyf_510_db_get_var', 'lyf_510_db_update',
+               '--check-backup', '--purge-backup', 'lyf_510_phone_like',
+               'CHECK-BACKUP', 'phone-like meta_key=', 'exit(2)',
+               'never prints any meta value', 'within 30 days',
+               'readback query failed after rollback',
+               'FAIL remain posts query', 'FAIL OPTION $name readback mismatch') as $m) {
+    ok(strpos($ship2, $m) !== false, "shipping whitelist/check guard: $m");
+}
+foreach (array('FROM {$wpdb->postmeta} WHERE meta_value',
+               "option_name LIKE 'woocommerce",
+               '_billing_phone', '_shipping_phone', '_wc_shipping') as $m) {
+    ok(strpos($ship2, $m) === false, "shipping no unscoped/sensitive scan: $m");
+}
+// Every direct $wpdb read/update lives inside a last_error helper.
+foreach (array('get_results', 'get_row', 'get_var', 'update') as $fn) {
+    ok(substr_count($ship2, '$wpdb->' . $fn . '(') === 1,
+        "shipping direct \$wpdb->$fn only inside helper");
+}
+ok(substr_count($ship2, "\$wpdb->last_error = '';") >= 4
+    && substr_count($ship2, '$err = $wpdb->last_error;') >= 4,
+    'shipping helpers clear+capture last_error');
+// Check-backup branch is read-only: it precedes the backup write and
+// contains no write calls; it never echoes a meta value.
+$cb_start = strpos($ship2, "'--check-backup'");
+$cb_end = strpos($ship2, "'--purge-backup'");
+$cb = substr($ship2, $cb_start, $cb_end - $cb_start);
+ok($cb_start !== false && $cb_end !== false && $cb_start < $cb_end,
+    'shipping check-backup branch present before purge branch');
+foreach (array('update_option', 'delete_option', 'wp_update_post',
+               'lyf_510_db_update', "echo \"CHECK-BACKUP phone-like meta_key=\$key count=\$n\\n\"") as $m) {
+    $present = strpos($cb, $m) !== false;
+    ok($m[0] === 'e' ? $present : !$present,
+        "shipping check-backup read-only/counts-only: $m");
+}
+// Phone-like classifier simulation (same regexes as the script).
+$phone_like = function ($key, $val) {
+    if (preg_match('/(phone|tel|mobile|cellular|contact_number|전화|연락처)/i', $key)) return true;
+    return (bool) preg_match('/(\+82[-\s]?1[016789]|01[016789][-\s]?\d{3,4}[-\s]?\d{4}|\+86[-\s]?1[3-9]\d{9})/', $val);
+};
+ok($phone_like('_billing_phone', 'x') === true, 'phone-like key flagged');
+ok($phone_like('_lyf_shipping_text', '배송 5-10영업일') === false,
+    'whitelisted delivery copy not phone-like');
+ok($phone_like('some_key', '010-1234-5678') === true,
+    'phone-shaped value flagged without printing it');
+ok($phone_like('some_key', '5-12 business days') === false,
+    'shipping range not phone-shaped');
+// Whitelist decision simulation: order/user/phone keys never in scope.
+$meta_wl = array('_lyf_shipping_text', '_lyf_delivery_text', 'lyf_shipping_text',
+    'lyf_delivery_text', '_elementor_data', '_yoast_wpseo_metadesc', 'rank_math_description');
+foreach (array('_billing_phone', '_shipping_address_1', '_wc_shipping/lyf/pccc',
+               'billing_email', '_order_total') as $k) {
+    ok(!in_array($k, $meta_wl, true), "shipping whitelist excludes $k");
+}
+
+// P2-14 history scripts: backup-first + read-back + full rollback.
+$hist = array(
+    'wp-scripts/wp-remove-series-nav.php' => array(
+        'lyf_series_backup_verified', 'lyf_series_rollback',
+        "'postmeta' => get_post_meta", "'parent' =>", "'position' =>",
+        "'attr_title' =>", "'classes' =>", "'xfn' =>", "'target' =>",
+        "'description' =>", 'wp_update_nav_menu_item',
+        '_menu_item_menu_item_parent', 'ROLLBACK VERIFIED',
+        'ROLLBACK NOT VERIFIED', 'no writes made'),
+    'wp-scripts/wp-remove-ip-dup-title.php' => array(
+        'lyf_ip_backup_verified', 'lyf_ip_transform', 'content readback mismatch',
+        'REMAIN=$remain FAIL=$fail', 'ROLLBACK VERIFIED',
+        'ROLLBACK NOT VERIFIED', 'no IP page found', 'no writes made'),
+    'wp-scripts/wp-material-silicone.php' => array(
+        'lyf_material_backup_verified', 'lyf_material_transform',
+        '_lyf_material_backup_20270102', 'content/excerpt readback mismatch',
+        'REMAIN=$remain FAIL=$fail', 'ROLLBACK VERIFIED',
+        'ROLLBACK NOT VERIFIED', 'no writes made'),
+    'wp-scripts/fix-na-cm.php' => array(
+        'backup readback mismatch', 'hash_equals',
+        'not found (missing or not a product)',
+        'not found mid-run', 'not found during rollback',
+        'not found at final verify',
+        '$back->post_excerpt !== $sp[\'post_excerpt\']',
+        'ROLLBACK VERIFIED meta+content+excerpt',
+        'ROLLBACK NOT VERIFIED', 'REMAIN=$remain'),
+    'wp/wp-ddp-pccc.php' => array(
+        'lyf_ddp_backup_verified', 'lyf_ddp_dedupe', 'lyf_ddp_marker_count',
+        'lyf:ddp-pccc-highlight:v1', 'PREFLIGHT FAIL', 'no writes made',
+        'created pccc-guide', 'ROLLBACK VERIFIED', 'ROLLBACK NOT VERIFIED',
+        "'absent' => true", 'matching </div>'),
+);
+foreach ($hist as $file => $markers) {
+    $src = file_get_contents($root . '/' . $file);
+    foreach ($markers as $m) ok(strpos($src, $m) !== false, "$file P2-14 guard: $m");
+}
+// Backup-verified call precedes first destructive/write call.
+$hist_order = array(
+    'wp-scripts/wp-remove-series-nav.php' => array(
+        "lyf_series_backup_verified('lyf_series_nav_backup_20270102'", 'wp_delete_post($d['),
+    'wp-scripts/wp-remove-ip-dup-title.php' => array(
+        "lyf_ip_backup_verified('lyf_ip_dup_title_backup_20270102'", 'wp_update_post(array('),
+    'wp-scripts/wp-material-silicone.php' => array(
+        "lyf_material_backup_verified('lyf_material_backup_20270102'", 'wp_update_post(array('),
+    'wp/wp-ddp-pccc.php' => array(
+        "lyf_ddp_backup_verified('lyf_ddp_pccc_backup_20270102'", 'wp_update_post(array('),
+);
+foreach ($hist_order as $file => $pair) {
+    $src = file_get_contents($root . '/' . $file);
+    $b = strpos($src, $pair[0]); $w = strpos($src, $pair[1]);
+    ok($b !== false && $w !== false && $b < $w,
+        "$file verified backup precedes first write");
+    ok(strpos($src, 'BACKUP FAIL') !== false
+        && strpos($src, 'no writes made') !== false,
+        "$file backup failure aborts with no writes");
+}
+// Dedupe decision simulation: >1 marker dedupes to 1 keeping first,
+// 1 keeps, 0 prepends, unmarked residual fails preflight.
+$ddp_decision = function ($count, $residual) {
+    if ($count === 0 && $residual) return 'preflight-fail';
+    if ($count === 0) return 'prepend';
+    if ($count === 1) return 'skip';
+    return 'dedupe';
+};
+ok($ddp_decision(2, false) === 'dedupe', 'ddp duplicate blocks dedupe');
+ok($ddp_decision(1, false) === 'skip', 'ddp single block idempotent skip');
+ok($ddp_decision(0, false) === 'prepend', 'ddp no block prepends');
+ok($ddp_decision(0, true) === 'preflight-fail',
+    'ddp unmarked residual fails preflight, zero writes');
+// Shopify pages: timeout, batch journal, body read-back, global rollback.
+$spy = file_get_contents($root . '/shopify/shopify-pages-source.py');
+foreach (array('timeout=TIMEOUT', 'subprocess.TimeoutExpired',
+               'SHOPIFY_CLI_TIMEOUT', 'returncode!=0',
+               'batch journal saved+verified', 'BACKUP FAIL',
+               'no writes made', 'body readback verified',
+               'def fetch_page', 'def body_matches', 'pageDelete',
+               'ROLLBACK VERIFIED', 'ROLLBACK NOT VERIFIED',
+               'reversed(done)', 'blocked=%d; aborting before any mutation') as $m) {
+    ok(strpos($spy, $m) !== false, "shopify-pages P2-14 guard: $m");
+}
+$jb = strpos($spy, 'batch journal saved+verified');
+$jm = strpos($spy, 'res=mut(UPDATE_Q');
+ok($jb !== false && $jm !== false && $jb < $jm,
+    'shopify-pages verified batch backup precedes first mutation');
+ok(strpos($spy, 'page{id title handle body isPublished}') !== false,
+    'shopify-pages mutations return body for read-back');
+
 echo "MIGRATION SCRIPTS TEST pass=$pass fail=$fail\n";
 exit($fail === 0 ? 0 : 1);

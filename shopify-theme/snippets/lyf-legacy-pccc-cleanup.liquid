@@ -1,0 +1,189 @@
+{%- comment -%}
+  Legacy plaintext cart-attribute cleanup (GPT P2-9). Old flows stored
+  PCCC / PCCC_provided / ship_country / lyf_customs_id_provided as cart
+  attributes (plaintext, survive emptied/completed carts, visible to
+  the next buyer on a shared device). Previous code fired
+  /cart/update.js and swallowed failures (.catch(function(){})) with
+  no verification, so a failed clear left the number in place while
+  checkout proceeded.
+
+  Now, when any legacy attribute is present:
+  1. Checkout is BLOCKED immediately (capture-phase click/submit
+     interception for checkout links/buttons/forms; express/dynamic
+     checkout containers are inerted best-effort -- theme JS cannot
+     reliably intercept express iframes, server-side gate is BoomGate
+     empty-value rule, see pccc-validation README/DEPLOY).
+  2. A visible warning (role=alert) tells the buyer cleanup is in
+     progress / failed, with a retry button on failure.
+  3. Clear is VERIFIED: POST /cart/update.js (timeout), then GET
+     /cart.js and confirm all four attributes are empty/absent.
+     Only then is checkout unblocked and the warning removed.
+     Up to 2 automatic attempts; failure keeps the block + warning.
+
+  Rendered from layout/theme.liquid (any cart state) and
+  snippets/lyf-cart-notices.liquid (non-empty cart); the window flag
+  makes duplicate renders no-ops. DEPLOY: this file plus theme.liquid
+  and lyf-cart-notices.liquid must be synced to the LIVE theme
+  together -- repo-only change does not protect buyers.
+{%- endcomment -%}
+{%- if cart.attributes['PCCC'] != blank or cart.attributes['PCCC_provided'] != blank or cart.attributes['ship_country'] != blank or cart.attributes['lyf_customs_id_provided'] != blank -%}
+<script>
+(function () {
+  'use strict';
+  if (window.__lyfLegacyPcccCleanup) return;
+  window.__lyfLegacyPcccCleanup = true;
+  var KEYS = ['PCCC', 'PCCC_provided', 'ship_country', 'lyf_customs_id_provided'];
+  var cleared = false;
+  var attempts = 0;
+
+  var banner = document.createElement('div');
+  banner.setAttribute('role', 'alert');
+  banner.className = 'lyf-legacy-pccc-warning';
+  banner.style.cssText = 'border:1px solid #b3261e;background:#fdecea;color:#5f1410;'
+    + 'border-radius:12px;padding:12px 16px;margin:12px auto;max-width:720px;'
+    + 'font-size:14px;line-height:1.5;position:relative;z-index:50';
+  var msg = document.createElement('span');
+  var retryBtn = document.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.textContent = '다시 시도';
+  retryBtn.style.cssText = 'margin-left:8px;padding:4px 12px;border-radius:999px;'
+    + 'border:1px solid #b3261e;background:#fff;color:#b3261e;cursor:pointer';
+  retryBtn.hidden = true;
+  banner.appendChild(msg);
+  banner.appendChild(retryBtn);
+
+  function showBanner(text, canRetry) {
+    msg.textContent = text;
+    retryBtn.hidden = !canRetry;
+    if (!banner.parentNode) {
+      // First VISIBLE notices box (drawer copy is hidden on most pages);
+      // fall back to main content so the warning is never buried.
+      var host = null;
+      var boxes = document.querySelectorAll('.lyf-cart-notices');
+      for (var i = 0; i < boxes.length; i++) {
+        if (boxes[i].getClientRects().length) { host = boxes[i]; break; }
+      }
+      host = host || document.getElementById('MainContent') || document.body;
+      host.insertBefore(banner, host.firstChild);
+    }
+  }
+
+  // --- checkout block (until verified cleared) ---
+  function isCheckoutTarget(el) {
+    if (!el || !el.closest) return false;
+    return !!el.closest(
+      'a[href*="/checkout"], button[name="checkout"], input[name="checkout"],'
+      + ' [data-lyf-checkout], form[action*="/checkout"] button,'
+      + ' form[action*="/checkout"] input[type="submit"]');
+  }
+  function blockEvent(e) {
+    if (cleared) return;
+    if (isCheckoutTarget(e.target)) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      showBanner('이전 장바구니 정보 삭제를 확인하기 전에는 결제할 수 없습니다. '
+        + '잠시 후 다시 시도해 주세요.', attempts >= 2);
+    }
+  }
+  document.addEventListener('click', blockEvent, true);
+  document.addEventListener('submit', function (e) {
+    if (cleared) return;
+    var f = e.target;
+    if (f && f.action && f.action.indexOf('/checkout') !== -1) {
+      e.preventDefault();
+      e.stopPropagation();
+      showBanner('이전 장바구니 정보 삭제를 확인하기 전에는 결제할 수 없습니다. '
+        + '잠시 후 다시 시도해 주세요.', attempts >= 2);
+    }
+  }, true);
+
+  // Express/dynamic checkout buttons live in iframes theme JS cannot
+  // intercept; inert their containers best-effort while blocked and
+  // re-apply on drawer/cart re-renders.
+  var EXPRESS_SEL = '.shopify-payment-button, [data-shopify="payment-button"],'
+    + ' .additional-checkout-buttons, [data-additional-checkout-buttons]';
+  function inertExpress() {
+    if (cleared) return;
+    document.querySelectorAll(EXPRESS_SEL).forEach(function (el) {
+      el.style.pointerEvents = 'none';
+      el.style.opacity = '0.5';
+      el.setAttribute('aria-disabled', 'true');
+      el.dataset.lyfLegacyBlocked = '1';
+    });
+  }
+  function releaseExpress() {
+    document.querySelectorAll('[data-lyf-legacy-blocked="1"]').forEach(function (el) {
+      el.style.pointerEvents = '';
+      el.style.opacity = '';
+      el.removeAttribute('aria-disabled');
+      delete el.dataset.lyfLegacyBlocked;
+    });
+  }
+  var observer = null;
+  if (window.MutationObserver && document.body) {
+    observer = new MutationObserver(inertExpress);
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+  inertExpress();
+
+  function fetchTimeout(url, opts, ms) {
+    if (!window.AbortController) return fetch(url, opts);
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () { ctrl.abort(); }, ms);
+    opts = opts || {};
+    opts.signal = ctrl.signal;
+    return fetch(url, opts).then(function (r) {
+      clearTimeout(timer); return r;
+    }, function (err) { clearTimeout(timer); throw err; });
+  }
+
+  function attemptClear() {
+    attempts++;
+    retryBtn.hidden = true;
+    showBanner('이전 장바구니 정보를 삭제하고 있습니다. 삭제가 확인될 때까지 '
+      + '결제가 일시적으로 제한됩니다.', false);
+    var attrs = {};
+    KEYS.forEach(function (k) { attrs[k] = ''; });
+    return fetchTimeout('/cart/update.js', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ attributes: attrs })
+    }, 8000).then(function (r) {
+      if (!r.ok) throw new Error('update HTTP ' + r.status);
+      // Verify, do not trust the POST: re-read the cart.
+      return fetchTimeout('/cart.js', {
+        headers: { 'Accept': 'application/json' }, cache: 'no-store'
+      }, 8000);
+    }).then(function (r) {
+      if (!r.ok) throw new Error('verify HTTP ' + r.status);
+      return r.json();
+    }).then(function (cart) {
+      var left = KEYS.filter(function (k) {
+        return cart && cart.attributes && cart.attributes[k];
+      });
+      if (left.length) throw new Error('still present: ' + left.join(','));
+      cleared = true;
+      if (observer) observer.disconnect();
+      releaseExpress();
+      if (banner.parentNode) banner.parentNode.removeChild(banner);
+    }).catch(function (err) {
+      if (window.console && console.warn) {
+        console.warn('[lyf] legacy PCCC attribute cleanup failed:', err && err.message);
+      }
+      if (attempts < 2) {
+        return new Promise(function (res) { setTimeout(res, 800); })
+          .then(attemptClear);
+      }
+      // Stay blocked + warned; buyer can retry manually. Never proceed
+      // to checkout with the legacy number still on the cart.
+      showBanner('이전 장바구니 정보 삭제에 실패했습니다. 개인정보 보호를 위해 '
+        + '삭제가 확인될 때까지 결제가 제한됩니다. 다시 시도하거나 '
+        + '고객센터(support@littleyellowflower.com)로 문의해 주세요.', true);
+    });
+  }
+  retryBtn.addEventListener('click', function () { attempts = 0; attemptClear(); });
+  attemptClear();
+})();
+</script>
+{%- endif -%}

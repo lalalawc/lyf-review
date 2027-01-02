@@ -3,10 +3,30 @@ import json,subprocess,sys,time,os,hashlib
 # GPT审查修复(2026-12-30): 已存在则跳过(防重复建页)、errors/userErrors 检查、失败退出码1
 # GPT 629e78f #16: 更新保留原 isPublished, 草稿不擅自发布; 显式 --publish-draft 才发布。
 # GPT 629e78f #23: PCCC 续期文案三处统一中性口径(生日±30天续期、逾期可能注销)。
+# GPT P2-14: subprocess timeout (SHOPIFY_CLI_TIMEOUT, default 60s) +
+# nonzero-exit handling; plan ALL pages before any mutation (a blocked
+# page aborts with zero writes); one batch backup journal (old
+# title/body/isPublished per update, absence per create) written +
+# read-back hash-verified BEFORE the first mutation; every create/
+# update body read-back verified via a follow-up page query (exact
+# title/body/handle/isPublished); any failure rolls back ALL actions
+# already done this run in reverse (created pages pageDelete'd,
+# updated pages restored), rollback itself read-back verified, exit 1.
+# Backup journal: delete within 30 days / after visitor verify.
+TIMEOUT=float(os.environ.get('SHOPIFY_CLI_TIMEOUT','60'))
 def call(tool,query,variables=None):
     args={"query":query}
     if variables: args["variables"]=variables
-    r=subprocess.run(["/opt/hatch/bin/shopify",tool,"--arguments-json",json.dumps(args)],capture_output=True,text=True)
+    try:
+        r=subprocess.run(["/opt/hatch/bin/shopify",tool,"--arguments-json",json.dumps(args)],
+                         capture_output=True,text=True,timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print('FAIL shopify CLI timeout after %ss tool=%s'%(TIMEOUT,tool)); return None
+    except OSError as e:
+        print('FAIL shopify CLI cannot run tool=%s err=%s'%(tool,e)); return None
+    if r.returncode!=0:
+        print('FAIL shopify CLI exit=%d tool=%s stderr=%s'%(r.returncode,tool,(r.stderr or '')[:300]))
+        return None
     try: return json.loads(r.stdout)
     except Exception:
         print('FAIL 非JSON输出', r.stdout[:500], r.stderr[:300]); return None
@@ -22,6 +42,43 @@ def has_errors(res):
     walk(res or {}); return found
 def mut(query,variables):
     return call("graphql_mutation",query,variables)
+def returned_page(res,handle):
+    found=[]
+    def walk(o):
+        if isinstance(o,dict):
+            if o.get('handle')==handle and o.get('id'): found.append(o)
+            for v in o.values(): walk(v)
+        elif isinstance(o,list):
+            for v in o: walk(v)
+    walk(res or {}); return found[0] if found else None
+def fetch_page(page_id):
+    """Read-back query for one page; None on error, {} if absent."""
+    q="query($id: ID!){ page(id:$id){id title handle body isPublished} }"
+    res=call("graphql_query",q,{"id":page_id})
+    if res is None or has_errors(res): return None
+    found=[]
+    def walk(o):
+        if isinstance(o,dict):
+            if o.get('id')==page_id and 'handle' in o: found.append(o)
+            for v in o.values(): walk(v)
+        elif isinstance(o,list):
+            for v in o: walk(v)
+    walk(res)
+    if found: return found[0]
+    # Explicit null page = absent (deleted); anything else is unknown.
+    def has_null_page(o):
+        if isinstance(o,dict):
+            if 'page' in o and o['page'] is None: return True
+            return any(has_null_page(v) for v in o.values())
+        if isinstance(o,list): return any(has_null_page(v) for v in o)
+        return False
+    return {} if has_null_page(res) else None
+def body_matches(page,title,handle,body,want_published):
+    if not page: return False
+    return (page.get('title')==title and page.get('handle')==handle
+            and (page.get('body') or '').strip()==body.strip()
+            and page.get('isPublished')==want_published)
+def sha(s): return hashlib.sha256((s or '').encode()).hexdigest()[:12]
 
 pccc_body="""<h2>개인통관고유부호(PCCC) 안내</h2>
 <p>한국 주소로 배송받는 주문은 결제 시 개인통관고유부호(PCCC) 입력이 필수입니다. P로 시작하는 13자리 번호이며, 입력하지 않으면 결제가 진행되지 않습니다. 주민등록번호 대신 통관에만 사용하는 번호입니다.</p>
@@ -40,7 +97,6 @@ pccc_body="""<h2>개인통관고유부호(PCCC) 안내</h2>
 <li>PCCC는 통관 용도로만 사용되며, 마케팅에 사용하지 않습니다.</li>
 </ul>
 <p>문의: support@littleyellowflower.com (평일 10:00–18:00 KST, 영업일 이내 답변)</p>"""
-
 tactile_body="""<p>실리콘 소재의 쫀득한 촉감과 천천히 돌아오는 슬로우 리턴을 즐기는 만 14세 이상 성인용 말랑이입니다. 무향 제품입니다.</p>
 <table>
 <thead><tr><th>촉감</th><th>느낌</th><th>이런 분께</th></tr></thead>
@@ -59,23 +115,20 @@ tactile_body="""<p>실리콘 소재의 쫀득한 촉감과 천천히 돌아오�
 </ul>
 <p>문의: support@littleyellowflower.com</p>"""
 
-mq="""mutation($page: PageCreateInput!){ pageCreate(page:$page){ page{id title handle isPublished} userErrors{field message} } }"""
-handles=set(); existing_pages={}; after=None
 UPDATE_EXISTING='--update-existing' in sys.argv
 CONFIRM_OVERWRITE='--confirm-overwrite-manual' in sys.argv
 PUBLISH_DRAFT='--publish-draft' in sys.argv
 CREATE_DRAFT='--create-draft' in sys.argv  # 新建默认发布(原意图); 加此参数则建草稿
 BACKUP_DIR=os.path.abspath(os.environ.get('SHOPIFY_PAGE_BACKUP_DIR','shopify-page-backups'))
-def returned_page(res,handle):
-    found=[]
-    def walk(o):
-        if isinstance(o,dict):
-            if o.get('handle')==handle and o.get('id'): found.append(o)
-            for v in o.values(): walk(v)
-        elif isinstance(o,list):
-            for v in o: walk(v)
-    walk(res or {}); return found[0] if found else None
-while True:
+PAGES=[("개인통관고유부호(PCCC) 안내","pccc-guide",pccc_body),
+       ("촉감 비교 가이드","tactile-guide",tactile_body)]
+CREATE_Q="mutation($page: PageCreateInput!){ pageCreate(page:$page){ page{id title handle body isPublished} userErrors{field message} } }"
+UPDATE_Q="mutation($id: ID!, $page: PageUpdateInput!){ pageUpdate(id:$id, page:$page){ page{id title handle body isPublished} userErrors{field message} } }"
+DELETE_Q="mutation($id: ID!){ pageDelete(id:$id){ deletedPageId userErrors{field message} } }"
+
+# ---- fetch all existing pages (cursor pagination, bounded) ----
+handles=set(); existing_pages={}; after=None
+for _page_no in range(100):
     q="query($after: String){ pages(first:50, after:$after){nodes{id handle title body isPublished} pageInfo{hasNextPage endCursor}} }"
     existing=call("graphql_query",q,{"after":after})
     if existing is None or has_errors(existing):
@@ -98,47 +151,129 @@ while True:
     after=pi.get('endCursor')
     if not after:
         print('FAIL hasNextPage 但无 endCursor'); sys.exit(1)
+else:
+    print('FAIL pages pagination exceeded 100 pages, 未建页'); sys.exit(1)
 print('fetched pages=%d'%len(handles))
-fail=0
-for title,handle,body in [("개인통관고유부호(PCCC) 안내","pccc-guide",pccc_body),("촉감 비교 가이드","tactile-guide",tactile_body)]:
+
+# ---- plan ALL actions before any mutation ----
+plan=[]; blocked=0
+for title,handle,body in PAGES:
     if handle in handles:
         if not UPDATE_EXISTING:
             print('SKIP exists (use --update-existing to update)',handle); continue
         old=existing_pages.get(handle) or {}
-        if old.get('body')==body and not (PUBLISH_DRAFT and not old.get('isPublished')):
+        if old.get('body')==body and old.get('title')==title \
+                and not (PUBLISH_DRAFT and not old.get('isPublished')):
             print('SKIP unchanged',handle,'isPublished=',old.get('isPublished')); continue
-        # Manual-content guard: differing body may contain hand edits.
-        # Require explicit confirmation; show diff summary first.
         print('DIFF %s old_len=%d new_len=%d old_sha=%s new_sha=%s'%(handle,
-            len(old.get('body') or ''),len(body),
-            hashlib.sha256((old.get('body') or '').encode()).hexdigest()[:12],
-            hashlib.sha256(body.encode()).hexdigest()[:12]))
+            len(old.get('body') or ''),len(body),sha(old.get('body')),sha(body)))
+        if not old.get('id'):
+            print('FAIL %s existing page has no id, cannot update safely'%handle)
+            blocked+=1; continue
         if not CONFIRM_OVERWRITE:
             print('FAIL %s body differs; re-run with --update-existing --confirm-overwrite-manual after checking manual edits'%handle)
-            fail+=1; continue
-        os.makedirs(BACKUP_DIR,exist_ok=True)
-        bak=os.path.join(BACKUP_DIR,'shopify-page-backup-%s-%d.json'%(handle,int(time.time())))
-        with open(bak,'w') as f: json.dump(old,f,ensure_ascii=False)
-        print('BACKUP',bak)
-        print('RESTORE: pageUpdate id=%s with body/title from %s (JSON fields body/title/isPublished)'%(old.get('id'),bak))
-        uq="mutation($id: ID!, $page: PageUpdateInput!){ pageUpdate(id:$id, page:$page){ page{id title handle isPublished} userErrors{field message} } }"
-        # #16: preserve original publish state; only explicit flag publishes a draft
+            blocked+=1; continue
         want_published=True if PUBLISH_DRAFT else bool(old.get('isPublished'))
-        if not want_published: print('NOTE %s is a draft; updating body only, staying unpublished (use --publish-draft to publish)'%handle)
-        res=mut(uq,{"id":old.get('id'),"page":{"title":title,"body":body,"isPublished":want_published}})
-        errs=has_errors(res)
-        page=returned_page(res,handle)
-        if res is None or errs or not old.get('id') or not page or page.get('id')!=old.get('id') or page.get('isPublished')!=want_published:
-            print('FAIL update (no verified returned page)',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
-        else:
-            print('OK updated',handle,page.get('id'),'isPublished=',page.get('isPublished'))
-        continue
-    res = mut(mq,{"page":{"title":title,"handle":handle,"body":body,"isPublished":not CREATE_DRAFT}})
-    errs = has_errors(res)
-    page=returned_page(res,handle)
-    if res is None or errs or not page:
-        print('FAIL (no verified returned page)',handle,json.dumps(errs,ensure_ascii=False)[:500]); fail+=1
+        if not want_published:
+            print('NOTE %s is a draft; updating body only, staying unpublished (use --publish-draft to publish)'%handle)
+        plan.append({'action':'update','title':title,'handle':handle,'body':body,
+                     'old':old,'want_published':want_published})
     else:
-        print('OK created',handle,page.get('id'))
-print('DONE fail=%d'%fail)
-sys.exit(1 if fail else 0)
+        plan.append({'action':'create','title':title,'handle':handle,'body':body,
+                     'old':None,'want_published':not CREATE_DRAFT})
+if blocked:
+    print('FAIL blocked=%d; aborting before any mutation, no writes made'%blocked)
+    sys.exit(1)
+if not plan:
+    print('DONE fail=0 nothing to do'); sys.exit(0)
+
+# ---- batch backup journal, read-back verified, before mutation ----
+os.makedirs(BACKUP_DIR,exist_ok=True)
+journal={'created_at':int(time.time()),'actions':[
+    {'action':a['action'],'handle':a['handle'],
+     'old':a['old']} for a in plan]}
+bak=os.path.join(BACKUP_DIR,'shopify-page-backup-batch-%d.json'%int(time.time()))
+journal_json=json.dumps(journal,ensure_ascii=False)
+try:
+    with open(bak,'w') as f: f.write(journal_json)
+    with open(bak) as f: back=f.read()
+    if hashlib.sha256(back.encode()).hexdigest()!=hashlib.sha256(journal_json.encode()).hexdigest() \
+            or json.loads(back)!=journal:
+        raise ValueError('readback mismatch')
+except Exception as e:
+    print('BACKUP FAIL %s (%s); aborting, no writes made'%(bak,e)); sys.exit(1)
+print('BACKUP batch journal saved+verified',bak)
+print('RESTORE: pageUpdate each old id with title/body/isPublished from %s; pageDelete pages created this run'%bak)
+
+# ---- execute plan; global rollback on any failure ----
+done=[]  # completed actions, for rollback (reverse order)
+fail=0
+for a in plan:
+    title,handle,body=a['title'],a['handle'],a['body']
+    if a['action']=='update':
+        old=a['old']
+        res=mut(UPDATE_Q,{"id":old.get('id'),"page":{"title":title,"body":body,
+                                                     "isPublished":a['want_published']}})
+        errs=has_errors(res); page=returned_page(res,handle)
+        # Record for rollback as soon as the mutation may have landed.
+        done.append(dict(a,page_id=old.get('id')))
+        readback=fetch_page(old.get('id')) if page else None
+        if res is None or errs or not page or page.get('id')!=old.get('id') \
+                or not body_matches(readback,title,handle,body,a['want_published']):
+            print('FAIL update body readback unverified',handle,
+                  'returned_sha=%s readback_sha=%s want_sha=%s errs=%s'%(
+                      sha((page or {}).get('body')),sha((readback or {}).get('body')),
+                      sha(body),json.dumps(errs,ensure_ascii=False)[:300]))
+            fail+=1; break
+        print('OK updated',handle,page.get('id'),'isPublished=',page.get('isPublished'),'body readback verified')
+    else:
+        res=mut(CREATE_Q,{"page":{"title":title,"handle":handle,"body":body,
+                                  "isPublished":a['want_published']}})
+        errs=has_errors(res); page=returned_page(res,handle)
+        if page and page.get('id'):
+            done.append(dict(a,page_id=page.get('id')))
+        readback=fetch_page(page.get('id')) if page and page.get('id') else None
+        if res is None or errs or not page \
+                or not body_matches(readback,title,handle,body,a['want_published']):
+            print('FAIL create body readback unverified',handle,
+                  'readback_sha=%s want_sha=%s errs=%s'%(
+                      sha((readback or {}).get('body')),sha(body),
+                      json.dumps(errs,ensure_ascii=False)[:300]))
+            fail+=1; break
+        print('OK created',handle,page.get('id'),'body readback verified')
+
+if fail:
+    rb_errors=[]
+    for a in reversed(done):
+        handle=a['handle']
+        if a['action']=='create':
+            res=mut(DELETE_Q,{"id":a['page_id']})
+            errs=has_errors(res)
+            readback=fetch_page(a['page_id'])
+            if res is None or errs or readback!={}:
+                rb_errors.append('rollback delete created %s (%s) unverified'%(handle,a['page_id']))
+            else:
+                print('ROLLBACK deleted created',handle,a['page_id'])
+        else:
+            old=a['old']
+            res=mut(UPDATE_Q,{"id":old.get('id'),"page":{
+                "title":old.get('title'),"body":old.get('body'),
+                "isPublished":bool(old.get('isPublished'))}})
+            errs=has_errors(res)
+            readback=fetch_page(old.get('id'))
+            if res is None or errs or not body_matches(
+                    readback,old.get('title'),handle,old.get('body'),
+                    bool(old.get('isPublished'))):
+                rb_errors.append('rollback restore %s (%s) body readback unverified'%(handle,old.get('id')))
+            else:
+                print('ROLLBACK restored',handle,old.get('id'),'body readback verified')
+    if rb_errors:
+        for e in rb_errors: print('ROLLBACK FAIL ALARM',e,file=sys.stderr)
+        print('FAIL ROLLBACK NOT VERIFIED errors=%d manual restore required from %s'%(
+            len(rb_errors),bak),file=sys.stderr)
+        sys.exit(1)
+    print('ROLLBACK VERIFIED %d actions undone (created deleted, updated restored, body readback)'%len(done))
+    print('DONE fail=%d rolled back and verified'%fail)
+    sys.exit(1)
+print('DONE fail=0')
+sys.exit(0)

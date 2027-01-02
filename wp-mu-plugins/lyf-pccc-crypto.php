@@ -393,7 +393,13 @@ add_action('init', function () {
 });
 function lyf_purge_expired_customs_auth_run() {
     if (!function_exists('wc_get_orders')) {
+        // P2-4: alert + log + retry, never a silent "nothing expired".
         update_option('lyf_otp_cleanup_alert', array('time' => time(), 'reason' => 'wc_get_orders_missing'), false);
+        error_log('LYF OTP cleanup: wc_get_orders missing; expiry sweep NOT run, retry scheduled.');
+        if (function_exists('wp_schedule_single_event')
+            && !wp_next_scheduled('lyf_purge_expired_customs_auth_continue')) {
+            wp_schedule_single_event(time() + 300, 'lyf_purge_expired_customs_auth_continue');
+        }
         return;
     }
     // Paginated sweep: verified-purged orders drop out of the query, so
@@ -408,6 +414,7 @@ function lyf_purge_expired_customs_auth_run() {
     $failed_ids = array();
     $batches = 0;
     $hit_cap = false;
+    $query_failed = 0;
     $queries = array(
         // Expired OTP.
         array(array(
@@ -417,18 +424,55 @@ function lyf_purge_expired_customs_auth_run() {
             'type' => 'NUMERIC',
         )),
         // Buyer-confirmed orders still holding an OTP (immediate purge
-        // failed/unverified earlier; do not wait for expiry).
+        // failed/unverified earlier; do not wait for expiry). Any of
+        // the three OTP rows counts: a plaintext-only or expiry-only
+        // leftover must be swept too, not just the encrypted row.
         array('relation' => 'AND',
             array('key' => 'pccc_confirmed', 'value' => 'yes'),
-            array('key' => '_billing_customs_auth_enc', 'compare' => 'EXISTS')),
+            array('relation' => 'OR',
+                array('key' => '_billing_customs_auth', 'compare' => 'EXISTS'),
+                array('key' => '_billing_customs_auth_enc', 'compare' => 'EXISTS'),
+                array('key' => '_billing_customs_auth_expires', 'compare' => 'EXISTS'))),
     );
     foreach ($queries as $meta_query) {
+        if ($batches >= $max_batches) {
+            // Cap reached on an earlier query: this query never ran,
+            // so the sweep is incomplete even if the last batch was
+            // short. Continuation below re-runs both queries.
+            $hit_cap = true;
+            break;
+        }
         while ($batches < $max_batches) {
-            $orders = wc_get_orders(array(
-                'type' => 'shop_order',
-                'limit' => $batch_size,
-                'meta_query' => $meta_query,
-            ));
+            // P2-4: an empty wc_get_orders() result is NOT proof that
+            // nothing expired -- it is also what a failed query
+            // returns. Clear $wpdb->last_error before the query and
+            // check it (plus result type / exception) afterwards;
+            // any failure alerts + schedules a retry instead of
+            // silently reporting a clean sweep.
+            global $wpdb;
+            if (isset($wpdb) && is_object($wpdb)) $wpdb->last_error = '';
+            $orders = null;
+            $query_error = '';
+            try {
+                $orders = wc_get_orders(array(
+                    'type' => 'shop_order',
+                    'limit' => $batch_size,
+                    'meta_query' => $meta_query,
+                ));
+            } catch (Throwable $e) {
+                $query_error = $e->getMessage();
+            }
+            if ($query_error === '' && isset($wpdb) && is_object($wpdb)
+                && (string) $wpdb->last_error !== '') {
+                $query_error = (string) $wpdb->last_error;
+            }
+            if ($query_error !== '' || !is_array($orders)) {
+                $query_failed++;
+                error_log('LYF OTP cleanup: order query FAILED ('
+                    . ($query_error !== '' ? $query_error : 'non-array result')
+                    . '); expiry state unknown, alert + retry scheduled.');
+                break;
+            }
             if (empty($orders)) break;
             $fresh = array();
             foreach ($orders as $order) {
@@ -437,7 +481,21 @@ function lyf_purge_expired_customs_auth_run() {
                     $fresh[] = $order;
                 }
             }
-            if (!$fresh) break; // only known failures remain this run
+            if (!$fresh) {
+                // Only known failures remain this run -- unless the
+                // query returned non-order rows, which is a query
+                // integrity failure, not a clean sweep.
+                $known = 0;
+                foreach ($orders as $order) {
+                    if ($order instanceof WC_Order
+                        && isset($failed_ids[(int) $order->get_id()])) $known++;
+                }
+                if ($known < count($orders)) {
+                    $query_failed++;
+                    error_log('LYF OTP cleanup: order query returned non-order rows; alert + retry scheduled.');
+                }
+                break;
+            }
             $batches++;
             foreach ($fresh as $order) {
                 if (lyf_purge_customs_auth($order) === true) {
@@ -459,20 +517,26 @@ function lyf_purge_expired_customs_auth_run() {
         'failed' => $failed,
         'batches' => $batches,
         'hit_cap' => $hit_cap,
+        'query_failed' => $query_failed,
     ), false);
-    if ($hit_cap || $failed > 0) {
+    if ($hit_cap || $failed > 0 || $query_failed > 0) {
         // Auto-reschedule immediate continuation + alert record.
         update_option('lyf_otp_cleanup_alert', array(
             'time' => time(),
-            'reason' => $hit_cap ? 'hit_cap' : 'purge_verify_failed',
+            'reason' => $query_failed > 0 ? 'query_failed'
+                : ($hit_cap ? 'hit_cap' : 'purge_verify_failed'),
             'purged' => $purged,
             'failed' => $failed,
+            'query_failed' => $query_failed,
             'failed_ids' => array_keys($failed_ids),
         ), false);
         // Independent continuation hook: not blocked by the periodic event.
         if (!wp_next_scheduled('lyf_purge_expired_customs_auth_continue')) {
             wp_schedule_single_event(time() + 60, 'lyf_purge_expired_customs_auth_continue');
         }
+    } elseif (function_exists('delete_option')) {
+        // A fully clean, fully queried sweep clears any stale alert.
+        delete_option('lyf_otp_cleanup_alert');
     }
 }
 add_action('lyf_purge_expired_customs_auth', 'lyf_purge_expired_customs_auth_run');
@@ -501,42 +565,110 @@ add_action('woocommerce_admin_order_data_after_billing_address', function ($orde
 /* ---------- historical plaintext migration ----------
    Encrypt -> decrypt-verify round-trip -> only then delete plaintext.
    On any failure the original plaintext is left untouched and reported. */
-function lyf_plaintext_residual_exists() {
-    // Bounded residual scan: existence only, never load all IDs.
-    // Covers legacy _billing_pccc, Store API _wc_billing/_wc_shipping
-    // lyf/pccc plaintext, plaintext OTP, and customer (usermeta) copies.
-    if (!function_exists('wc_get_orders')) {
-        return true; // cannot verify: treat as residual (fail-closed)
-    }
-    $meta_query = array('relation' => 'OR');
-    foreach (array_merge(lyf_pccc_plaintext_order_meta_keys(),
-                         array('_billing_customs_auth')) as $k) {
-        $meta_query[] = array('key' => $k, 'compare' => 'EXISTS');
-    }
-    $ids = wc_get_orders(array(
-        'type' => 'shop_order', 'limit' => 1, 'return' => 'ids',
-        'orderby' => 'ID', 'order' => 'ASC',
-        'meta_query' => $meta_query,
-    ));
-    if (!empty($ids)) {
-        return true;
-    }
+/**
+ * P1-1: customer-meta keys the residual scan ALWAYS covers. Even
+ * when LYF_ALLOW_SAVE_PCCC_TO_USERMETA=true deliberately keeps
+ * _billing_pccc / billing_pccc in usermeta, the scan must not
+ * exclude them and report clean: plaintext that is allowed to stay
+ * is still residual plaintext, migration stays not-done, and the
+ * alert stays up until the constant is turned off and the rows are
+ * purged. (Purge paths may respect the constant; the scan may not.)
+ */
+function lyf_pccc_residual_usermeta_keys() {
+    return lyf_pccc_plaintext_customer_meta_keys();
+}
+/**
+ * P1-1 tri-state residual scan, unified with the per-order
+ * lyf_pccc_plaintext_remaining() semantics (empty = clean,
+ * non-empty = residual, null = unknown):
+ *   'clean'    -- every check ran successfully and found nothing;
+ *   'residual' -- positive evidence of a plaintext row;
+ *   'unknown'  -- a check could not be confirmed successful
+ *                 (wc_get_orders missing / throwing / non-array /
+ *                 empty-with-$wpdb->last_error, $wpdb missing,
+ *                 prepare() failure, get_var() failure). Unknown is
+ *                 NEVER clean and must never mark migration done.
+ * Positive evidence wins over a failed sibling check: a found row
+ * is residual even if the other query errored.
+ */
+function lyf_pccc_plaintext_remaining_state() {
     global $wpdb;
-    if (isset($wpdb) && $wpdb) {
-        $keys = lyf_pccc_plaintext_customer_meta_keys();
-        if (defined('LYF_ALLOW_SAVE_PCCC_TO_USERMETA') && LYF_ALLOW_SAVE_PCCC_TO_USERMETA) {
-            $keys = array_values(array_diff($keys, array('_billing_pccc', 'billing_pccc')));
+    $unknown = false;
+    // Order-meta check (bounded: existence only, never all IDs).
+    if (!function_exists('wc_get_orders')) {
+        $unknown = true;
+    } else {
+        $meta_query = array('relation' => 'OR');
+        foreach (array_merge(lyf_pccc_plaintext_order_meta_keys(),
+                             array('_billing_customs_auth')) as $k) {
+            $meta_query[] = array('key' => $k, 'compare' => 'EXISTS');
         }
-        $placeholders = implode(',', array_fill(0, count($keys), '%s'));
-        // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- placeholders only, values prepared.
-        $found = $wpdb->get_var($wpdb->prepare(
-            "SELECT umeta_id FROM {$wpdb->usermeta} WHERE meta_key IN ($placeholders) LIMIT 1",
-            $keys));
-        if ($found) {
-            return true;
+        if (isset($wpdb) && is_object($wpdb)) $wpdb->last_error = '';
+        $ids = null;
+        try {
+            $ids = wc_get_orders(array(
+                'type' => 'shop_order', 'limit' => 1, 'return' => 'ids',
+                'orderby' => 'ID', 'order' => 'ASC',
+                'meta_query' => $meta_query,
+            ));
+        } catch (Throwable $e) {
+            $unknown = true;
+            error_log('LYF PCCC residual scan: wc_get_orders threw: ' . $e->getMessage());
+        }
+        if (is_array($ids) && !empty($ids)) {
+            return 'residual';
+        }
+        if (!is_array($ids)) {
+            $unknown = true;
+        } elseif (isset($wpdb) && is_object($wpdb)
+            && (string) $wpdb->last_error !== '') {
+            // Empty result + DB error: the query failed, it did not
+            // prove zero plaintext orders.
+            $unknown = true;
+            error_log('LYF PCCC residual scan: wc_get_orders DB error: '
+                . (string) $wpdb->last_error);
         }
     }
-    return false;
+    // Customer-meta check: ALL plaintext keys, unconditionally
+    // (see lyf_pccc_residual_usermeta_keys).
+    if (!isset($wpdb) || !is_object($wpdb)
+        || !method_exists($wpdb, 'get_var') || !method_exists($wpdb, 'prepare')) {
+        return 'unknown';
+    }
+    $keys = lyf_pccc_residual_usermeta_keys();
+    $placeholders = implode(',', array_fill(0, count($keys), '%s'));
+    // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- placeholders only, values prepared.
+    $prepared = $wpdb->prepare(
+        "SELECT umeta_id FROM {$wpdb->usermeta} WHERE meta_key IN ($placeholders) LIMIT 1",
+        $keys);
+    if (!is_string($prepared) || $prepared === '') {
+        return 'unknown';
+    }
+    $wpdb->last_error = '';
+    $found = $wpdb->get_var($prepared);
+    if ($found !== null && $found !== '' && $found !== false) {
+        return 'residual';
+    }
+    if ($found === false || (string) $wpdb->last_error !== '') {
+        // get_var() returns null for both "no row" and a failed
+        // query; last_error (cleared above) tells them apart.
+        error_log('LYF PCCC residual scan: usermeta query failed: '
+            . (string) $wpdb->last_error);
+        return 'unknown';
+    }
+    return $unknown ? 'unknown' : 'clean';
+}
+/**
+ * Back-compat wrapper, now tri-state: true = residual, false =
+ * proven clean, null = unknown (a check failed). Callers must treat
+ * null exactly like residual for done/alert purposes -- only an
+ * explicit false may mark migration done.
+ */
+function lyf_plaintext_residual_exists() {
+    $state = lyf_pccc_plaintext_remaining_state();
+    if ($state === 'residual') return true;
+    if ($state === 'clean') return false;
+    return null;
 }
 /** All distinct non-empty plaintext PCCC values on an order (any key). */
 function lyf_order_plaintext_pccc_values($order) {
@@ -671,7 +803,8 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
     $result = array('scanned' => 0, 'migrated' => 0, 'migrated_total' => 0,
                     'failed' => 0, 'otp_purged' => 0, 'otp_purged_total' => 0, 'recovered_total' => 0,
                     'failed_ids' => array(), 'next_cursor' => (int) $after_id,
-                    'done' => false, 'residual_plaintext' => null);
+                    'done' => false, 'residual_plaintext' => null,
+                    'residual_state' => 'unknown', 'query_failed' => false);
     if (!function_exists('wc_get_orders') || lyf_pccc_key() === null) {
         $result['failed'] = -1; // no key: refuse to migrate
         $prev0 = get_option('lyf_pccc_migration_progress', array());
@@ -687,11 +820,37 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
                          array('_billing_customs_auth')) as $k) {
         $batch_meta_query[] = array('key' => $k, 'compare' => 'EXISTS');
     }
-    $batch = wc_get_orders(array(
-        'type' => 'shop_order', 'limit' => $limit, 'return' => 'ids',
-        'orderby' => 'ID', 'order' => 'ASC',
-        'meta_query' => $batch_meta_query,
-    ));
+    // P1-1: a failed batch query returns empty/false exactly like
+    // "nothing left to migrate". Clear last_error first, then check
+    // result type + last_error + exception; on failure migrate
+    // nothing, mark query_failed (failed=-2), and let the residual
+    // tri-state + cron alert/retry govern -- never done.
+    global $wpdb;
+    if (isset($wpdb) && is_object($wpdb)) $wpdb->last_error = '';
+    $batch = null;
+    try {
+        $batch = wc_get_orders(array(
+            'type' => 'shop_order', 'limit' => $limit, 'return' => 'ids',
+            'orderby' => 'ID', 'order' => 'ASC',
+            'meta_query' => $batch_meta_query,
+        ));
+    } catch (Throwable $e) {
+        error_log('LYF PCCC migration: batch wc_get_orders threw: ' . $e->getMessage());
+        $batch = null;
+    }
+    if (!is_array($batch)
+        || (isset($wpdb) && is_object($wpdb) && (string) $wpdb->last_error !== '')) {
+        if (is_array($batch) && !empty($batch)
+            && isset($wpdb) && is_object($wpdb) && (string) $wpdb->last_error !== '') {
+            // IDs came back but the query errored: the batch may be
+            // partial. Do not migrate from a partial batch.
+            error_log('LYF PCCC migration: batch query DB error with partial results: '
+                . (string) $wpdb->last_error);
+        }
+        $result['query_failed'] = true;
+        $result['failed'] = -2;
+        $batch = array();
+    }
     $batch = array_map('intval', (array) $batch);
     sort($batch, SORT_NUMERIC);
     foreach ($batch as $oid) {
@@ -711,9 +870,12 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
         $result['otp_purged'] += $one['otp_purged'];
         $result['next_cursor'] = $oid; // advance only after verified success
     }
-    $result['residual_plaintext'] = lyf_plaintext_residual_exists();
+    $result['residual_state'] = lyf_pccc_plaintext_remaining_state();
+    $result['residual_plaintext'] = $result['residual_state'] === 'residual' ? true
+        : ($result['residual_state'] === 'clean' ? false : null);
     // done ONLY when: no failure this run, no recorded failures, and the
-    // bounded residual scan finds no plaintext meta anywhere.
+    // tri-state residual scan proves clean. 'unknown' (a scan query
+    // failed) and 'residual' both keep done=false (P1-1).
     $prev = get_option('lyf_pccc_migration_progress', array());
     $failed_all = array_values(array_unique(array_merge(
         isset($prev['failed_ids']) ? (array) $prev['failed_ids'] : array(), $result['failed_ids'])));
@@ -735,6 +897,7 @@ function lyf_migrate_plaintext_customs_meta($limit = 100, $after_id = 0) {
         'recovered' => $result['recovered_total'],
         'failed_ids' => $failed_all,
         'residual_plaintext' => $result['residual_plaintext'],
+        'residual_state' => $result['residual_state'],
         'done' => $result['done']), false);
     return $result;
 }
@@ -747,12 +910,21 @@ function lyf_migrate_retry_failed() {
     $failed = isset($prev['failed_ids']) ? array_map('intval', (array) $prev['failed_ids']) : array();
     $out = array('retried' => 0, 'recovered' => 0, 'pccc_migrated' => 0, 'otp_purged' => 0, 'still_failed' => array(),
                  'migrated_total' => isset($prev['migrated']) ? (int) $prev['migrated'] : 0,
-                 'residual_plaintext' => null, 'done' => false);
+                 'residual_plaintext' => null, 'residual_state' => 'unknown', 'done' => false);
     if (!$failed) {
         lyf_purge_all_customer_plaintext_pccc_meta();
-        $out['residual_plaintext'] = function_exists('wc_get_orders')
-            ? lyf_plaintext_residual_exists() : null;
-        $out['done'] = ($out['residual_plaintext'] === false);
+        $out['residual_state'] = lyf_pccc_plaintext_remaining_state();
+        $out['residual_plaintext'] = $out['residual_state'] === 'residual' ? true
+            : ($out['residual_state'] === 'clean' ? false : null);
+        // Unknown is not done (P1-1): only proven clean completes.
+        $out['done'] = ($out['residual_state'] === 'clean');
+        if (!$out['done']) {
+            $prev['done'] = false;
+            $prev['residual_plaintext'] = $out['residual_plaintext'];
+            $prev['residual_state'] = $out['residual_state'];
+            $prev['time'] = time();
+            update_option('lyf_pccc_migration_progress', $prev, false);
+        }
         return $out;
     }
     if (lyf_pccc_key() === null) { $out['still_failed'] = $failed; return $out; }
@@ -768,8 +940,10 @@ function lyf_migrate_retry_failed() {
             $out['still_failed'][] = $oid;
         }
     }
-    $out['residual_plaintext'] = lyf_plaintext_residual_exists();
-    $out['done'] = (empty($out['still_failed']) && $out['residual_plaintext'] === false);
+    $out['residual_state'] = lyf_pccc_plaintext_remaining_state();
+    $out['residual_plaintext'] = $out['residual_state'] === 'residual' ? true
+        : ($out['residual_state'] === 'clean' ? false : null);
+    $out['done'] = (empty($out['still_failed']) && $out['residual_state'] === 'clean');
     $prev['failed_ids'] = $out['still_failed']; $prev['time'] = time();
     // Separate cumulative stats: PCCC migrated / OTP purged / recovered.
     $prev['migrated'] = (isset($prev['migrated']) ? (int) $prev['migrated'] : 0)
@@ -782,6 +956,7 @@ function lyf_migrate_retry_failed() {
     $out['otp_purged_total'] = $prev['otp_purged'];
     $out['recovered_total'] = $prev['recovered'];
     $prev['residual_plaintext'] = $out['residual_plaintext'];
+    $prev['residual_state'] = $out['residual_state'];
     $prev['done'] = $out['done'];
     update_option('lyf_pccc_migration_progress', $prev, false);
     return $out;
@@ -806,7 +981,9 @@ function lyf_pccc_migration_is_done() {
     return !empty($progress['done'])
         && empty($progress['failed_ids'])
         && isset($progress['residual_plaintext'])
-        && $progress['residual_plaintext'] === false;
+        && $progress['residual_plaintext'] === false
+        && (!isset($progress['residual_state'])
+            || $progress['residual_state'] === 'clean');
 }
 function lyf_pccc_schedule_migration($delay = 60) {
     if (!wp_next_scheduled('lyf_pccc_migration_cron')) {
@@ -824,11 +1001,16 @@ function lyf_pccc_migration_cron_run() {
             delete_option('lyf_pccc_migration_alert');
             return;
         }
+        $retry_state = isset($out['residual_state']) ? (string) $out['residual_state'] : 'unknown';
         update_option('lyf_pccc_migration_alert', array(
-            'time' => time(), 'reason' => 'retry_failed',
+            'time' => time(),
+            'reason' => !empty($still_failed) ? 'retry_failed'
+                : ($retry_state === 'unknown' ? 'residual_scan_unknown' : 'residual_plaintext'),
             'failed_ids' => $still_failed,
-            'residual_plaintext' => isset($out['residual_plaintext']) ? $out['residual_plaintext'] : null), false);
-        error_log('LYF PCCC migration: retry left failed order IDs '
+            'residual_plaintext' => isset($out['residual_plaintext']) ? $out['residual_plaintext'] : null,
+            'residual_state' => $retry_state), false);
+        error_log('LYF PCCC migration: retry not done (residual_state=' . $retry_state
+            . '), failed order IDs '
             . implode(',', array_map('intval', $still_failed)));
         lyf_pccc_schedule_migration(HOUR_IN_SECONDS);
         return;
@@ -839,10 +1021,17 @@ function lyf_pccc_migration_cron_run() {
         return;
     }
     if ((int) $result['failed'] < 0) {
+        $query_failed = !empty($result['query_failed']);
         update_option('lyf_pccc_migration_alert', array(
-            'time' => time(), 'reason' => 'key_missing_or_woocommerce_unavailable',
-            'failed_ids' => array(), 'residual_plaintext' => null), false);
-        error_log('LYF PCCC migration: refused to run (LYF_PCCC_KEY missing/invalid or WooCommerce unavailable); plaintext left untouched.');
+            'time' => time(),
+            'reason' => $query_failed ? 'migration_query_failed'
+                : 'key_missing_or_woocommerce_unavailable',
+            'failed_ids' => array(),
+            'residual_plaintext' => isset($result['residual_plaintext']) ? $result['residual_plaintext'] : null,
+            'residual_state' => isset($result['residual_state']) ? $result['residual_state'] : 'unknown'), false);
+        error_log($query_failed
+            ? 'LYF PCCC migration: batch query failed; migration state unknown, NOT done, hourly retry scheduled.'
+            : 'LYF PCCC migration: refused to run (LYF_PCCC_KEY missing/invalid or WooCommerce unavailable); plaintext left untouched.');
         lyf_pccc_schedule_migration(HOUR_IN_SECONDS);
         return;
     }
@@ -856,16 +1045,26 @@ function lyf_pccc_migration_cron_run() {
         lyf_pccc_schedule_migration(HOUR_IN_SECONDS);
         return;
     }
-    // Clean batch but residual remains (more than one batch, or customer
-    // meta only): keep going. Customer-only residual is purged by the
-    // daily cleanup in lyf-store-custom; re-check in an hour then.
-    if ((int) $result['scanned'] > 0) {
+    // Clean batch but not done: residual remains (more than one
+    // batch, customer meta only, or LYF_ALLOW_SAVE_PCCC_TO_USERMETA
+    // keeping usermeta plaintext the scan still counts), or the
+    // residual scan was 'unknown'. Either way: alert + keep going,
+    // never done. Customer-only residual is purged by the daily
+    // cleanup in lyf-store-custom (unless the allow-constant keeps
+    // it, in which case this alert correctly stays up).
+    $cron_state = isset($result['residual_state']) ? (string) $result['residual_state'] : 'unknown';
+    if ((int) $result['scanned'] > 0 && $cron_state === 'residual') {
         lyf_pccc_schedule_migration(300);
     } else {
         update_option('lyf_pccc_migration_alert', array(
-            'time' => time(), 'reason' => 'residual_without_order_batch',
-            'failed_ids' => array(), 'residual_plaintext' => true), false);
-        error_log('LYF PCCC migration: residual plaintext exists outside order batch (customer meta?); will re-check hourly.');
+            'time' => time(),
+            'reason' => $cron_state === 'unknown' ? 'residual_scan_unknown'
+                : 'residual_without_order_batch',
+            'failed_ids' => array(),
+            'residual_plaintext' => isset($result['residual_plaintext']) ? $result['residual_plaintext'] : null,
+            'residual_state' => $cron_state), false);
+        error_log('LYF PCCC migration: not done (residual_state=' . $cron_state
+            . ', scanned=' . (int) $result['scanned'] . '); will re-check hourly.');
         lyf_pccc_schedule_migration(HOUR_IN_SECONDS);
     }
 }
@@ -884,16 +1083,23 @@ add_action('admin_init', function () {
     }
 });
 add_action('lyf_pccc_residual_scan', function () {
-    if (lyf_plaintext_residual_exists()) {
+    // Tri-state (P1-1): 'unknown' re-arms exactly like 'residual' --
+    // a failed scan must never leave a stale done=true standing.
+    $scan_state = lyf_pccc_plaintext_remaining_state();
+    if ($scan_state !== 'clean') {
         $progress = get_option('lyf_pccc_migration_progress', array());
         $progress['done'] = false;
-        $progress['residual_plaintext'] = true;
+        $progress['residual_plaintext'] = $scan_state === 'residual' ? true : null;
+        $progress['residual_state'] = $scan_state;
         update_option('lyf_pccc_migration_progress', $progress, false);
         update_option('lyf_pccc_migration_alert', array(
-            'time' => time(), 'reason' => 'residual_scan_found_plaintext',
+            'time' => time(),
+            'reason' => $scan_state === 'residual'
+                ? 'residual_scan_found_plaintext' : 'residual_scan_unknown',
             'failed_ids' => isset($progress['failed_ids']) ? (array) $progress['failed_ids'] : array(),
-            'residual_plaintext' => true), false);
-        error_log('LYF PCCC residual scan: plaintext PCCC/OTP meta found; migration re-armed.');
+            'residual_plaintext' => $progress['residual_plaintext'],
+            'residual_state' => $scan_state), false);
+        error_log('LYF PCCC residual scan: state=' . $scan_state . '; migration re-armed, not done.');
         lyf_pccc_schedule_migration(60);
     } elseif (lyf_pccc_migration_is_done()) {
         delete_option('lyf_pccc_migration_alert');
@@ -924,11 +1130,11 @@ if (defined('WP_CLI') && WP_CLI) {
         if ($sub === 'migrate') {
             lyf_pccc_migration_cron_run();
             WP_CLI::log(wp_json_encode(get_option('lyf_pccc_migration_progress', array())));
-            WP_CLI::log('residual_plaintext=' . (lyf_plaintext_residual_exists() ? 'yes' : 'no'));
+            WP_CLI::log('residual_state=' . lyf_pccc_plaintext_remaining_state());
             return;
         }
         WP_CLI::log(wp_json_encode(get_option('lyf_pccc_migration_progress', array())));
         WP_CLI::log(wp_json_encode(get_option('lyf_pccc_migration_alert', array())));
-        WP_CLI::log('residual_plaintext=' . (lyf_plaintext_residual_exists() ? 'yes' : 'no'));
+        WP_CLI::log('residual_state=' . lyf_pccc_plaintext_remaining_state());
     });
 }

@@ -38,4 +38,43 @@ check("KR empty blocked", blocked({ ...done, cart: { ...kr,
 const err = run({ ...done, cart: { ...kr } }).operations[0].validationAdd.errors[0];
 check("error target singular localizedField", err.target,
   "$.cart.localizedField.SHIPPING_CREDENTIAL_KR");
+// Fail-closed destination (GPT P2-8/P1-5): unknown country at
+// CHECKOUT_COMPLETION blocks; only explicit non-KR passes w/o PCCC.
+check("missing deliveryGroups blocked", blocked({ ...done, cart: {} }), true);
+check("empty deliveryGroups blocked", blocked({ ...done, cart: {
+  deliveryGroups: [] } }), true);
+check("null deliveryGroups blocked", blocked({ ...done, cart: {
+  deliveryGroups: null } }), true);
+check("group without address blocked", blocked({ ...done, cart: {
+  deliveryGroups: [{}] } }), true);
+check("group null blocked", blocked({ ...done, cart: {
+  deliveryGroups: [null] } }), true);
+check("empty countryCode blocked", blocked({ ...done, cart: {
+  deliveryGroups: [{ deliveryAddress: { countryCode: "" } }] } }), true);
+check("malformed countryCode blocked", blocked({ ...done, cart: {
+  deliveryGroups: [{ deliveryAddress: { countryCode: "KOR" } }] } }), true);
+check("non-string countryCode blocked", blocked({ ...done, cart: {
+  deliveryGroups: [{ deliveryAddress: { countryCode: 82 } }] } }), true);
+check("unknown country blocked even with valid PCCC", blocked({ ...done, cart: {
+  deliveryGroups: [{ deliveryAddress: {} }],
+  localizedFields: [{ key: "SHIPPING_CREDENTIAL_KR", value: "P123456789012" }] } }), true);
+check("KR+unknown mixed blocked", blocked({ ...done, cart: {
+  deliveryGroups: [{ deliveryAddress: { countryCode: "KR" } },
+                   { deliveryAddress: {} }],
+  localizedFields: [{ key: "SHIPPING_CREDENTIAL_KR", value: "P123456789012" }] } }), true);
+check("US+unknown mixed blocked", blocked({ ...done, cart: {
+  deliveryGroups: [{ deliveryAddress: { countryCode: "US" } },
+                   { deliveryAddress: { countryCode: null } }] } }), true);
+check("KR+US no PCCC blocked", blocked({ ...done, cart: {
+  deliveryGroups: [{ deliveryAddress: { countryCode: "KR" } },
+                   { deliveryAddress: { countryCode: "US" } }] } }), true);
+check("lowercase kr still KR (blocked w/o PCCC)", blocked({ ...done, cart: {
+  deliveryGroups: [{ deliveryAddress: { countryCode: " kr " } }] } }), true);
+check("explicit non-KR multi-group passes", blocked({ ...done, cart: {
+  deliveryGroups: [{ deliveryAddress: { countryCode: "US" } },
+                   { deliveryAddress: { countryCode: "JP" } }] } }), false);
+check("unknown country not blocked before completion", blocked({
+  buyerJourney: { step: "CHECKOUT_INTERACTION" }, cart: {} }), false);
+const unknownErr = run({ ...done, cart: {} }).operations[0].validationAdd.errors[0];
+check("unknown-country error target is $.cart", unknownErr.target, "$.cart");
 process.exit(fail ? 1 : 0);

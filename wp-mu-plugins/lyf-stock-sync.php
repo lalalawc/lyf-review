@@ -895,9 +895,31 @@ function lyf_stock_reserve_cart($mode = 'new') {
                 }
             }
             foreach ($res as $tok => $e) {
+                // Inline expiry cleanup shares the sweep's hazard
+                // (GPT P1-3): protected() per entry can run past the
+                // 30s stale window. Renew per record; on renew
+                // failure STOP -- writing this snapshot under a
+                // taken-over lock would erase the new owner's
+                // reservation. Fail closed, roll back prior groups.
+                $renewed = lyf_stock_lock_renew($g, $owner);
+                if ($renewed === false) {
+                    error_log(sprintf('[lyf-stock] reserve lock LOST during cleanup group=%d; not writing snapshot, failing closed', (int)$g[0]));
+                    lyf_stock_lock_release($g, $owner); $owner = null;
+                    $rollback(); return false;
+                }
+                $owner = $renewed;
                 if ((!isset($e['expires']) || $e['expires'] < $now) && !lyf_stock_res_protected($tok, $e)) { unset($res[$tok]); continue; }
                 if ($tok !== $key) $others += (int)$e['qty'];
             }
+            // Fence both write paths below: protected() on the last
+            // entry may itself have crossed the stale window.
+            $renewed = lyf_stock_lock_renew($g, $owner);
+            if ($renewed === false) {
+                error_log(sprintf('[lyf-stock] reserve lock LOST before write group=%d; not writing snapshot, failing closed', (int)$g[0]));
+                lyf_stock_lock_release($g, $owner); $owner = null;
+                $rollback(); return false;
+            }
+            $owner = $renewed;
             if ($qty > $shared - $others) {
                 update_option(lyf_stock_res_key($g), $res, false);
                 lyf_stock_lock_release($g, $owner); $owner = null;
@@ -941,17 +963,89 @@ function lyf_stock_reserve_cart($mode = 'new') {
     return true;
 }
 
+/**
+ * Tri-state order lookup (GPT P1-2): 'open' | 'closed' | 'unknown'.
+ * 'closed' covers terminal statuses AND a credibly absent order;
+ * 'unknown' means the lookup itself failed (exception, WP_Error,
+ * malformed object/status, or wc_get_order() === false WITH database
+ * error evidence) and must NEVER be treated as absent: cleanup
+ * retains the reservation and schedules a retry, because releasing
+ * on a transient DB failure oversells a still-open order.
+ * Evidence for false: $wpdb->last_error is cleared before the call
+ * so any error afterwards was raised by this lookup; if none was
+ * recorded, a SELECT 1 probe corroborates the DB is responsive
+ * before absence is believed. (Residual risk: a transient query
+ * failure whose error WooCommerce cleared internally and which has
+ * recovered by probe time still reads as absent.)
+ */
+function lyf_stock_order_state($order_id){
+    global $wpdb;
+    $order_id = (int)$order_id;
+    if ($order_id <= 0) return 'closed'; // no order to protect
+    if (!function_exists('wc_get_order')) return 'unknown';
+    $has_wpdb = isset($wpdb) && $wpdb && is_object($wpdb);
+    if ($has_wpdb && property_exists($wpdb, 'last_error')) $wpdb->last_error = '';
+    try {
+        $o = wc_get_order($order_id);
+    } catch (Throwable $e) {
+        error_log(sprintf('[lyf-stock] order state UNKNOWN order=%d wc_get_order threw %s',
+            $order_id, $e->getMessage()));
+        return 'unknown';
+    }
+    $db_error = ($has_wpdb && property_exists($wpdb, 'last_error'))
+        ? (string)$wpdb->last_error : '';
+    if (is_object($o)) {
+        if ((function_exists('is_wp_error') && is_wp_error($o))
+            || !method_exists($o, 'get_status')) return 'unknown';
+        if (method_exists($o, 'get_id') && (int)$o->get_id() !== $order_id) {
+            return 'unknown'; // cache/object mismatch, not this order
+        }
+        try { $status = $o->get_status(); } catch (Throwable $e) { return 'unknown'; }
+        if (!is_string($status)) return 'unknown';
+        $status = strtolower(trim($status));
+        if (strpos($status, 'wc-') === 0) $status = substr($status, 3);
+        if ($status === '') return 'unknown';
+        // Open = exists and not in a state that releases the
+        // reservation (GPT 6791bc P1-1): pending/on-hold/processing
+        // keeps protection however long payment takes; only
+        // cancelled/failed/refunded (release hooks), completed
+        // (stock already reduced) or trash end it.
+        return in_array($status,
+            array('cancelled','failed','refunded','completed','trash'), true)
+            ? 'closed' : 'open';
+    }
+    if ($o) return 'unknown'; // truthy non-object: malformed lookup
+    // wc_get_order() === false/null: absent, not-an-order, or DB failure.
+    if ($db_error !== '') {
+        error_log(sprintf('[lyf-stock] order state UNKNOWN order=%d wc_get_order=false db_error=%s',
+            $order_id, $db_error));
+        return 'unknown';
+    }
+    if ($has_wpdb && method_exists($wpdb, 'get_var')) {
+        if (property_exists($wpdb, 'last_error')) $wpdb->last_error = '';
+        try { $probe = $wpdb->get_var('SELECT 1'); }
+        catch (Throwable $e) { return 'unknown'; }
+        $probe_error = property_exists($wpdb, 'last_error')
+            ? (string)$wpdb->last_error : '';
+        if ((string)$probe !== '1' || $probe_error !== '') {
+            error_log(sprintf('[lyf-stock] order state UNKNOWN order=%d wc_get_order=false db probe failed error=%s',
+                $order_id, $probe_error));
+            return 'unknown';
+        }
+    }
+    return 'closed'; // absent / not an order, DB demonstrably responsive
+}
+/** Bool wrapper: unknown fails closed (treated as open/protected). */
 function lyf_stock_order_is_open($order_id){
-    // Open = exists and not in a state that releases the reservation
-    // (GPT 6791bc P1-1): a pending/on-hold/processing order keeps its
-    // stock protection however long payment takes; only
-    // cancelled/failed/refunded (release hooks) or completed (stock
-    // already reduced) end it. Missing order = not open.
-    if (!$order_id || !function_exists('wc_get_order')) return false;
-    $o = wc_get_order((int)$order_id);
-    if (!$o || !method_exists($o,'get_status')) return false;
-    return !in_array($o->get_status(),
-        array('cancelled','failed','refunded','completed'), true);
+    return lyf_stock_order_state($order_id) !== 'closed';
+}
+/** Schedule the reservation sweep retry (deduped while one is queued). */
+function lyf_stock_schedule_sweep_retry($delay = 300){
+    if (function_exists('wp_schedule_single_event')
+        && (!function_exists('wp_next_scheduled')
+            || !wp_next_scheduled('lyf_stock_sweep_retry'))) {
+        wp_schedule_single_event(time() + (int)$delay, 'lyf_stock_sweep_retry');
+    }
 }
 function lyf_stock_meta_tokens($order_id){
     // _lyf_res_bind_pending holds one token (legacy) or a JSON list
@@ -971,8 +1065,14 @@ function lyf_stock_bind_pending($token=null){
     $now=time(); foreach($v as $t=>$e){
         // Never auto-expire compensation for an OPEN order (P1-1):
         // 'until' is a retry cadence, not a protection deadline.
-        if ((!isset($e['until'])||$e['until']<$now)
-            && !lyf_stock_order_is_open(isset($e['order_id'])?(int)$e['order_id']:0)) unset($v[$t]);
+        // UNKNOWN order state (P1-2, DB failure vs absent) likewise
+        // retains the record and queues a sweep retry; only a
+        // credibly closed/absent order lets the record expire.
+        if (!isset($e['until'])||$e['until']<$now){
+            $state=lyf_stock_order_state(isset($e['order_id'])?(int)$e['order_id']:0);
+            if ($state==='closed') unset($v[$t]);
+            elseif ($state==='unknown') lyf_stock_schedule_sweep_retry();
+        }
     }
     return $token===null ? $v : isset($v[$token]);
 }
@@ -1074,7 +1174,14 @@ function lyf_stock_res_protected($tok, $e) {
     if ($oid > 0) {
         // Bound/compensated entry for an open order never expires
         // (GPT 6791bc P1-1), even past its 2h 'expires' stamp.
-        if (lyf_stock_order_is_open($oid)) return true;
+        // UNKNOWN (P1-2) is protected too: a DB failure must not
+        // release a possibly-open order's reservation; retry later.
+        $state = lyf_stock_order_state($oid);
+        if ($state === 'open') return true;
+        if ($state === 'unknown') {
+            lyf_stock_schedule_sweep_retry();
+            return true;
+        }
         if (in_array((string)$tok, lyf_stock_meta_tokens($oid), true)) return true;
     }
     return false;
@@ -1160,7 +1267,31 @@ add_action('lyf_stock_bind_retry',function($order_id,$token){
     // Order-state gate (GPT 261f06e P1): cancelled/failed orders must
     // RELEASE the reservation, not keep extending its protection.
     $status=null;
-    if(function_exists('wc_get_order')){ $o=wc_get_order($order_id); if($o) $status=$o->get_status(); }
+    if(function_exists('wc_get_order')){ $o=wc_get_order($order_id); if($o && method_exists($o,'get_status')) $status=$o->get_status(); }
+    // Tri-state gate (GPT P1-2): UNKNOWN (DB failure) must neither
+    // bind nor clear -- retain compensation and retry. Credibly
+    // ABSENT (closed with no status) releases like a cancellation
+    // instead of binding a reservation to a nonexistent order.
+    $order_state=lyf_stock_order_state($order_id);
+    if($order_state==='unknown' || ($order_state==='closed' && $status===null)){
+        if($order_state==='closed'){
+            $released=lyf_stock_res_release_order($order_id);
+            $cleared=$released && lyf_stock_bind_pending_clear($order_id,$token);
+            if($cleared){
+                error_log(sprintf('[lyf-stock] bind retry order=%d absent: reservation released and pending cleared',(int)$order_id));
+                return;
+            }
+        }
+        lyf_stock_registry_update(function($v) use ($order_id,$token){
+            $prev=isset($v[$token])?$v[$token]:array();
+            $v[$token]=array('order_id'=>(int)$order_id,'until'=>time()+7200,
+                'mismatch'=>!empty($prev['mismatch'])?1:0); return $v;
+        });
+        if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_bind_retry',array((int)$order_id,$token)))
+            wp_schedule_single_event(time()+300,'lyf_stock_bind_retry',array((int)$order_id,$token));
+        error_log(sprintf('[lyf-stock] bind retry order=%d state=%s: protection retained, retry scheduled',(int)$order_id,$order_state));
+        return;
+    }
     if($status==='completed'){
         // Completed terminal state (GPT 8a659d P2-2): normally
         // woocommerce_reduce_order_stock already released the
@@ -1622,26 +1753,154 @@ add_action('woocommerce_reduce_order_stock', function($order) {
 foreach (array('woocommerce_order_status_cancelled','woocommerce_order_status_failed','woocommerce_order_status_refunded') as $hook) {
     add_action($hook, function($order_id) { lyf_stock_res_release_order($order_id); }, 20);
 }
-// Sweep expired reservations hourly alongside reconcile.
-add_action('lyf_stock_reconcile', function() {
-    $now = time();
-    foreach (lyf_stock_groups() as $g) {
-        // Same per-group lock as reserve: an unlocked read-modify-write
-        // here could overwrite a reservation created concurrently.
-        $owner = null;
-        for ($attempt=0;$attempt<3 && $owner===null;$attempt++){ $owner=lyf_stock_lock_acquire($g,5); if($owner===null) usleep(200000); }
-        if ($owner === null) { error_log('lyf stock sweep lock failed group '.$g[0].'; scheduling retry');
-            if(function_exists('wp_schedule_single_event') && !wp_next_scheduled('lyf_stock_sweep_retry')) wp_schedule_single_event(time()+300,'lyf_stock_sweep_retry');
-            continue; }
-        try {
-            $res = lyf_stock_res_load($g); $changed = false;
-            foreach ($res as $tok => $e) {
-                if ((!isset($e['expires']) || $e['expires'] < $now) && !lyf_stock_res_protected($tok, $e)) { unset($res[$tok]); $changed = true; }
-            }
-            if ($changed) update_option(lyf_stock_res_key($g), $res, false);
-        } finally { lyf_stock_lock_release($g, $owner); }
+/**
+ * Expiry sweep (GPT P1-3). The old loop held the 30s-stale group lock
+ * across a per-entry protected() check (registry + order lookups),
+ * then wrote its whole snapshot back unconditionally: a slow sweep
+ * could be stale-taken-over mid-loop and its stale snapshot erased
+ * reservations the new owner had just written.
+ * Now, per group:
+ *  - lyf_stock_lock_renew() before EVERY record and before every
+ *    write attempt; renew failure stops immediately with NO write
+ *    (decided removals are abandoned, retry scheduled) -- fencing.
+ *  - Snapshot + per-entry hashes recorded at read time. Write-back
+ *    re-reads fresh state and merges: a removal is applied only to
+ *    an entry still byte-identical to the snapshot; new entries and
+ *    changed entries (e.g. just bound/extended) are always kept and
+ *    re-evaluated next round. The merged value is written with a
+ *    DB-level CAS (conditional UPDATE on the exact serialized
+ *    snapshot just read), so a writer landing between re-read and
+ *    write causes a conflict + bounded re-merge, never an overwrite.
+ *  - Read-back verification after the CAS: mismatch (silent write
+ *    failure or a newer writer) schedules a retry and never
+ *    rewrites the stale value. Re-running the sweep is idempotent
+ *    (no removals => no write), and one group's failure does not
+ *    stop the other groups (partial failure stays partial).
+ * Returns true when the group is fully swept, false when deferred
+ * to the scheduled retry.
+ */
+function lyf_stock_res_entry_hash($e) { return md5(serialize($e)); }
+/** CAS-write $new over exactly $expected. Returns 'ok'|'conflict'|'error'. */
+function lyf_stock_res_cas_write($group, $expected, $new) {
+    global $wpdb;
+    $key = lyf_stock_res_key($group);
+    if (isset($wpdb) && $wpdb && is_object($wpdb) && method_exists($wpdb, 'update')) {
+        if (property_exists($wpdb, 'last_error')) $wpdb->last_error = '';
+        // WP stores array options as serialize(array); the WHERE on
+        // the exact serialized snapshot is the compare-and-swap.
+        $n = $wpdb->update($wpdb->options,
+            array('option_value' => serialize($new)),
+            array('option_name' => $key, 'option_value' => serialize($expected)));
+        if (function_exists('wp_cache_delete')) {
+            wp_cache_delete($key, 'options');
+            wp_cache_delete('alloptions', 'options');
+        }
+        if ($n === 1 || $n === true) return 'ok';
+        $err = property_exists($wpdb, 'last_error') ? (string)$wpdb->last_error : '';
+        if ($n === 0 && $err === '') return 'conflict'; // snapshot moved
+        error_log(sprintf('[lyf-stock] sweep CAS write error group=%d result=%s db_error=%s',
+            (int)$group[0], var_export($n, true), $err));
+        return 'error';
     }
-}, 30);
+    // No $wpdb: hash recheck narrows (cannot eliminate) the race;
+    // renew fencing above is then the only guard. Fail closed on
+    // any snapshot movement instead of overwriting.
+    if (lyf_stock_res_load($group) !== $expected) return 'conflict';
+    return update_option($key, $new, false) ? 'ok' : 'error';
+}
+function lyf_stock_res_sweep_group($g, $now = null) {
+    if ($now === null) $now = time();
+    // Same per-group lock as reserve: an unlocked read-modify-write
+    // here could overwrite a reservation created concurrently.
+    $owner = null;
+    for ($attempt = 0; $attempt < 3 && $owner === null; $attempt++) {
+        $owner = lyf_stock_lock_acquire($g, 5);
+        if ($owner === null) usleep(200000);
+    }
+    if ($owner === null) {
+        error_log('lyf stock sweep lock failed group ' . $g[0] . '; scheduling retry');
+        lyf_stock_schedule_sweep_retry();
+        return false;
+    }
+    try {
+        $snapshot = lyf_stock_res_load($g);
+        $remove = array(); // tok => entry hash at decision time
+        foreach ($snapshot as $tok => $e) {
+            $renewed = lyf_stock_lock_renew($g, $owner);
+            if ($renewed === false) {
+                error_log(sprintf('[lyf-stock] sweep lock LOST group=%d mid-cleanup; stopping, NO write, retry scheduled', (int)$g[0]));
+                lyf_stock_schedule_sweep_retry();
+                return false;
+            }
+            $owner = $renewed;
+            if ((!isset($e['expires']) || $e['expires'] < $now)
+                && !lyf_stock_res_protected($tok, $e)) {
+                $remove[$tok] = lyf_stock_res_entry_hash($e);
+            }
+        }
+        if (!$remove) return true; // idempotent: nothing to write
+        for ($attempt = 0; $attempt < 3; $attempt++) {
+            $renewed = lyf_stock_lock_renew($g, $owner);
+            if ($renewed === false) {
+                error_log(sprintf('[lyf-stock] sweep lock LOST group=%d before write; stopping, NO write, retry scheduled', (int)$g[0]));
+                lyf_stock_schedule_sweep_retry();
+                return false;
+            }
+            $owner = $renewed;
+            $fresh = lyf_stock_res_load($g);
+            $merged = $fresh; $kept_changed = false;
+            foreach ($remove as $tok => $hash) {
+                if (!isset($fresh[$tok])) continue; // already gone
+                if (lyf_stock_res_entry_hash($fresh[$tok]) === $hash) {
+                    unset($merged[$tok]);
+                } else {
+                    // Changed since snapshot (bound/extended/claimed
+                    // meanwhile): keep it, re-evaluate next round.
+                    $kept_changed = true;
+                }
+            }
+            if ($merged === $fresh) {
+                if ($kept_changed) lyf_stock_schedule_sweep_retry();
+                return !$kept_changed;
+            }
+            $cas = lyf_stock_res_cas_write($g, $fresh, $merged);
+            if ($cas === 'conflict') continue; // re-read + re-merge
+            if ($cas === 'error') {
+                lyf_stock_schedule_sweep_retry();
+                return false;
+            }
+            $back = lyf_stock_res_load($g);
+            if ($back === $merged) {
+                if ($kept_changed) lyf_stock_schedule_sweep_retry();
+                return !$kept_changed;
+            }
+            // Read-back mismatch: silent failure or a newer writer
+            // landed after our CAS. Either way the stored value is
+            // at least as new as ours -- never rewrite over it.
+            $still = 0;
+            foreach ($remove as $tok => $hash) {
+                if (isset($back[$tok])
+                    && lyf_stock_res_entry_hash($back[$tok]) === $hash) $still++;
+            }
+            error_log(sprintf('[lyf-stock] sweep read-back mismatch group=%d removals_still_present=%d; retry scheduled, stored value kept',
+                (int)$g[0], $still));
+            lyf_stock_schedule_sweep_retry();
+            return false;
+        }
+        error_log(sprintf('[lyf-stock] sweep CAS conflict persisted group=%d after retries; abandoning round, retry scheduled', (int)$g[0]));
+        lyf_stock_schedule_sweep_retry();
+        return false;
+    } finally { lyf_stock_lock_release($g, $owner); }
+}
+function lyf_stock_res_sweep() {
+    $now = time(); $all_ok = true;
+    foreach (lyf_stock_groups() as $g) {
+        if (!lyf_stock_res_sweep_group($g, $now)) $all_ok = false;
+    }
+    return $all_ok;
+}
+// Sweep expired reservations hourly alongside reconcile.
+add_action('lyf_stock_reconcile', function() { lyf_stock_res_sweep(); }, 30);
 
 add_action('lyf_stock_sweep_retry', function(){ do_action('lyf_stock_reconcile'); });
 add_action('trashed_post', function($id){ if(function_exists('wc_get_order') && wc_get_order($id)) lyf_stock_res_release_order($id); });

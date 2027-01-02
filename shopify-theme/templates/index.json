@@ -289,7 +289,7 @@
       "type": "custom-liquid",
       "name": "t:names.custom_liquid",
       "settings": {
-        "custom_liquid": "<!-- lyf: add-to-cart logic unified into assets/lyf-fast-checkout.js (v6); inline copy removed 2027-01-01, do not re-add -->",
+        "custom_liquid": "<!-- lyf: add-to-cart logic unified into assets/lyf-fast-checkout.js (v8); inline copy removed 2027-01-01, do not re-add -->",
         "background_color": "",
         "section_width": "page-width",
         "padding-block-start": 0,

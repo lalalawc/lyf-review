@@ -55,50 +55,146 @@ document.addEventListener('click',function(e){
    only -- no Cart-Token (that split visitor cart from drawer, 15:38 fix).
    Batch verified live: 3 items, 207, all 201, items land in cookie cart. */
 var nonce=NONCE;
+/* Idempotency / timeout reconcile (GPT P2-11): Store API batch has no
+   idempotency key, so a timed-out batch may have landed server-side.
+   Never blindly resend the whole batch. Baseline cart quantities are
+   read before adding; on timeout/network/5xx/count-mismatch the cart
+   is re-read and compared per product -- landed items count as added,
+   only the verified-missing remainder is retried (once). 401 (stale
+   nonce) is definitively not processed, so only those items retry
+   after a verified nonce refresh. If the cart cannot be read, items
+   are "uncertain": no retry, drawer opens so the buyer sees truth. */
+function fetchTimeout(url,opts,ms){
+  if(!window.AbortController)return fetch(url,opts);
+  var ctrl=new AbortController(),timer=setTimeout(function(){ctrl.abort();},ms);
+  opts=opts||{};opts.signal=ctrl.signal;
+  return fetch(url,opts).then(function(r){clearTimeout(timer);return r;},
+    function(err){clearTimeout(timer);
+      if(err&&err.name==='AbortError'){var e=new Error('timeout');e.lyfTimeout=true;throw e;}
+      throw err;});
+}
+/* GET cart: refreshes nonce, returns {id:qty} map or null. */
+function getCartQuantities(){
+  return fetchTimeout(API,{credentials:'same-origin',headers:{'Accept':'application/json'}},15000)
+  .then(function(r){
+    var n=r.headers.get('Nonce');if(n)nonce=n;
+    if(!r.ok)throw new Error('cart HTTP '+r.status);
+    return r.json();
+  }).then(function(cart){
+    var map={};
+    ((cart&&cart.items)||[]).forEach(function(it){
+      map[it.id]=(map[it.id]||0)+(it.quantity||0);
+    });
+    return map;
+  }).catch(function(){return null;});
+}
+function refreshNonce(){
+  return getCartQuantities().then(function(map){
+    if(map===null)throw new Error('nonce refresh failed');
+    return map;
+  });
+}
 function batchAdd(items){
   var reqs=items.map(function(it){return{method:'POST',path:'/wc/store/v1/cart/add-item',headers:{'Nonce':nonce},body:{id:it.id,quantity:it.qty}};});
-  return fetch('/wp-json/wc/store/v1/batch',{method:'POST',credentials:'same-origin',headers:{'Accept':'application/json','Content-Type':'application/json','Nonce':nonce},body:JSON.stringify({requests:reqs})})
+  return fetchTimeout('/wp-json/wc/store/v1/batch',{method:'POST',credentials:'same-origin',headers:{'Accept':'application/json','Content-Type':'application/json','Nonce':nonce},body:JSON.stringify({requests:reqs})},20000)
   .then(function(r){return r.text().then(function(txt){
     var data=null;try{data=txt?JSON.parse(txt):null;}catch(e){}
     if(r.status===401){var err=new Error('nonce');err.lyfNonce=true;throw err;}
-    if(!data||!data.responses)throw new Error('HTTP '+r.status);
+    if(!data||!data.responses){
+      var e2=new Error('HTTP '+r.status);
+      e2.lyfAmbiguous=!(r.status>=400&&r.status<500);
+      throw e2;
+    }
     return data.responses;
   });});
 }
-function refreshNonce(){
-  return fetch(API,{credentials:'same-origin',headers:{'Accept':'application/json'}})
-  .then(function(r){
-    var n=r.headers.get('Nonce');
-    if(!r.ok||!n)throw new Error('nonce refresh failed (HTTP '+r.status+')');
-    nonce=n;return r.text();
-  });
-}
-/* Batch with per-item validation (GPT 9d1e734 P1): response count must
-   match submitted count; sub-responses with 401 (stale nonce) are
-   retried once after a verified nonce refresh, only those items --
-   already-succeeded items are never resubmitted. Partial success is
-   reported item by item by the caller. */
-function batchAddChecked(items){
-  return batchAdd(items).catch(function(err){
-    if(err&&err.lyfNonce)return refreshNonce().then(function(){return batchAdd(items);});
-    throw err;
-  }).then(function(responses){
-    if(!Array.isArray(responses))throw new Error('batch: bad response');
-    var retryIdx=[];
-    responses.forEach(function(resp,i){if(resp&&resp.status===401)retryIdx.push(i);});
-    if(!retryIdx.length)return responses;
-    return refreshNonce().then(function(){
-      return batchAdd(retryIdx.map(function(i){return items[i];}));
-    }).then(function(retryRes){
-      retryIdx.forEach(function(origIdx,k){
-        if(retryRes&&retryRes[k])responses[origIdx]=retryRes[k];
+/* Returns per-item results [{ok,message,uncertain}] aligned to items.
+   items must be merged by id (caller does) for quantity accounting. */
+function batchAddChecked(items,baseline){
+  var results=items.map(function(){return null;});
+  var confirmed={};/* qty confirmed added beyond baseline, per id */
+  function expectedQty(id){return ((baseline&&baseline[id])||0)+(confirmed[id]||0);}
+  function markOk(i,qty){results[i]={ok:true};confirmed[items[i].id]=(confirmed[items[i].id]||0)+qty;}
+  function markFail(i,msg,uncertain){results[i]={ok:false,message:msg,uncertain:!!uncertain};}
+  function reconcile(idxs,flags,causeMsg){
+    if(!baseline){
+      idxs.forEach(function(i){markFail(i,causeMsg,true);});
+      return Promise.resolve();
+    }
+    return getCartQuantities().then(function(now){
+      if(!now){
+        idxs.forEach(function(i){markFail(i,causeMsg,true);});
+        return;
+      }
+      var missing=[];
+      idxs.forEach(function(i){
+        var delta=(now[items[i].id]||0)-expectedQty(items[i].id);
+        if(delta>=items[i].qty){markOk(i,delta);}
+        else{
+          if(delta>0){confirmed[items[i].id]=(confirmed[items[i].id]||0)+delta;
+            items[i].qty-=delta;items[i].lyfPartial=true;}
+          missing.push(i);
+        }
       });
-      return responses;
+      if(!missing.length)return;
+      if(flags.reconcileRetried){
+        missing.forEach(function(i){
+          markFail(i,items[i].lyfPartial?'partial: remainder not added':causeMsg,false);
+        });
+        return;
+      }
+      /* Retry ONLY the verified-missing remainder, never the batch. */
+      flags.reconcileRetried=true;
+      return attempt(missing,flags);
     });
-  });
+  }
+  function attempt(idxs,flags){
+    return batchAdd(idxs.map(function(i){return items[i];})).then(function(responses){
+      if(!Array.isArray(responses)||responses.length!==idxs.length){
+        return reconcile(idxs,flags,'batch count mismatch');
+      }
+      var authRetry=[],ambiguous=[],chain=Promise.resolve();
+      responses.forEach(function(resp,k){
+        var i=idxs[k];
+        if(resp&&resp.status>=200&&resp.status<300)markOk(i,items[i].qty);
+        else if(resp&&resp.status===401)authRetry.push(i);
+        else if(!resp||resp.status>=500)ambiguous.push(i);
+        else markFail(i,(resp.body&&resp.body.message)||('HTTP '+resp.status),false);
+      });
+      if(authRetry.length){
+        chain=chain.then(function(){
+          if(flags.authRetried){
+            authRetry.forEach(function(i){markFail(i,'HTTP 401',false);});
+            return;
+          }
+          flags.authRetried=true;
+          return refreshNonce().then(function(){return attempt(authRetry,flags);},
+            function(err){authRetry.forEach(function(i){markFail(i,err.message,false);});});
+        });
+      }
+      if(ambiguous.length){
+        chain=chain.then(function(){return reconcile(ambiguous,flags,'add result unknown');});
+      }
+      return chain;
+    }).catch(function(err){
+      if(err&&err.lyfNonce&&!flags.authRetried){
+        flags.authRetried=true;
+        return refreshNonce().then(function(){return attempt(idxs,flags);},
+          function(e){idxs.forEach(function(i){markFail(i,e.message,false);});});
+      }
+      if(err&&(err.lyfTimeout||err.lyfAmbiguous||err instanceof TypeError)){
+        return reconcile(idxs,flags,err.message);
+      }
+      idxs.forEach(function(i){markFail(i,err.message,false);});
+    });
+  }
+  return attempt(items.map(function(_,i){return i;}),
+    {authRetried:false,reconcileRetried:false}).then(function(){
+      return results.map(function(r){return r||{ok:false,message:'no result',uncertain:true};});
+    });
 }
 function openCartDrawer(btn){
-  return fetch('/?wc-ajax=get_refreshed_fragments',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'time='+Date.now()})
+  return fetchTimeout('/?wc-ajax=get_refreshed_fragments',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'time='+Date.now()},15000)
   .then(function(r){return r.json();})
   .then(function(data){if(window.jQuery&&data&&data.fragments){window.jQuery(document.body).trigger('added_to_cart',[data.fragments,data.cart_hash,window.jQuery(btn)]);}else if(window.jQuery){window.jQuery(document.body).trigger('wc_fragment_refresh');}scheduleUpdate();})
   .catch(function(){if(window.jQuery)window.jQuery(document.body).trigger('wc_fragment_refresh');scheduleUpdate();});
@@ -114,26 +210,39 @@ document.addEventListener('click',function(e){
   interacted=true;
   var list=selected(),fallback=!list.length;
   if(fallback)list=[card];
-  var items=list.map(function(c){return{card:c,id:idOf(btnOf(c)),qty:qtyVal(c)||(fallback?1:0)};}).filter(function(it){return it.id>0&&it.qty>0;});
+  /* Merge by product id: quantity reconcile accounts per id. */
+  var items=[],byId={};
+  list.forEach(function(c){
+    var id=idOf(btnOf(c)),qty=qtyVal(c)||(fallback?1:0);
+    if(!(id>0&&qty>0))return;
+    if(byId[id]){byId[id].qty+=qty;byId[id].cards.push(c);}
+    else{var it={cards:[c],id:id,qty:qty};byId[id]=it;items.push(it);}
+  });
   if(!items.length)return;
   busy=true;
   var allBtns=[];cards().forEach(function(c){btnsOf(c).forEach(function(b){allBtns.push(b);});});
   allBtns.forEach(function(b){b.classList.add('lyf-multi-busy');});
   btn.textContent=S.busy;
-  var added=0,failed=[],t0=(window.performance&&performance.now)?performance.now():0;
-  batchAddChecked(items).then(function(responses){
+  var added=0,failed=[],uncertain=false,t0=(window.performance&&performance.now)?performance.now():0;
+  /* Baseline first (also refreshes nonce): required to tell a landed
+     timed-out add from a pre-existing cart quantity. Null baseline =>
+     ambiguous results stay uncertain and are never retried. */
+  getCartQuantities().then(function(baseline){
+    return batchAddChecked(items,baseline);
+  }).then(function(results){
     items.forEach(function(it,i){
-      var resp=responses[i];
-      if(resp&&resp.status>=200&&resp.status<300){added++;resetCard(it.card);}
-      else failed.push(resp?((resp.body&&resp.body.message)||('HTTP '+resp.status)):'no response for item '+(i+1));
+      var r=results[i];
+      if(r&&r.ok){added++;it.cards.forEach(resetCard);}
+      else{failed.push((r&&r.message)||'no result');if(r&&r.uncertain)uncertain=true;}
     });
-    if(responses.length!==items.length)failed.push('batch count mismatch: '+responses.length+'/'+items.length);
-  }).catch(function(err){failed.push(err.message);}).then(function(){
+  }).catch(function(err){failed.push(err.message);uncertain=true;}).then(function(){
     try{sessionStorage.setItem('lyf-add-ms',String(Math.round(((window.performance&&performance.now)?performance.now():0)-t0)));}catch(e){}
     busy=false;
     allBtns.forEach(function(b){b.classList.remove('lyf-multi-busy');});
     updateButtons();scheduleUpdate();
-    if(added>0){
+    if(added>0||uncertain){
+      /* Uncertain: open the drawer so the buyer sees the actual cart
+         instead of blind-retrying and duplicating items. */
       document.dispatchEvent(new CustomEvent('lyf-cart-updated'));
       openCartDrawer(btn);
     }

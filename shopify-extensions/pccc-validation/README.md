@@ -5,8 +5,8 @@ with Shopify CLI into a custom app and activated in Shopify admin
 (Settings > Checkout > Checkout Rules / validation). Do not claim
 Express/direct-checkout is server-enforced before then + bypass tests.
 
-Rule (rewritten 44c7219): at CHECKOUT_COMPLETION only, if any delivery
-group shipping country is KR, Shopify's native localized field
+Rule (rewritten 44c7219, fail-closed GPT P2-8/P1-5): at
+CHECKOUT_COMPLETION only, if any delivery group shipping country is KR, Shopify's native localized field
 SHIPPING_CREDENTIAL_KR (checkout "Additional information" PCCC field)
 must match P+12 digits, or a passport number (6-20 alphanumerics
 with a digit) for foreign nationals without a PCCC -- Shopify help
@@ -15,7 +15,13 @@ blocked them (GPT 3dbd1f7 P1-2). Cart attributes (ship_country/PCCC_provided)
 are buyer-forgeable via the Cart API and are NOT read or trusted --
 the previous attribute-based rule was bypassable and is removed.
 Earlier steps are not blocked (buyer has not reached the field yet).
-Validation functions run server-side incl. express checkout.
+Fail-closed destination: at CHECKOUT_COMPLETION, missing/empty
+deliveryGroups, a group without deliveryAddress/countryCode, or a
+malformed countryCode BLOCKS checkout (error target $.cart) -- unknown
+destination is never treated as non-KR, even with a valid PCCC. Only
+delivery groups that are ALL explicitly non-KR pass without a PCCC.
+Validation functions run server-side incl. express checkout ONLY when
+deployed+activated -- see "NOT resolved" below; that is not today.
 Error target: $.cart.localizedField.SHIPPING_CREDENTIAL_KR (singular;
 plural form silently drops the message per Shopify support 2026-07-30).
 Format only; customs identity (name/phone/postcode match) unverified.
@@ -47,9 +53,28 @@ Storage (#3): the native field value lands on the Shopify order
 plaintext inside Shopify -- that is platform-native storage, not
 encrypted by us. Controls: restrict staff/API scopes that can read
 orders, use it only for the shipping label/customs, never copy it to
-notes/attributes/logs, review retention (delete/redact per Shopify
-privacy tools after delivery + dispute window). Cart/theme never
-store the full number.
+notes/attributes/logs. Cart/theme never store the full number.
+OPEN TODO (not solved): there is NO implemented retention/deletion
+mechanism for the native plaintext value -- no scheduled redaction,
+no verified Shopify privacy-tool (customer data erasure / order
+redaction) procedure tested on a real order, no owner or retention
+period decided. Until that procedure exists and is tested, do not
+claim the number is deleted after delivery/dispute window.
+
+NOT resolved (do not claim otherwise):
+- This Function is NOT deployed and NOT enabled: current Basic plan
+  cannot enable a custom-app Function (Plus limitation). Its format
+  check AND its fail-closed unknown-country check are code+tests only.
+- Live gate is BoomGate free plan, 1 rule, EMPTY-VALUE ONLY: a
+  wrong-format non-empty value (e.g. "123") passes BoomGate today.
+  BoomGate's behaviour for missing/unknown shipping country is
+  unverified -- do not assume it fail-closes like run.js.
+- Express paths (PayPal Express, Shop Pay, Apple/Google Pay, direct
+  /checkout) are NOT fully covered: no server-side format enforcement
+  exists on them today, and bypass tests per DEPLOY.md B4 have not
+  been run against an activated Function (there is none). Theme JS
+  cannot intercept express iframes reliably either.
+- Native-field plaintext retention/deletion: open TODO above.
 
 Deploy (owner/Shopify CLI, needs app + store auth; plan-blocked on
 Basic -- Plus/custom-distribution prerequisite, see DEPLOY.md):
@@ -62,7 +87,7 @@ Local logic test: node shopify-extensions/pccc-validation/test/run.test.mjs
 
 Deployment package / step-by-step (CLI vs browser, completion criteria,
 WP PCCC email-token log-redaction acceptance checklist):
-see DEPLOY.md in this directory. Status 2027-01-02: logic tests 14/14
+see DEPLOY.md in this directory. Status 2027-01-02: logic tests 30/30
 PASS locally, package-lock.json in-repo, local build verified
 (wasm not in-repo); NOT deployed, NOT activated, Basic cannot enable
 custom Function; live empty-value gate = BoomGate free plan (1 rule).

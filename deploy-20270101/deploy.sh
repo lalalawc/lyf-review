@@ -58,7 +58,16 @@ for f in $FILES; do php -l "$SRC/$f"; done
 cat > "$BK/rollback.sh" <<EOF
 #!/bin/bash
 set -euo pipefail
-printf '<?php \$upgrading = %s;\n' "\$(date +%s)" > "$WP/.maintenance" || true
+# GPT P2-15: maintenance MUST be established and verified before any
+# mu-plugin is touched. If it cannot be created, STOP with the site
+# exactly as-is (no half-rollback exposed to visitors); fix perms or
+# stop the web server, create $WP/.maintenance manually, then re-run.
+if ! printf '<?php \$upgrading = %s;\n' "\$(date +%s)" > "$WP/.maintenance" \
+    || [ ! -s "$WP/.maintenance" ] || ! grep -q 'upgrading' "$WP/.maintenance"; then
+  echo "ROLLBACK STOPPED: could not create/verify $WP/.maintenance; mu-plugins NOT touched, no half-rollback." >&2
+  echo "Fix permissions (or stop the web server), create the maintenance file, then re-run: bash $BK/rollback.sh" >&2
+  exit 1
+fi
 MU="$MU"
 for f in $FILES; do rm -f "\$MU/\$f"; done
 rm -rf "\$MU"/.lyf-stage-*
@@ -82,17 +91,28 @@ if [ -e "$WP/.maintenance" ]; then
   echo "  verify mu-plugins integrity (php -l + cmp vs repo), then rm $WP/.maintenance" >&2
   exit 1
 fi
-printf '<?php $upgrading = %s;\n' "$(date +%s)" > "$WP/.maintenance"
+if ! printf '<?php $upgrading = %s;\n' "$(date +%s)" > "$WP/.maintenance" \
+    || [ ! -s "$WP/.maintenance" ] || ! grep -q 'upgrading' "$WP/.maintenance"; then
+  echo "ERROR: could not create/verify $WP/.maintenance; aborting before any swap (site untouched)." >&2
+  exit 1
+fi
 MAINT_ON=1
 rollback_and_clear() {
   # GPT 65c2e91 P2-6: entering rollback is the single entry point
   # that (re)establishes maintenance unconditionally -- the swap
   # phase removed .maintenance for smoke curls, and an unhandled
   # shell error in that window must never roll back exposed.
-  printf '<?php $upgrading = %s;\n' "$(date +%s)" > "$WP/.maintenance" || true
-  if [ ! -e "$WP/.maintenance" ]; then
-    echo "ERROR: could not establish $WP/.maintenance before rollback" >&2
+  # GPT P2-15: if maintenance cannot be created/verified, STOP here:
+  # do not start (or half-finish) a rollback visitors can observe.
+  # The site stays in its current state; operator fixes perms or
+  # stops the web server, creates .maintenance, runs rollback.sh.
+  if ! printf '<?php $upgrading = %s;\n' "$(date +%s)" > "$WP/.maintenance" \
+      || [ ! -s "$WP/.maintenance" ] || ! grep -q 'upgrading' "$WP/.maintenance"; then
+    echo "ROLLBACK STOPPED: could not create/verify $WP/.maintenance; mu-plugins NOT touched, no half-rollback." >&2
+    echo "Site left as-is. Fix permissions (or stop the web server), create $WP/.maintenance, then run: bash $BK/rollback.sh && rm $WP/.maintenance" >&2
+    return 1
   fi
+  MAINT_ON=1
   # Rollback UNDER maintenance; clear only after rollback verifies.
   echo "DEPLOY FAILED, auto-rolling back (maintenance stays ON)" >&2
   if bash "$BK/rollback.sh"; then
@@ -120,7 +140,7 @@ rollback_and_clear() {
     echo "AUTO ROLLBACK FAILED: maintenance LEFT ON; run manually: bash $BK/rollback.sh && rm $WP/.maintenance" >&2
   fi
 }
-trap 'rollback_and_clear' ERR
+trap 'rollback_and_clear; exit 1' ERR
 trap 'echo "deploy interrupted (INT/TERM), rolling back" >&2; rollback_and_clear; exit 130' INT TERM
 echo "maintenance window ON ($WP/.maintenance)"
 STAGE="$MU/.lyf-stage-$TS"; mkdir -p "$STAGE"
@@ -143,7 +163,7 @@ for f in $FILES; do php -l "$MU/$f"; done
 rm -f "$WP/.maintenance"; echo "maintenance window OFF" 
 ls -la "$MU"
 FAIL=0
-for f in $FILES; do cmp -s "$SRC/$f" "$MU/$f" || { echo "HASH DIFF $f" >&2; printf '<?php $upgrading = %s;\n' "$(date +%s)" > "$WP/.maintenance"; rollback_and_clear; exit 1; }; done
+for f in $FILES; do cmp -s "$SRC/$f" "$MU/$f" || { echo "HASH DIFF $f" >&2; rollback_and_clear; exit 1; }; done
 for url in "https://store.littleyellowflower.com/" "https://store.littleyellowflower.com/cart/" "https://store.littleyellowflower.com/checkout/" "https://store.littleyellowflower.com/shop/"; do
   body=$(curl -sL --max-time 25 -w "\n%{http_code} %{url_effective}" "$url?lyf_deploy=$TS" || echo 000)
   last=$(printf '%s' "$body" | tail -1); code=${last%% *}; eff=${last#* }
@@ -157,6 +177,6 @@ for url in "https://store.littleyellowflower.com/" "https://store.littleyellowfl
   [[ "$body" == *"littleyellowflower"* || "$body" == *"장바구니"* || "$body" == *"cart"* ]] || FAIL=1
   shopt -u nocasematch
 done
-[ "$FAIL" = 0 ] || { echo "SMOKE FAIL, auto-rolling back under maintenance" >&2; printf '<?php $upgrading = %s;\n' "$(date +%s)" > "$WP/.maintenance"; rollback_and_clear; exit 1; }
+[ "$FAIL" = 0 ] || { echo "SMOKE FAIL, auto-rolling back under maintenance" >&2; rollback_and_clear; exit 1; }
 trap - ERR INT TERM
 echo "DEPLOY OK backup=$BK"

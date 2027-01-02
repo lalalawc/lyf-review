@@ -21,7 +21,7 @@ client_id）、没有 `extensions/` 布局、没有 `dist/function.wasm`
 栏下显示韩文错误，访客实测空值被拦 / 填 P+12 位放行 / 再清空再拦，
 未付款未下单；Tonggwan 保留为下单后挂单校验。BoomGate 只拦
 **空值**，不验 P+12/护照格式，本 Function 的格式校验仍未上线。
-2027-01-02 本机复核：逻辑测试 14/14 PASS（见下），但本机
+2027-01-02 本机复核：逻辑测试 30/30 PASS（见下），但本机
 `shopify` 是 Muse 连接器 CLI（admin/graphql/themes 等命令），**不是**
 Shopify 官方 app CLI，没有 `app deploy` 能力；本次没有、也不能凭它部署。
 在完成下面 CLI 部署 + 后台启用 + 绕过实测之前，对外口径只能是：
@@ -33,7 +33,7 @@ BoomGate 免费版空值拦截 + 主题层引导 + Shopify 原生 PCCC 栏必填
 
 | 文件 | 作用 | 状态 |
 |---|---|---|
-| `src/run.js` | 唯一逻辑实现：仅 `CHECKOUT_COMPLETION`、任一 deliveryGroup 收货国=KR 时，原生栏 `SHIPPING_CREDENTIAL_KR` 须为 P+12 位或护照号（6–20 位字母数字且含数字），否则报错；不读 cart attributes（防伪造） | 已读 |
+| `src/run.js` | 唯一逻辑实现：仅 `CHECKOUT_COMPLETION`；收货国未知（deliveryGroups 缺失/为空、组无 deliveryAddress/countryCode、countryCode 格式非法）**fail-closed 阻断**（target `$.cart`，有合法 PCCC 也拦）；全部组明确非 KR 才无 PCCC 放行；任一 KR 时原生栏 `SHIPPING_CREDENTIAL_KR` 须为 P+12 位或护照号（6–20 位字母数字且含数字），否则报错；不读 cart attributes（防伪造） | 已读 |
 | `src/index.js` | CLI 入口，转出 `run` 与 `cartValidationsGenerateRun` 两个名字 | 已读 |
 | `src/cart_validations_generate_run.js` | 官方模板文件名的别名，转出同一实现 | 已读 |
 | `src/run.graphql` / `src/cart_validations_generate_run.graphql` | 输入查询，两份逐字相同（diff 无差异） | 已核 |
@@ -42,19 +42,40 @@ BoomGate 免费版空值拦截 + 主题层引导 + Shopify 原生 PCCC 栏必填
 | `package-lock.json` | 锁文件已入仓，`npm ci` 按此装依赖（CI 模板已同步 `npm ci`） | 已核存在 |
 | `dist/function.wasm` | 本地构建产物（2027-01-02 验证 2890 bytes），**未入仓**，仓内无 `dist/` | 已核缺失 |
 | `schema.graphql` | 本地 typegen 用的子集 schema（CountryCode 只列 KR/US/JP/CN，升 api_version 时须从脚手架刷新，不能当全量 schema） | 已读 |
-| `test/run.test.mjs` | 14 项断言 | 2027-01-02 实跑 14/14 PASS，exit 0 |
+| `test/run.test.mjs` | 30 项断言 | 2027-01-02 实跑 30/30 PASS，exit 0 |
 
-测试覆盖：伪造 attributes 被拦、KR 无/错/空 PCCC 被拦、合法与小写
-PCCC 通过、非 KR 通过、cart/checkout 中间步不拦、护照号与纯数字护照
-通过、短垃圾/纯字母被拦、错误 target 为单数
-`$.cart.localizedField.SHIPPING_CREDENTIAL_KR`。
+测试覆盖（30 项）：伪造 attributes 被拦、KR 无/错/空 PCCC 被拦、合法
+与小写 PCCC 通过、明确非 KR（单组/多组）通过、cart/checkout 中间步
+不拦、护照号与纯数字护照通过、短垃圾/纯字母被拦、错误 target 为单数
+`$.cart.localizedField.SHIPPING_CREDENTIAL_KR`；fail-closed 组
+（GPT P2-8/P1-5）：deliveryGroups 缺失/为空/null、组为 null/无地址、
+countryCode 为空/三字母/非字符串、未知国+合法 PCCC、KR+未知、US+未知、
+KR+US 无 PCCC、小写 ` kr ` 仍按 KR 全部被拦，未知国错误 target 为
+`$.cart`，中间步未知国不拦。
 
-本次额外手测（未入仓，仅记录）：null 输入→放行；无 deliveryGroups→
-放行（收货国未知时 fail-open，靠原生栏必填兜底）；KR+US 多组无
-PCCC→拦；`ABC123` 这类 6 位字母数字会被当护照号放行（统一护照规则
-的固有弱校验，只验格式不验真伪，海关身份匹配本就不在本 Function
-范围）；带连字符护照号→拦（买家须去掉连字符输入，客服口径要一致）；
-21 位→拦。
+旧手测记录更正：此前「无 deliveryGroups→放行（fail-open）」已作废，
+现为阻断（见上）。仍成立的弱点：`ABC123` 这类 6 位字母数字会被当
+护照号放行（统一护照规则的固有弱校验，只验格式不验真伪，海关身份
+匹配本就不在本 Function 范围）；带连字符护照号→拦（买家须去掉连字符
+输入，客服口径要一致）；21 位→拦。
+
+## 未解决清单（不许假装已解决）
+
+- **Function 未启用**：Basic 套餐不能启用 custom app Function（Plus
+  限定），格式校验与未知国 fail-closed 都只是代码+本地测试，线上
+  没有生效。
+- **BoomGate 免费版只拦空值**：1 条规则，KR 且原生栏为空才拦；
+  非空错格式（如 `123`）今天能过。BoomGate 对收货国缺失/未知的
+  行为未实测，不许假设它和 run.js 一样 fail-closed。
+- **原生 PCCC 明文字段保留/删除机制待办**：原生栏值明文落在 Shopify
+  订单里（平台存储，非我方加密）。目前**没有**已实现的保留期限、
+  定时删除/脱敏流程，也没在真实订单上验证过 Shopify 隐私工具
+  （客户数据删除/订单 redact）能否清掉该字段、谁负责、何时清。
+  该流程建好并实测前，不许宣称「交付后已删除」。
+- **Express 路径未全覆盖**：PayPal Express / Shop Pay / Apple Pay /
+  Google Pay / 直达 `/checkout` 今天没有服务端格式强制；B4 绕过
+  实测要等 Function 真启用后才能跑，主题 JS 也拦不住 express
+  iframe。
 
 ## 哪步要 CLI、哪步要浏览器（谁做）
 

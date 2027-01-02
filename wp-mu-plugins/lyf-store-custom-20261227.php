@@ -68,6 +68,58 @@ if (!function_exists('lyf_normalize_country')) {
     }
 }
 
+if (!function_exists('lyf_iso_country_codes')) {
+    /** ISO 3166-1 alpha-2 codes (249). XX/EU/UK/XK are NOT in here. */
+    function lyf_iso_country_codes() {
+        static $codes = null;
+        if ($codes === null) {
+            $codes = array_fill_keys(explode(' ',
+                'AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW'),
+                true);
+        }
+        return $codes;
+    }
+}
+
+if (!function_exists('lyf_is_valid_country_code')) {
+    /**
+     * P2-2: a shipping country is valid only if it is a real
+     * ISO 3166-1 alpha-2 code or a code WooCommerce itself lists
+     * (WC()->countries->get_countries(), e.g. XK Kosovo). Empty,
+     * 'XX', 'EU', 'UK', 3-letter, numeric and every other unknown
+     * value is invalid and every checkout path fails closed on it
+     * instead of treating it as "non-KR, no PCCC needed".
+     * Pseudo-codes are denied even if a WC/filter list contains
+     * them. A filterable WC list that throws / returns garbage
+     * degrades to the embedded ISO list, never to "all valid".
+     */
+    function lyf_is_valid_country_code($country) {
+        $c = lyf_normalize_country($country);
+        if (!preg_match('/^[A-Z]{2}\z/', $c)) {
+            return false;
+        }
+        if (in_array($c, array('XX', 'EU', 'UK', 'UN', 'ZZ', 'AA'), true)) {
+            return false;
+        }
+        if (isset(lyf_iso_country_codes()[$c])) {
+            return true;
+        }
+        try {
+            if (function_exists('WC') && WC() && isset(WC()->countries)
+                && is_object(WC()->countries)
+                && method_exists(WC()->countries, 'get_countries')) {
+                $wc_countries = WC()->countries->get_countries();
+                if (is_array($wc_countries) && isset($wc_countries[$c])) {
+                    return true;
+                }
+            }
+        } catch (Throwable $e) {
+            error_log('[lyf] WC country list lookup failed: ' . $e->getMessage());
+        }
+        return false;
+    }
+}
+
 if (!function_exists('lyf_current_lang')) {
     function lyf_current_lang() {
         $lang = function_exists('pll_current_language') ? pll_current_language('slug') : '';
@@ -225,11 +277,37 @@ if (!function_exists('lyf_purge_store_api_pccc_meta')) {
      * _wc_shipping/lyf/pccc, legacy _billing_pccc) from the order and
      * from the registered customer's meta. Uses the crypto plugin's
      * single key list when loaded; falls back to the same keys inline.
-     * Caller is responsible for $order->save_meta_data() persistence.
+     * Returns true ONLY when a DB re-read proves no plaintext row
+     * remains; false when the purge is failed/unverifiable on a
+     * saved order; null when the order has no ID yet (classic
+     * woocommerce_checkout_create_order runs before the first save,
+     * so only in-memory deletion is possible and DB verification is
+     * deferred to woocommerce_checkout_order_processed). Callers
+     * must check the result (P2-1): null is "verify later", never
+     * "verified", and false must flag/alert/retry, never pass
+     * silently. Store API orders always have an ID, so null cannot
+     * let a block checkout complete (its check is === true).
      */
     function lyf_purge_store_api_pccc_meta($order) {
         if (!($order instanceof WC_Order)) {
             return false;
+        }
+        if ((int) $order->get_id() <= 0) {
+            if (function_exists('lyf_purge_plaintext_pccc_meta')) {
+                lyf_purge_plaintext_pccc_meta($order);
+            } else {
+                foreach (array('_billing_pccc', '_wc_billing/lyf/pccc', '_wc_shipping/lyf/pccc') as $k) {
+                    $order->delete_meta_data($k);
+                }
+                $customer_id = (int) $order->get_customer_id();
+                if ($customer_id > 0) {
+                    foreach (array('_billing_pccc', 'billing_pccc', '_wc_billing/lyf/pccc',
+                                   '_wc_shipping/lyf/pccc', 'billing_lyf/pccc', 'shipping_lyf/pccc') as $k) {
+                        delete_user_meta($customer_id, $k);
+                    }
+                }
+            }
+            return null; // deferred: DB verification after first save
         }
         // GPT 65c2e91 P1-2: verified purge (DB re-read) when crypto
         // plugin is loaded; boolean result, never assumed.
@@ -257,6 +335,60 @@ if (!function_exists('lyf_purge_store_api_pccc_meta')) {
         }
         $order->save_meta_data();
         return false; // no DB verifier available: never claim verified
+    }
+}
+
+if (!function_exists('lyf_classic_pccc_purge_checked')) {
+    /**
+     * P2-1: classic-checkout purge with the return value CHECKED.
+     * true = DB-verified clean; null = unsaved order, verification
+     * deferred to order_processed (logged, not silent); false =
+     * failed/unverifiable on a saved order -> flag the order, add a
+     * note, write an alert option, error_log, and schedule the
+     * crypto plugin's purge retry. Returns the purge result so the
+     * caller can block checkout completion on false.
+     */
+    function lyf_classic_pccc_purge_checked($order, $context) {
+        $result = null;
+        try {
+            $result = lyf_purge_store_api_pccc_meta($order);
+        } catch (Throwable $e) {
+            error_log(sprintf('[lyf] classic PCCC purge threw (%s) order=%d: %s',
+                (string) $context,
+                ($order instanceof WC_Order) ? (int) $order->get_id() : 0,
+                $e->getMessage()));
+            $result = false;
+        }
+        if ($result === true) {
+            return true;
+        }
+        if ($result === null) {
+            error_log(sprintf('[lyf] classic PCCC purge deferred to order_processed (%s): order not saved yet, DB verification pending.',
+                (string) $context));
+            return null;
+        }
+        $oid = ($order instanceof WC_Order) ? (int) $order->get_id() : 0;
+        error_log(sprintf('[lyf] classic PCCC plaintext purge NOT verified (%s) order=%d; flagging + alert + retry.',
+            (string) $context, $oid));
+        if ($order instanceof WC_Order && $oid > 0) {
+            // Verified purge already flags when crypto is loaded;
+            // set it here too so the no-crypto fallback is not silent.
+            $order->update_meta_data('_lyf_pccc_purge_failed', 'yes');
+            $order->add_order_note('LYF: PCCC plaintext purge could not be verified at classic checkout; retry scheduled.');
+            if ($order->save_meta_data() === false) {
+                error_log(sprintf('[lyf] classic PCCC purge flag save failed order=%d', $oid));
+            }
+            if (function_exists('wp_schedule_single_event')
+                && !wp_next_scheduled('lyf_pccc_purge_retry', array($oid))) {
+                wp_schedule_single_event(time() + 300, 'lyf_pccc_purge_retry', array($oid));
+            }
+        }
+        if (function_exists('update_option')) {
+            update_option('lyf_pccc_purge_alert', array(
+                'time' => time(), 'context' => (string) $context,
+                'order_id' => $oid, 'reason' => 'classic_purge_unverified'), false);
+        }
+        return false;
     }
 }
 
@@ -417,12 +549,15 @@ add_action('wp_footer', function () {
 
 // 클래식 결제 서버 검증: KR 배송지면 PCCC 필수 + ^P\d{12}\z 형식
 add_action('woocommerce_checkout_process', function () {
-    // GPT 65c2e91 P2-7: unknown country fails closed on every path.
-    if (lyf_get_posted_shipping_country() === '') {
+    // P2-2: empty AND invalid/unknown country (XX, EU, 3-letter,
+    // not ISO/WC-listed) fail closed on every path; an unknown code
+    // is never treated as "non-KR, no PCCC needed".
+    $posted_country = lyf_get_posted_shipping_country();
+    if (!lyf_is_valid_country_code($posted_country)) {
         wc_add_notice('Please select your shipping country. / 배송 국가를 선택해 주세요.', 'error');
         return;
     }
-    if (lyf_get_posted_shipping_country() !== 'KR') {
+    if ($posted_country !== 'KR') {
         return;
     }
     $raw = isset($_POST['billing_pccc']) ? wp_unslash($_POST['billing_pccc']) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing
@@ -446,12 +581,20 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
     if ($target_country === '') {
         $target_country = lyf_normalize_country($order->get_billing_country());
     }
-    if ($target_country === '') {
-        lyf_purge_store_api_pccc_meta($order);
+    if (!lyf_is_valid_country_code($target_country)) {
+        // P2-1+P2-2: purge result checked (flag/alert/retry on
+        // failure); checkout is blocked either way and the country
+        // error is not masked by a purge failure.
+        lyf_classic_pccc_purge_checked($order, 'create_order_invalid_country');
         throw new Exception('Please select your shipping country. / 배송 국가를 선택해 주세요.');
     }
     if ($target_country !== 'KR') {
-        lyf_purge_store_api_pccc_meta($order);
+        // P2-1: false (saved order, purge unverifiable) blocks order
+        // creation; null (unsaved) defers DB verification to
+        // order_processed, which blocks completion on failure.
+        if (lyf_classic_pccc_purge_checked($order, 'create_order_non_kr') === false) {
+            throw new Exception('PCCC secure storage unavailable. Please try again later.');
+        }
         foreach(array('_billing_pccc','_billing_pccc_enc','_billing_pccc_mask','_billing_customs_auth','_billing_customs_auth_enc','_billing_customs_auth_expires') as $k) $order->delete_meta_data($k);
         return;
     }
@@ -508,12 +651,39 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
     }
 }, 10, 2);
 
-// GPT 65c2e91 P1-2: after the classic order is saved, prove from
-// the database that no plaintext PCCC key persisted anywhere.
+// GPT 65c2e91 P1-2 + P2-1: after the classic order is saved, prove
+// from the database that no plaintext PCCC key persisted anywhere,
+// and CHECK the result. Failure flags the order, writes an alert,
+// schedules the purge retry (lyf_classic_pccc_purge_checked) and
+// blocks checkout completion before payment -- exactly like the
+// Store API finally block -- instead of silently proceeding with
+// plaintext possibly still in the database. A missing order object
+// is also a failure, never a pass.
 add_action('woocommerce_checkout_order_processed', function ($order_id) {
-    $order = function_exists('wc_get_order') ? wc_get_order((int) $order_id) : null;
-    if ($order instanceof WC_Order) {
-        lyf_purge_store_api_pccc_meta($order);
+    $order = null;
+    try {
+        $order = function_exists('wc_get_order') ? wc_get_order((int) $order_id) : null;
+    } catch (Throwable $e) {
+        error_log(sprintf('[lyf] classic order_processed reread threw order=%d: %s',
+            (int) $order_id, $e->getMessage()));
+        $order = null;
+    }
+    if (!($order instanceof WC_Order)) {
+        error_log(sprintf('[lyf] classic order_processed: order %d not found; PCCC purge unverifiable, blocking checkout.',
+            (int) $order_id));
+        if (function_exists('update_option')) {
+            update_option('lyf_pccc_purge_alert', array(
+                'time' => time(), 'context' => 'order_processed_missing_order',
+                'order_id' => (int) $order_id, 'reason' => 'classic_purge_unverified'), false);
+        }
+        if (function_exists('wp_schedule_single_event')
+            && !wp_next_scheduled('lyf_pccc_purge_retry', array((int) $order_id))) {
+            wp_schedule_single_event(time() + 300, 'lyf_pccc_purge_retry', array((int) $order_id));
+        }
+        throw new Exception('PCCC secure storage unavailable. Please try again later.');
+    }
+    if (lyf_classic_pccc_purge_checked($order, 'order_processed') !== true) {
+        throw new Exception('PCCC secure storage unavailable. Please try again later.');
     }
 }, 99, 1);
 
@@ -600,9 +770,42 @@ add_filter('woocommerce_email_order_meta_fields', function ($fields, $sent_to_ad
 /* ============================================================
  * 3) 평문 통관 정보 자동 파기 (주문 메타 + 레거시 usermeta)
  *    - 일회성 인증번호 기본 30일, PCCC 기본 180일
- *    - wc-completed / wc-cancelled / wc-refunded / wc-failed / wc-trash / wc-processing / wc-on-hold / wc-pending 포함 (미완료 주문은 date_modified 기준)
- *    - 배치 반복(일 최대 500건) + Unix 타임스탬프로 타임존 모호성 제거
+ *    - P2-3: ONLY terminal/completed orders are cleaned
+ *      (completed by date_completed; cancelled/refunded/failed/
+ *      trash by date_modified). Open orders (pending / on-hold /
+ *      processing / any custom open status) are NEVER cleaned,
+ *      however old: their PCCC may still be needed for customs.
+ *      The status filter is intersected with the terminal list so
+ *      it cannot re-add an open status, and every order's live
+ *      status is re-checked before deletion (race guard).
+ *    - 배치 반복 + Unix 타임스탬프로 타임존 모호성 제거
+ *    - Query/delete failures alert (option + error_log) and
+ *      schedule a retry; an empty wc_get_orders() result with a
+ *      DB error is a failure, never "nothing to clean".
  * ============================================================ */
+if (!function_exists('lyf_customs_cleanup_terminal_statuses')) {
+    function lyf_customs_cleanup_terminal_statuses() {
+        return array('wc-completed', 'wc-cancelled', 'wc-refunded',
+                     'wc-failed', 'wc-trash');
+    }
+}
+if (!function_exists('lyf_customs_cleanup_modified_statuses')) {
+    /** Terminal statuses cleaned by date_modified (completed uses
+     *  date_completed instead). Filter result is intersected with
+     *  the terminal list; an empty intersection falls back to the
+     *  defaults + log so retention cannot be silently disabled. */
+    function lyf_customs_cleanup_modified_statuses() {
+        $defaults = array('wc-cancelled', 'wc-refunded', 'wc-failed', 'wc-trash');
+        $filtered = (array) apply_filters('lyf_customs_cleanup_statuses', $defaults);
+        $allowed = array_values(array_intersect(
+            array_map('strval', $filtered), $defaults));
+        if (!$allowed) {
+            error_log('[lyf] customs cleanup status filter emptied the terminal list; using defaults.');
+            return $defaults;
+        }
+        return $allowed;
+    }
+}
 if (!function_exists('lyf_schedule_customs_cleanup')) {
     function lyf_schedule_customs_cleanup() {
         if (!wp_next_scheduled('lyf_cleanup_expired_customs_meta')) {
@@ -626,99 +829,191 @@ register_deactivation_hook(__FILE__, function () {
     }
 });
 
-add_action('lyf_cleanup_expired_customs_meta', function () {
-    // 1) 레거시/잔류 usermeta 정리 (P0 방어선)
-    $user_keys = array('billing_customs_auth', '_billing_customs_auth',
-        '_wc_billing/lyf/pccc', '_wc_shipping/lyf/pccc',
-        'billing_lyf/pccc', 'shipping_lyf/pccc');
-    if (!LYF_ALLOW_SAVE_PCCC_TO_USERMETA) {
-        $user_keys[] = 'billing_pccc';
-        $user_keys[] = '_billing_pccc';
-    }
-    foreach ($user_keys as $u_key) {
-        delete_metadata('user', 0, $u_key, '', true);
-    }
+if (!function_exists('lyf_cleanup_expired_customs_meta_run')) {
+    function lyf_cleanup_expired_customs_meta_run() {
+        global $wpdb;
+        $stats = array('deleted' => 0, 'query_failed' => 0,
+                       'delete_failed' => 0, 'skipped_open' => 0, 'hit_cap' => 0);
+        // 1) 레거시/잔류 usermeta 정리 (P0 방어선)
+        $user_keys = array('billing_customs_auth', '_billing_customs_auth',
+            '_wc_billing/lyf/pccc', '_wc_shipping/lyf/pccc',
+            'billing_lyf/pccc', 'shipping_lyf/pccc');
+        if (!LYF_ALLOW_SAVE_PCCC_TO_USERMETA) {
+            $user_keys[] = 'billing_pccc';
+            $user_keys[] = '_billing_pccc';
+        }
+        foreach ($user_keys as $u_key) {
+            if (isset($wpdb) && is_object($wpdb)) $wpdb->last_error = '';
+            delete_metadata('user', 0, $u_key, '', true);
+            if (isset($wpdb) && is_object($wpdb) && (string) $wpdb->last_error !== '') {
+                $stats['query_failed']++;
+                error_log(sprintf('[lyf] customs cleanup usermeta delete failed key=%s: %s',
+                    $u_key, (string) $wpdb->last_error));
+            }
+        }
 
-    if (!function_exists('wc_get_orders')) {
-        return;
-    }
+        if (!function_exists('wc_get_orders')) {
+            // P2-3: alert, never silent. Daily cron retries.
+            error_log('[lyf] customs cleanup: wc_get_orders missing; retention sweep NOT run.');
+            if (function_exists('update_option')) {
+                update_option('lyf_customs_cleanup_alert', array(
+                    'time' => time(), 'reason' => 'wc_get_orders_missing',
+                    'stats' => $stats), false);
+            }
+            return $stats;
+        }
 
-    $rules = array(
-        '_billing_customs_auth' => max(1, (int) LYF_CUSTOMS_AUTH_RETENTION_DAYS),
-        '_billing_customs_auth_enc' => max(1, (int) LYF_CUSTOMS_AUTH_RETENTION_DAYS),
-        '_billing_customs_auth_expires' => max(1, (int) LYF_CUSTOMS_AUTH_RETENTION_DAYS),
-        '_billing_pccc'         => max(1, (int) LYF_PCCC_RETENTION_DAYS),
-        '_wc_billing/lyf/pccc'  => max(1, (int) LYF_PCCC_RETENTION_DAYS),
-        '_wc_shipping/lyf/pccc' => max(1, (int) LYF_PCCC_RETENTION_DAYS),
-        '_billing_pccc_enc'     => max(1, (int) LYF_PCCC_RETENTION_DAYS),
-        '_billing_pccc_mask'    => max(1, (int) LYF_PCCC_RETENTION_DAYS),
-    );
-    $modified_statuses = (array) apply_filters(
-        'lyf_customs_cleanup_statuses',
-        array('wc-cancelled', 'wc-refunded', 'wc-failed', 'wc-trash', 'wc-processing', 'wc-on-hold', 'wc-pending')
-    );
-
-    $batch_size = 50;
-    $max_loops = 10; // 회당 최대 500건 처리하여 타임아웃 방지
-
-    foreach ($rules as $meta_key => $days) {
-        $cutoff_ts = time() - ($days * DAY_IN_SECONDS);
-        $date_batches = array(
-            array(
-                'status'         => array('wc-completed'),
-                'date_completed' => '<=' . $cutoff_ts,
-            ),
-            array(
-                'status'        => $modified_statuses,
-                'date_modified' => '<=' . $cutoff_ts,
-            ),
+        $rules = array(
+            '_billing_customs_auth' => max(1, (int) LYF_CUSTOMS_AUTH_RETENTION_DAYS),
+            '_billing_customs_auth_enc' => max(1, (int) LYF_CUSTOMS_AUTH_RETENTION_DAYS),
+            '_billing_customs_auth_expires' => max(1, (int) LYF_CUSTOMS_AUTH_RETENTION_DAYS),
+            '_billing_pccc'         => max(1, (int) LYF_PCCC_RETENTION_DAYS),
+            '_wc_billing/lyf/pccc'  => max(1, (int) LYF_PCCC_RETENTION_DAYS),
+            '_wc_shipping/lyf/pccc' => max(1, (int) LYF_PCCC_RETENTION_DAYS),
+            '_billing_pccc_enc'     => max(1, (int) LYF_PCCC_RETENTION_DAYS),
+            '_billing_pccc_mask'    => max(1, (int) LYF_PCCC_RETENTION_DAYS),
         );
+        $terminal_bare = array('completed', 'cancelled', 'refunded', 'failed', 'trash');
+        $batch_size = 50;
+        $max_loops = 10; // per key/status-batch; cap alerts + retries
 
-        foreach ($date_batches as $date_filter) {
-            $seen_ids = array();
-            for ($i = 0; $i < $max_loops; $i++) {
-                $orders = wc_get_orders(array_merge(array(
-                    'type'       => 'shop_order',
-                    'limit'      => $batch_size,
-                    'exclude'    => $seen_ids,
-                    'meta_query' => array(
-                        array(
-                            'key'     => $meta_key,
-                            'compare' => 'EXISTS',
-                        ),
-                    ),
-                ), $date_filter));
+        foreach ($rules as $meta_key => $days) {
+            $cutoff_ts = time() - ($days * DAY_IN_SECONDS);
+            $date_batches = array(
+                array(
+                    'status'         => array('wc-completed'),
+                    'date_completed' => '<=' . $cutoff_ts,
+                ),
+                array(
+                    'status'        => lyf_customs_cleanup_modified_statuses(),
+                    'date_modified' => '<=' . $cutoff_ts,
+                ),
+            );
 
-                if (empty($orders)) {
-                    break;
-                }
-
-                foreach ($orders as $order) {
-                    if (!($order instanceof WC_Order)) {
-                        continue;
+            foreach ($date_batches as $date_filter) {
+                $seen_ids = array();
+                for ($i = 0; $i < $max_loops; $i++) {
+                    if (isset($wpdb) && is_object($wpdb)) $wpdb->last_error = '';
+                    $orders = null;
+                    $query_error = '';
+                    try {
+                        $orders = wc_get_orders(array_merge(array(
+                            'type'       => 'shop_order',
+                            'limit'      => $batch_size,
+                            'exclude'    => $seen_ids,
+                            'meta_query' => array(
+                                array(
+                                    'key'     => $meta_key,
+                                    'compare' => 'EXISTS',
+                                ),
+                            ),
+                        ), $date_filter));
+                    } catch (Throwable $e) {
+                        $query_error = $e->getMessage();
                     }
-                    $seen_ids[] = $order->get_id();
-                    $order->delete_meta_data($meta_key);
-                    $order->save_meta_data();
-                    // GPT 8e483a2 #12: verify deletion persisted (cache-
-                    // cleared reread); log failure instead of assuming.
-                    if (function_exists('wp_cache_delete')) {
-                        wp_cache_delete($order->get_id(), 'post_meta');
-                        wp_cache_delete($order->get_id(), 'orders');
+                    if ($query_error === '' && isset($wpdb) && is_object($wpdb)
+                        && (string) $wpdb->last_error !== '') {
+                        $query_error = (string) $wpdb->last_error;
                     }
-                    $fresh = function_exists('wc_get_order') ? wc_get_order($order->get_id()) : null;
-                    if ($fresh && (string)$fresh->get_meta($meta_key) !== '') {
-                        error_log(sprintf('[lyf] customs cleanup delete NOT persisted order=%d key=%s', $order->get_id(), $meta_key));
+                    if ($query_error !== '' || !is_array($orders)) {
+                        // P2-3: failed query != nothing to clean.
+                        $stats['query_failed']++;
+                        error_log(sprintf('[lyf] customs cleanup query FAILED key=%s status=%s: %s',
+                            $meta_key, implode(',', (array) $date_filter['status']),
+                            $query_error !== '' ? $query_error : 'non-array result'));
+                        break;
                     }
-                }
+                    if (empty($orders)) {
+                        break;
+                    }
 
-                if (count($orders) < $batch_size) {
-                    break;
+                    foreach ($orders as $order) {
+                        if (!($order instanceof WC_Order)) {
+                            $stats['query_failed']++;
+                            error_log(sprintf('[lyf] customs cleanup query returned non-order row key=%s', $meta_key));
+                            continue;
+                        }
+                        $seen_ids[] = $order->get_id();
+                        // Race guard: re-check live status; open
+                        // orders are never cleaned (P2-3).
+                        $status = method_exists($order, 'get_status')
+                            ? (string) $order->get_status() : '';
+                        if (strpos($status, 'wc-') === 0) $status = substr($status, 3);
+                        if (!in_array($status, $terminal_bare, true)) {
+                            $stats['skipped_open']++;
+                            error_log(sprintf('[lyf] customs cleanup SKIPPED non-terminal order=%d status=%s key=%s',
+                                $order->get_id(), $status !== '' ? $status : '(unknown)', $meta_key));
+                            continue;
+                        }
+                        $order->delete_meta_data($meta_key);
+                        $save_ok = $order->save_meta_data() !== false;
+                        // Verify deletion persisted (cache-cleared
+                        // reread, duplicate rows included); a
+                        // failed save or missing reread is a
+                        // failure, not an assumed deletion.
+                        if (function_exists('wp_cache_delete')) {
+                            wp_cache_delete($order->get_id(), 'post_meta');
+                            wp_cache_delete($order->get_id(), 'orders');
+                            wp_cache_delete($order->get_id(), 'order_meta');
+                        }
+                        $fresh = null;
+                        try {
+                            $fresh = function_exists('wc_get_order')
+                                ? wc_get_order($order->get_id()) : null;
+                        } catch (Throwable $e) {
+                            $fresh = null;
+                        }
+                        $still_there = true;
+                        if ($fresh instanceof WC_Order) {
+                            $still_there = function_exists('lyf_order_meta_all_values')
+                                ? (bool) lyf_order_meta_all_values($fresh, $meta_key)
+                                : ((string) $fresh->get_meta($meta_key) !== '');
+                        }
+                        if (!$save_ok || $still_there) {
+                            $stats['delete_failed']++;
+                            error_log(sprintf('[lyf] customs cleanup delete NOT persisted order=%d key=%s save_ok=%s',
+                                $order->get_id(), $meta_key, $save_ok ? 'yes' : 'no'));
+                        } else {
+                            $stats['deleted']++;
+                        }
+                    }
+
+                    if (count($orders) < $batch_size) {
+                        break;
+                    }
+                    if ($i === $max_loops - 1) {
+                        $stats['hit_cap']++;
+                    }
                 }
             }
         }
+
+        if (function_exists('update_option')) {
+            update_option('lyf_customs_cleanup_last',
+                array_merge(array('time' => time()), $stats), false);
+        }
+        if ($stats['query_failed'] > 0 || $stats['delete_failed'] > 0
+            || $stats['hit_cap'] > 0) {
+            error_log('[lyf] customs cleanup incomplete: ' . json_encode($stats)
+                . '; alert recorded, retry scheduled.');
+            if (function_exists('update_option')) {
+                update_option('lyf_customs_cleanup_alert', array(
+                    'time' => time(),
+                    'reason' => $stats['query_failed'] > 0 ? 'query_failed'
+                        : ($stats['delete_failed'] > 0 ? 'delete_failed' : 'hit_cap'),
+                    'stats' => $stats), false);
+            }
+            if (function_exists('wp_schedule_single_event')) {
+                wp_schedule_single_event(time() + HOUR_IN_SECONDS,
+                    'lyf_cleanup_expired_customs_meta');
+            }
+        } elseif (function_exists('delete_option')) {
+            delete_option('lyf_customs_cleanup_alert');
+        }
+        return $stats;
     }
-});
+}
+add_action('lyf_cleanup_expired_customs_meta', 'lyf_cleanup_expired_customs_meta_run');
 
 /* ============================================================
  * 4) 블록 결제 경고 및 Store API PCCC 강제 검증 (P0 우회 차단)
@@ -755,12 +1050,13 @@ add_action('woocommerce_store_api_checkout_update_order_from_request', function 
     if ($target_country === '') {
         $target_country = lyf_normalize_country($order->get_billing_country());
     }
-    if ($target_country === '') {
-        // GPT 65c2e91 P2-7: unknown country fails closed (finally
-        // still purges plaintext + verifies before this propagates).
+    if (!lyf_is_valid_country_code($target_country)) {
+        // P2-2: empty AND invalid/unknown country (XX etc.) fail
+        // closed (finally still purges plaintext + verifies before
+        // this propagates); never treated as non-KR.
         if (class_exists('\\Automattic\\WooCommerce\\StoreApi\\Exceptions\\RouteException')) {
             throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException(
-                'lyf_missing_country',
+                'lyf_invalid_country',
                 'Please select your shipping country. / 배송 국가를 선택해 주세요.',
                 400
             );
@@ -923,6 +1219,11 @@ add_filter('woocommerce_available_payment_gateways', function ($gateways) {
     $country = lyf_get_shipping_country();
     if ($country === '') {
         return LYF_FAIL_CLOSED_EMPTY_COUNTRY ? array() : $gateways;
+    }
+    if (!lyf_is_valid_country_code($country)) {
+        // P2-2: invalid/unknown country (XX etc.) shows no gateway,
+        // regardless of the empty-country constant.
+        return array();
     }
 
     // 실제 게이트웨이 플러그인 설치 후 ID 확인·교체 (또는 lyf_country_gateway_map 필터로 주입)
