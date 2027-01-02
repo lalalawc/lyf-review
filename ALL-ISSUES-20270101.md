@@ -142,3 +142,10 @@ P2-7 empty country fail-closed: classic process, create_order, Store API, pccc-c
 P2-9 Function: package-lock.json shipped, npm ci sync in CI template; real shopify app build verified locally 2027-01-02 (function.wasm 2890 bytes), deploy/enable still production acceptance (Basic custom app limit).
 P2-10 migration tests: backup-before-write order assertions, shipping write-order, strict-lang/snippet/purge/country markers, read-back corruption injection. Still not a WP DB integration test.
 Production acceptance still open: Function deploy/enable/bypass, PayPal capture/refund real, dual-session last-item concurrency, VM deploy of this commit + visitor check.
+
+## 2027-01-02 15:23销账
+- 🟢 WP eb6abc4 已部署 VM 四脚本 exit0 清缓存访客复核（触感通用三卡/页脚8项/商店14款）
+- 🟢 Shopify 发货政策 5~12→5~10 手改访客复核
+- 🟢 Shopify 空PCCC拦截：BoomGate免费版1规则 KR+原生栏空拦截访客实测；自有Function Basic不能启用
+- 🟢 Shopify 营销预选美国→韩国（市场只有韩国激活）
+- ⏳ Shopify 首页触感旧款名+购物车错字英文主题改访客复核、并发真机、PayPal capture退款
