@@ -120,8 +120,8 @@ $store = file_get_contents($root . '/wp-mu-plugins/lyf-store-custom-20261227.php
 ok(substr_count($store, 'Please select your shipping country') >= 3,
     'store-custom empty country fail-closed on classic+create+StoreAPI');
 $confirm = file_get_contents($root . '/wp-mu-plugins/lyf-pccc-confirm.php');
-ok(strpos($confirm, "if (\$sc === '')") !== false,
-    'pccc-confirm empty country fail-closed');
+ok(strpos($confirm, 'lyf_pccc_is_valid_country_code($sc)') !== false,
+    'pccc-confirm empty/invalid country fail-closed');
 // Function lockfile ships (GPT 65c2e91 P2-9).
 ok(is_readable($root . '/shopify-extensions/pccc-validation/package-lock.json'),
     'function package-lock.json present');
